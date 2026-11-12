@@ -158,6 +158,8 @@ For bounded native local editing, configure the optional revision-bound
 `runtime.executionControls` **local-files** profile. It propagates credit and
 continuation limits, file-only tools, named MCP disables and a host process
 deadline through planning and implementation; unsupported controls fail closed.
+Copilot print-mode prompts are piped over stdin without temporary prompt files,
+avoiding Windows command-length failures while retaining those controls.
 Omitting it preserves legacy launch behavior, not these bounds. Credit limits
 are soft CLI limits; host process termination is separate. Neither scoped tool
 approvals nor MCP disables isolate host credentials, installed hooks or network.

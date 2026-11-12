@@ -12,9 +12,17 @@ import { reconcileUnstartedWorkspacePlanning } from "./OrchestrationPlanningReco
 import { orchestrationServiceDigest } from "./OrchestrationOperations.js";
 import { createOrchestrationProposalQueue } from "./OrchestrationProposal.js";
 import { intakeTestItem } from "./OrchestrationProposal.test.js";
-import { createOrchestrationProposalTask } from "./OrchestrationNativeHost.js";
+import {
+  createOrchestrationProposalTask,
+  createDevsquadProposalPlanner,
+} from "./OrchestrationNativeHost.js";
 import { buildLogFilename } from "./run.js";
-import { digest } from "./MultiProjectProtocol.js";
+import {
+  digest,
+  type OrchestrationWorkerRequest,
+} from "./MultiProjectProtocol.js";
+import { copilot } from "./AgentProvider.js";
+import { buildMultiProjectWorkerPrompt } from "./MultiProjectWorker.js";
 const roots: string[] = [];
 const event = () => ({
   kind: "fixture-evidence",
@@ -25,7 +33,14 @@ afterEach(() =>
     .splice(0)
     .forEach((root) => fs.rmSync(root, { force: true, recursive: true })),
 );
-async function fixture() {
+const controls = {
+  profile: "local-files" as const,
+  maxAiCredits: 30,
+  maxAutopilotContinues: 0,
+  timeoutMs: 2000,
+  disabledMcpServers: ["fixture"],
+};
+async function fixture(plan = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "planning-recovery-"));
   roots.push(root);
   const git = (...args: string[]) =>
@@ -43,6 +58,23 @@ async function fixture() {
   initializeWorkspace(store, "fixture");
   const config = updateWorkspaceConfiguration(store, 1, (c) => ({
     ...c,
+    ...(plan
+      ? {
+          runtime: {
+            ...c.runtime,
+            executionControls: controls,
+            phaseDefinitions: [
+              {
+                stage: "plan" as const,
+                agentName: "devsquad.plan",
+                definitionPath: path.join(root, "plan.agent.md"),
+                definitionDigest: digest("plan definition"),
+                model: { id: "fixture-model", family: "fixture" },
+              },
+            ],
+          },
+        }
+      : {}),
     projects: [
       {
         id: "api",
@@ -94,7 +126,7 @@ async function fixture() {
     launchKey,
     0,
     {
-      outcome: "unknown",
+      outcome: plan ? "completed" : "unknown",
       stage: "specify",
       projectId: "api",
       taskId: task.id,
@@ -127,6 +159,7 @@ async function fixture() {
     task,
     ownerKey,
     log,
+    config,
     evidence: {
       proposalId: proposal.id,
       launchKey,
@@ -135,6 +168,216 @@ async function fixture() {
     },
   };
 }
+async function planFixture() {
+  const f = await fixture(true);
+  let captured: OrchestrationWorkerRequest | undefined;
+  const planner = createDevsquadProposalPlanner({
+    task: () => f.task,
+    project: () => f.config.projects[0]!,
+    acceptance: () => [],
+    execute: async (request) => {
+      if (request.stage === "plan") captured = request;
+      return {
+        kind: "completed",
+        artifact: "Scoped investigation evidence.\n" + "x".repeat(17000),
+        contracts: {},
+        findings: [],
+      };
+    },
+  });
+  await planner(
+    f.queue.get(f.evidence.proposalId).proposal.source,
+    f.config,
+    new AbortController().signal,
+  );
+  if (!captured) throw new Error("Real planner did not construct PLAN request");
+  const request = captured;
+  const definition = f.config.runtime.phaseDefinitions[0]!;
+  const record = {
+    schemaVersion: 1,
+    trust: "trusted-local",
+    backendAttested: false,
+    invocation: request.invocation,
+    intent: request.intent,
+    requestDigest: digest(request),
+    projectId: request.project.id,
+    taskId: request.task.id,
+    stage: "plan",
+    branch: request.task.branch,
+    baseBranch: request.task.baseBranch,
+    requestedAgent: definition.agentName,
+    configuredDefinitionDigest: definition.definitionDigest,
+    requestedModel: definition.model,
+    executionControlsDigest: digest(controls),
+    configurationRevision: f.config.revision,
+  };
+  const started = Date.now();
+  const launchKey = `local-execution/${digest([f.config.id, request.invocation])}`;
+  for (const [index, outcome] of ["reserved", "admitted", "unknown"].entries())
+    f.store.compareAndSwap(
+      launchKey,
+      index,
+      { ...record, outcome },
+      {
+        kind: "fixture-evidence",
+        at: new Date(started + index).toISOString(),
+      },
+    );
+  const prompt = buildMultiProjectWorkerPrompt(request, controls);
+  const command = copilot(definition.model.id, {
+    agent: definition.agentName,
+    executionControls: controls,
+    fileScopes: f.task.scopes,
+    readOnly: true,
+  }).buildPrintCommand({ prompt, dangerouslySkipPermissions: false });
+  const legacy = ["copilot", "-p", prompt, ...command.process!.args]
+    .map((arg) => "'" + arg.replaceAll("'", "'\\''") + "'")
+    .join(" ");
+  const original = fs.readFileSync(f.log, "utf8");
+  const text =
+    original
+      .slice(0, original.indexOf("Git worktree operation failed:"))
+      .replace("2026-11-11T20:20:13.062Z", new Date(started + 1).toISOString())
+      .replace(`${f.task.id}-specify`, `${f.task.id}-plan`) +
+    `Setting up sandbox\nSetting up sandbox done (0.3s)\nAgent started\nCommand failed in sandbox (${legacy}): exec failed: spawn ENAMETOOLONG\n`;
+  const log = path.join(
+    path.dirname(f.log),
+    buildLogFilename(
+      f.task.branch,
+      undefined,
+      `orchestration-api-${f.task.id}-plan`,
+    ),
+  );
+  fs.writeFileSync(log, text);
+  return {
+    ...f,
+    log,
+    evidence: {
+      ...f.evidence,
+      launchKey,
+      logDigest: digest(text),
+      kind: "prelaunch-plan-command-too-long",
+    },
+  };
+}
+it.skipIf(process.platform !== "win32")(
+  "settles only the exact bound Windows PLAN spawn failure, preserving its original launch and idempotency",
+  async () => {
+    const f = await planFixture();
+    try {
+      const before = f.store.read(f.evidence.launchKey);
+      const result = await reconcileUnstartedWorkspacePlanning(
+        f.store,
+        f.evidence,
+      );
+      expect(result.status).toBe("unknown");
+      expect(result.planningSettlement?.kind).toBe(
+        "prelaunch-plan-command-too-long",
+      );
+      expect(result.diagnostic).toContain("PLAN process did not start");
+      expect(f.store.read(f.evidence.launchKey)).toEqual(before);
+      expect(
+        (await reconcileUnstartedWorkspacePlanning(f.store, f.evidence))
+          .planningSettlement,
+      ).toEqual(result.planningSettlement);
+    } finally {
+      f.store.close();
+    }
+  },
+);
+it
+  .skipIf(process.platform !== "win32")
+  .each([
+    "request",
+    "command",
+    "extra-work",
+    "truncated",
+    "another-unknown",
+    "owner",
+    "branch",
+    "worktree",
+    "configuration",
+    "admission",
+    "digest",
+  ])(
+  "retains the PLAN hold for ambiguous or stale %s evidence",
+  async (change) => {
+    const f = await planFixture();
+    try {
+      let text = fs.readFileSync(f.log, "utf8");
+      if (change === "request")
+        text = text.replace(
+          "Scoped investigation evidence.",
+          "Unbound investigation evidence.",
+        );
+      if (change === "command")
+        text = text.replace(
+          "'--deny-tool' 'memory'",
+          "'--allow-tool' 'memory'",
+        );
+      if (change === "extra-work") text += "Model invocation completed\n";
+      if (change === "truncated") text = text.slice(0, -30);
+      if (change === "owner")
+        f.store.compareAndSwap(f.ownerKey, 1, { state: "active" }, event());
+      if (change === "configuration")
+        updateWorkspaceConfiguration(f.store, f.config.revision, (c) => c);
+      if (change === "another-unknown")
+        f.store.compareAndSwap(
+          `local-execution/${digest("other launch")}`,
+          0,
+          {
+            projectId: "api",
+            taskId: f.task.id,
+            stage: "plan",
+            outcome: "unknown",
+          },
+          event(),
+        );
+      if (change === "branch")
+        f.git(
+          "update-ref",
+          `refs/heads/${f.task.branch}`,
+          f.git(
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "unassessed change",
+          ),
+        );
+      if (change === "worktree")
+        fs.mkdirSync(
+          path.join(
+            f.root,
+            ".sandcastle",
+            "worktrees",
+            f.task.branch.replaceAll("/", "-"),
+          ),
+          { recursive: true },
+        );
+      if (change === "admission") {
+        const current = f.store.read(f.evidence.launchKey);
+        f.store.compareAndSwap(
+          f.evidence.launchKey,
+          current.version,
+          current.value,
+          event(),
+        );
+      }
+      fs.writeFileSync(f.log, text);
+      f.evidence.logDigest = digest(change === "digest" ? "wrong" : text);
+      await expect(
+        reconcileUnstartedWorkspacePlanning(f.store, f.evidence),
+      ).rejects.toThrow();
+      expect(
+        f.queue.get(f.evidence.proposalId).proposal.planningSettlement,
+      ).toBeUndefined();
+    } finally {
+      f.store.close();
+    }
+  },
+);
 it("settles only independently verified prelaunch failure and preserves original unknown reservation", async () => {
   const f = await fixture();
   try {

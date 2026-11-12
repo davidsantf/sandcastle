@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { createHash } from "node:crypto";
 import { Effect } from "effect";
 import { copilot } from "./AgentProvider.js";
 import { copilotExecutionControlsSchema } from "./CopilotExecutionControls.js";
@@ -47,9 +48,8 @@ describe("host-owned native execution controls", () => {
       scopedFiles: ["src/value.txt"],
     });
     const args = command.process!.args;
-    expect(args.slice(0, 6)).toEqual([
-      "-p",
-      prompt,
+    expect(command.stdin).toBe(prompt);
+    expect(args.slice(0, 4)).toEqual([
       "--output-format",
       "json",
       "--model",
@@ -209,6 +209,69 @@ describe("host-owned native execution controls", () => {
       }
     },
   );
+  it.each([32766, 32768, 131073])(
+    "pipes %i characters exactly across command-size boundaries without prompt argv",
+    async (length) => {
+      const cwd = folder();
+      const prompt =
+        "x".repeat(length) + "'\"\\ %PATH% | $(exit)\r\n\u03bb\ud83e\uddea\n";
+      const command = copilot("fixture-model", {
+        executionControls: controls,
+        fileScopes: ["evidence.txt"],
+        readOnly: true,
+      }).buildPrintCommand({ prompt, dangerouslySkipPermissions: false });
+      expect(command.process!.args).not.toContain(prompt);
+      expect(command.command.length).toBeLessThan(2000);
+      const handle = await noSandbox().create({ worktreePath: cwd, env: {} });
+      try {
+        if (process.platform === "win32" && length === 32768)
+          await expect(
+            handle.execFile!(process.execPath, ["-e", "", prompt], {
+              signal: new AbortController().signal,
+              timeoutMs: 2000,
+            }),
+          ).rejects.toThrow(/ENAMETOOLONG/);
+        const result = await handle.execFile!(
+          process.execPath,
+          [
+            "-e",
+            'let chunks=[];process.stdin.on("data",x=>chunks.push(x));process.stdin.on("end",()=>console.log(require("node:crypto").createHash("sha256").update(Buffer.concat(chunks)).digest("hex")));',
+            "--",
+            ...command.process!.args,
+          ],
+          {
+            signal: new AbortController().signal,
+            timeoutMs: 3000,
+            stdin: command.stdin,
+            scopedFiles: command.process!.scopedFiles,
+          },
+        );
+        expect(result.exitCode, result.stderr).toBe(0);
+        expect(result.stdout.trim()).toBe(
+          createHash("sha256").update(prompt, "utf8").digest("hex"),
+        );
+      } finally {
+        await handle.close();
+      }
+    },
+  );
+  it("reports closed stdin without an unhandled pipe error or retained process", async () => {
+    const handle = await noSandbox().create({
+      worktreePath: folder(),
+      env: {},
+    });
+    try {
+      await expect(
+        handle.execFile!(process.execPath, ["-e", "process.exit(2)"], {
+          signal: new AbortController().signal,
+          timeoutMs: 5000,
+          stdin: "x".repeat(4 * 1024 * 1024),
+        }),
+      ).rejects.toThrow(/stdin failed/);
+    } finally {
+      await handle.close();
+    }
+  });
   it("kills the owned process tree on an actual deadline", async () => {
     const cwd = folder();
     const childPid = path.join(cwd, "child.pid");

@@ -3,9 +3,19 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { digest, workerReceiptSchema } from "./MultiProjectProtocol.js";
+import {
+  digest,
+  parseOrchestrationTasks,
+  workerReceiptSchema,
+} from "./MultiProjectProtocol.js";
+import { copilot } from "./AgentProvider.js";
+import { buildMultiProjectWorkerPrompt } from "./MultiProjectWorker.js";
 import { buildLogFilename } from "./run.js";
-import { createOrchestrationProposalTask } from "./OrchestrationNativeHost.js";
+import {
+  createOrchestrationProposalTask,
+  createDevsquadProposalPhaseTask,
+  devsquadProposalPlanningPurpose,
+} from "./OrchestrationNativeHost.js";
 import { createOrchestrationProposalQueue } from "./OrchestrationProposal.js";
 import {
   OrchestrationWorkspaceStore,
@@ -28,6 +38,7 @@ export const unstartedPlanningEvidenceSchema = z
         "not-started",
         "read-only-invalid-receipt",
         "pre-model-catalog-authentication",
+        "prelaunch-plan-command-too-long",
       ])
       .default("not-started"),
     catalogLog: z
@@ -193,7 +204,7 @@ export async function reconcileUnstartedWorkspacePlanning(
   const value = z
     .object({
       outcome: z.literal("unknown"),
-      stage: z.literal("specify"),
+      stage: z.enum(["specify", "plan"]),
       projectId: z.string(),
       taskId: z.string(),
       branch: z.string(),
@@ -204,6 +215,11 @@ export async function reconcileUnstartedWorkspacePlanning(
   const project = config.projects.find(
     (p) => p.id === proposal.source.projectId,
   );
+  const commandTooLong = evidence.kind === "prelaunch-plan-command-too-long";
+  if ((value.stage === "plan") !== commandTooLong)
+    throw new Error(
+      "Settlement kind does not match the original planning phase",
+    );
   const template =
     config.runtime.planningOverrides?.find(
       (rule) =>
@@ -251,7 +267,7 @@ export async function reconcileUnstartedWorkspacePlanning(
     buildLogFilename(
       task.branch,
       undefined,
-      `orchestration-${project.id}-${task.id}-specify`,
+      `orchestration-${project.id}-${task.id}-${value.stage}`,
     ),
   );
   if (!fs.statSync(log).isFile() || fs.statSync(log).size > 256000)
@@ -260,7 +276,7 @@ export async function reconcileUnstartedWorkspacePlanning(
   const invalidReceipt = evidence.kind === "read-only-invalid-receipt";
   const catalogFailure = evidence.kind === "pre-model-catalog-authentication";
   const prefix =
-    invalidReceipt || catalogFailure
+    invalidReceipt || catalogFailure || commandTooLong
       ? "Setting up sandbox\n"
       : `Git worktree operation failed: Preparing worktree (new branch '${task.branch}')`;
   const normalized = text.replaceAll("\r", "");
@@ -272,7 +288,8 @@ export async function reconcileUnstartedWorkspacePlanning(
     header.length !== 8 ||
     !/^--- Run started: \d{4}-\d\d-\d\dT[\d:.]+Z ---$/.test(header[0]!) ||
     header[1] !== "Sandcastle Run" ||
-    header[2] !== `  Agent: orchestration-${project.id}-${task.id}-specify` ||
+    header[2] !==
+      `  Agent: orchestration-${project.id}-${task.id}-${value.stage}` ||
     header[3] !== "  Sandbox: no-sandbox" ||
     header[4] !== "  Max iterations: 1" ||
     header[5] !== `  Branch: ${task.branch}` ||
@@ -285,6 +302,7 @@ export async function reconcileUnstartedWorkspacePlanning(
   if (
     !invalidReceipt &&
     !catalogFailure &&
+    !commandTooLong &&
     (!text.includes("Filename too long") ||
       text
         .slice(text.indexOf(prefix))
@@ -301,6 +319,145 @@ export async function reconcileUnstartedWorkspacePlanning(
       "Log does not prove the supported prelaunch checkout failure",
     );
   let receiptDigest: string | undefined;
+  if (commandTooLong) {
+    if (process.platform !== "win32" || !config.runtime.executionControls)
+      throw new Error("Exact controlled Windows PLAN launch required");
+    const body = normalized.slice(normalized.indexOf(prefix));
+    const match =
+      /^Setting up sandbox\nSetting up sandbox done \([\d.]+s\)\nAgent started\nCommand failed in sandbox \(('copilot' '-p' '((?:[^']|'\\'')*)' [\s\S]+)\): exec failed: spawn ENAMETOOLONG\n?$/.exec(
+        body,
+      );
+    if (!match)
+      throw new Error(
+        "Log does not prove a single pre-process PLAN spawn failure",
+      );
+    const prompt = match[2]!.replaceAll("'\\''", "'");
+    const marker = "Host request (JSON data):\n";
+    const start = prompt.indexOf(marker);
+    const end = prompt.indexOf(
+      "\n\nReturn exactly one complete tagged JSON object,",
+    );
+    if (start < 0 || end <= start || prompt.length <= 32767)
+      throw new Error(
+        "Original PLAN prompt must exceed the Windows argv limit",
+      );
+    const request = z
+      .strictObject({
+        invocation: z.string(),
+        intent: z.string(),
+        project: z
+          .object({ id: z.string(), repositoryRoot: z.string() })
+          .passthrough(),
+        task: z
+          .unknown()
+          .transform((task) => parseOrchestrationTasks([task])[0]!),
+        stage: z.literal("plan"),
+        artifacts: z.strictObject({ specify: z.string().min(1) }),
+        contracts: z.record(z.string(), z.string()),
+        failures: z.array(z.string()),
+      })
+      .parse(JSON.parse(prompt.slice(start + marker.length, end)));
+    const bound = z
+      .object({
+        schemaVersion: z.literal(1),
+        trust: z.literal("trusted-local"),
+        backendAttested: z.literal(false),
+        invocation: z.string(),
+        intent: z.string(),
+        requestDigest: z.string(),
+        requestedAgent: z.string(),
+        configuredDefinitionDigest: z.string(),
+        requestedModel: z.object({ id: z.string(), family: z.string() }),
+        executionControlsDigest: z.string(),
+        pluginDirectory: z.string().optional(),
+        pluginManifestDigest: z.string().optional(),
+      })
+      .parse(launch.value);
+    const definition = config.runtime.phaseDefinitions.find(
+      (definition) => definition.stage === "plan",
+    );
+    const history = store.inspectRecordHistory(evidence.launchKey);
+    const startedAt = Date.parse(header[0]!.slice(17, -4));
+    const recordedAt = history.map((entry) => Date.parse(entry.at));
+    const launches = store.inspectRecords("local-execution/", 200);
+    if (
+      !definition ||
+      launch.version !== 3 ||
+      history.length !== 3 ||
+      recordedAt.some((at) => !Number.isFinite(at)) ||
+      !Number.isFinite(startedAt) ||
+      recordedAt[2]! > recordedAt[1]! ||
+      recordedAt[1]! > startedAt ||
+      startedAt > recordedAt[0]! ||
+      recordedAt[0]! - startedAt > 60000 ||
+      history.some(
+        (entry, index) =>
+          digest(entry.value) !==
+          digest({
+            ...z.record(z.string(), z.unknown()).parse(launch.value),
+            outcome: ["unknown", "admitted", "reserved"][index],
+          }),
+      ) ||
+      launches.length === 200 ||
+      launches.some((entry) => {
+        if (entry.key === evidence.launchKey) return false;
+        const other = z
+          .object({
+            projectId: z.string(),
+            taskId: z.string(),
+            outcome: z.string(),
+            stage: z.string(),
+          })
+          .parse(entry.value);
+        return (
+          other.projectId === project.id &&
+          other.taskId === task.id &&
+          (!["completed", "failed"].includes(other.outcome) ||
+            !["specify", "plan", "decompose"].includes(other.stage))
+        );
+      }) ||
+      bound.invocation !== request.invocation ||
+      bound.intent !== request.intent ||
+      evidence.launchKey !==
+        `local-execution/${digest([config.id, request.invocation])}` ||
+      bound.requestDigest !== digest(request) ||
+      digest(request.project) !== digest(project) ||
+      digest(request.task) !==
+        digest(
+          createDevsquadProposalPhaseTask(
+            task,
+            proposal.source,
+            devsquadProposalPlanningPurpose,
+          ),
+        ) ||
+      bound.requestedAgent !== definition.agentName ||
+      bound.configuredDefinitionDigest !== definition.definitionDigest ||
+      digest(bound.requestedModel) !== digest(definition.model) ||
+      bound.pluginDirectory !== definition.pluginDirectory ||
+      bound.pluginManifestDigest !== definition.pluginManifestDigest ||
+      bound.executionControlsDigest !==
+        digest(config.runtime.executionControls) ||
+      prompt !==
+        buildMultiProjectWorkerPrompt(request, config.runtime.executionControls)
+    )
+      throw new Error(
+        "Original PLAN request, admission or capability binding mismatch",
+      );
+    const command = copilot(bound.requestedModel.id, {
+      agent: bound.requestedAgent,
+      pluginDirectory: bound.pluginDirectory,
+      executionControls: config.runtime.executionControls,
+      fileScopes: task.scopes,
+      readOnly: true,
+    }).buildPrintCommand({ prompt, dangerouslySkipPermissions: false });
+    const legacy = ["copilot", "-p", prompt, ...command.process!.args]
+      .map((arg) => "'" + arg.replaceAll("'", "'\\''") + "'")
+      .join(" ");
+    if (match[1] !== legacy)
+      throw new Error(
+        "Original PLAN command does not match its controlled launch",
+      );
+  }
   if (catalogFailure) {
     if (project.hub.kind !== "github" || !evidence.catalogLog)
       throw new Error("Bound GitHub Copilot catalog diagnostics required");
@@ -367,11 +524,13 @@ export async function reconcileUnstartedWorkspacePlanning(
     );
   const settlement = {
     ...evidence,
-    kind: catalogFailure
-      ? "verified-pre-model-catalog-authentication"
-      : invalidReceipt
-        ? "verified-settled-read-only-receipt-failure"
-        : "verified-prelaunch-worktree-failure",
+    kind: commandTooLong
+      ? "verified-prelaunch-plan-command-too-long"
+      : catalogFailure
+        ? "verified-pre-model-catalog-authentication"
+        : invalidReceipt
+          ? "verified-settled-read-only-receipt-failure"
+          : "verified-prelaunch-worktree-failure",
     ...(receiptDigest ? { receiptDigest } : {}),
     launchVersion: launch.version,
     launchDigest: digest(launch.value),
@@ -389,11 +548,13 @@ export async function reconcileUnstartedWorkspacePlanning(
   if (
     retained.value === null &&
     !settled.compareAndSwap(key, 0, settlement, {
-      kind: catalogFailure
-        ? "planning-pre-model-catalog-evidence"
-        : invalidReceipt
-          ? "planning-read-only-receipt-evidence"
-          : "planning-prelaunch-evidence",
+      kind: commandTooLong
+        ? "planning-prelaunch-plan-command-evidence"
+        : catalogFailure
+          ? "planning-pre-model-catalog-evidence"
+          : invalidReceipt
+            ? "planning-read-only-receipt-evidence"
+            : "planning-prelaunch-evidence",
       at: new Date().toISOString(),
     })
   )

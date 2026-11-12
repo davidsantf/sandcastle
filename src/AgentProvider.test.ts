@@ -1728,11 +1728,12 @@ describe("copilot factory", () => {
     expect(provider.captureSessions).toBe(false);
   });
 
-  it("buildPrintCommand includes the model and -p prompt", () => {
+  it("buildPrintCommand includes the model and pipes the prompt in headless mode", () => {
     const provider = copilot("claude-sonnet-4.5");
-    const { command } = provider.buildPrintCommand(opts("do something"));
-    expect(command).toContain("copilot -p");
-    expect(command).toContain("'do something'");
+    const { command, stdin } = provider.buildPrintCommand(opts("do something"));
+    expect(command).toContain("copilot --output-format");
+    expect(command).not.toContain("do something");
+    expect(stdin).toBe("do something");
     expect(command).toContain("--model 'claude-sonnet-4.5'");
     expect(command).toContain("--output-format json");
   });
@@ -1754,18 +1755,20 @@ describe("copilot factory", () => {
     expect(command).not.toContain("--allow-all-tools");
   });
 
-  it("buildPrintCommand shell-escapes the prompt", () => {
+  it("buildPrintCommand preserves prompt characters without shell interpolation", () => {
     const provider = copilot("claude-sonnet-4.5");
-    const { command } = provider.buildPrintCommand(opts("it's a test"));
-    expect(command).toContain("'it'\\''s a test'");
+    const prompt = 'it\'s a "test" %PATH% | $(exit)\r\n\u03bb\ud83e\uddea\n';
+    const { command, stdin } = provider.buildPrintCommand(opts(prompt));
+    expect(command).not.toContain(prompt);
+    expect(stdin).toBe(prompt);
   });
 
-  it("buildPrintCommand rejects prompts larger than the argv-safe limit", () => {
+  it("buildPrintCommand transports prompts larger than the argv-safe limit", () => {
     const provider = copilot("claude-sonnet-4.5");
     const huge = "x".repeat(120 * 1024 + 1);
-    expect(() => provider.buildPrintCommand(opts(huge))).toThrow(
-      /Copilot print-mode prompt/,
-    );
+    const command = provider.buildPrintCommand(opts(huge));
+    expect(command.stdin).toBe(huge);
+    expect(command.command.length).toBeLessThan(1000);
   });
 
   it("buildPrintCommand includes --effort when specified", () => {

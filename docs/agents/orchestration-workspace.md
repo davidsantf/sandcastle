@@ -237,6 +237,27 @@ shell, MCP or allow-all permission; literal task file grants are unchanged.
 An actual permission or content-exclusion denial still blocks and must not be
 bypassed with another tool or broader grants.
 
+Copilot print-mode prompts use the CLI's headless stdin transport, not `-p`
+argv. This preserves prompt text without shell interpolation, truncation or a
+temporary prompt file and avoids Windows' 32,767-character command-line limit
+and Linux's per-argument limit. Agent/model selection, literal scopes, tool
+restrictions, deadlines, cancellation and receipt validation remain unchanged.
+
+`"kind":"prelaunch-plan-command-too-long"` supports only the original controlled
+Windows **plan** launch that synchronously failed with `spawn ENAMETOOLONG`.
+Use the same original `proposalId`, `launchKey`, `logDigest` and `baseRevision`
+evidence. The complete log must contain exactly one bound PLAN startup and the
+native spawn error; the logged prompt must itself exceed the Windows limit.
+The host reconstructs the exact read-only prompt and command, verifies the
+request digest, installed phase/model/control bindings and original
+reserved/admitted/unknown journal sequence and timestamps. Another unsettled
+launch for that task, truncated/mixed output, changed configuration, active
+owner/reservation or retained worktree/branch changes blocks settlement. This
+does not cover arbitrary CLI errors, partial execution or malformed receipts.
+It preserves the original unknown launch, does not accept a plan, and requires
+separately revisioned planning after deploying the transport fix; no approval
+is transferred.
+
 ### Behavioral acceptance
 
 The workflow tests exercise attributed fresh approval versus third-party,

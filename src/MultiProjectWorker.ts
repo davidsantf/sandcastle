@@ -37,6 +37,7 @@ const stageInstructions = {
 
 export const buildMultiProjectWorkerPrompt = (
   request: OrchestrationWorkerRequest,
+  executionControls?: CopilotExecutionControls,
 ): string =>
   `You are a focused orchestration ${request.stage} worker.
 ${stageInstructions[request.stage]}
@@ -65,7 +66,12 @@ Planning/repair receipts may include an "amendments" object containing substanti
 These are proposals; the host must authorize the next exact artifact-bound intent.
 Do not invent acceptance results; the host evaluates them independently.
 The response must end with the exact ASCII closing delimiter </orchestration-receipt>.
-Missing or altered delimiters are uncertain outcomes, not successful receipts.`;
+Missing or altered delimiters are uncertain outcomes, not successful receipts.` +
+  (executionControls
+    ? ["implement", "fix"].includes(request.stage)
+      ? "\nLocal-files profile: only view/read_file/apply_patch are available. Do not invoke shell, MCPs or delegation. Make the scoped edit, then return the receipt. The host records any scoped local commit after you settle; do not claim independent acceptance or review.\n"
+      : "\nRead-only local-files profile: only view/read_file are available. Do not edit files or invoke shell, MCPs or delegation. Return the structured receipt; you cannot attest independent backend execution or acceptance.\n"
+    : "");
 
 export function createSandcastleOrchestrationWorker(options: {
   agent: AgentProvider;
@@ -93,13 +99,7 @@ export function createSandcastleOrchestrationWorker(options: {
         branch: request.task.branch,
         baseBranch: request.task.baseBranch,
       },
-      prompt:
-        buildMultiProjectWorkerPrompt(request) +
-        (options.executionControls
-          ? ["implement", "fix"].includes(request.stage)
-            ? "\nLocal-files profile: only view/read_file/apply_patch are available. Do not invoke shell, MCPs or delegation. Make the scoped edit, then return the receipt. The host records any scoped local commit after you settle; do not claim independent acceptance or review.\n"
-            : "\nRead-only local-files profile: only view/read_file are available. Do not edit files or invoke shell, MCPs or delegation. Return the structured receipt; you cannot attest independent backend execution or acceptance.\n"
-          : ""),
+      prompt: buildMultiProjectWorkerPrompt(request, options.executionControls),
       maxIterations: 1,
       idleTimeoutSeconds: 300,
       completionTimeoutSeconds: 30,

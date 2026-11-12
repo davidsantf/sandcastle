@@ -140,6 +140,7 @@ const proposalSchema = z
           "not-started",
           "read-only-invalid-receipt",
           "pre-model-catalog-authentication",
+          "prelaunch-plan-command-too-long",
         ]),
         evidenceDigest: z.string().regex(/^[a-f0-9]{64}$/),
         at: z.number(),
@@ -321,7 +322,8 @@ export function createOrchestrationProposalQueue(options: {
       kind:
         | "not-started"
         | "read-only-invalid-receipt"
-        | "pre-model-catalog-authentication" = "not-started",
+        | "pre-model-catalog-authentication"
+        | "prelaunch-plan-command-too-long" = "not-started",
     ) {
       z.string()
         .regex(/^[a-f0-9]{64}$/)
@@ -350,6 +352,9 @@ export function createOrchestrationProposalQueue(options: {
         if (kind === "pre-model-catalog-authentication")
           proposal.diagnostic =
             "Planning terminated before model execution because Microsoft 365 catalog authentication is unavailable. Original unknown launch retained without replay; restore catalog access before separately revisioned planning.";
+        if (kind === "prelaunch-plan-command-too-long")
+          proposal.diagnostic =
+            "PLAN process did not start because its bound prompt exceeded the Windows command-line limit. Original unknown launch retained without replay; use stdin transport before separately revisioned planning.";
         return snapshot(proposal);
       });
     },
