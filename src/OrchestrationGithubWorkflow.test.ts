@@ -439,6 +439,68 @@ it("keeps investigation-only work blocked even after an otherwise valid comment 
   expect(f.queue.get(f.planned.id).proposal.approval).toBeUndefined();
   expect(f.names.has("orchestration-implementation-ready")).toBe(false);
 });
+it("promotes a revisioned executable follow-up only after fresh approval of its new plan", async () => {
+  const f = await fixture();
+  f.config.runtime.planningOverrides = [
+    {
+      sourceId: "github",
+      itemId: "1",
+      investigationOnly: true,
+      template: {} as never,
+    },
+  ];
+  await f.workflow().ready(f.planned, signal());
+  f.comments.push(approvingComment());
+  await f.workflow().ready(f.planned, signal());
+  expect(f.queue.get(f.planned.id).proposal.approval).toBeUndefined();
+
+  f.config.revision++;
+  delete f.config.runtime.planningOverrides;
+  const original = f.transport.getMockImplementation()!;
+  f.transport.mockImplementation(async (...args) => {
+    const result = await original(...args);
+    if (args[1] === "POST" && args[0].endsWith("/comments")) {
+      const posted = f.comments.at(-1)!;
+      posted.created_at = "2026-11-11T21:02:00Z";
+      posted.updated_at = posted.created_at;
+    }
+    return result;
+  });
+  const item = await createOrchestrationDiscoveryAdapter(
+    f.config.discovery[0]!,
+    f.discoveryTransport,
+  ).refresh(intakeTestItem(), signal());
+  const observed = f.queue.ingest(item, f.config.revision);
+  const planned = await f.queue.plan(
+    observed.id,
+    async () => ({
+      ...intakeTestArtifacts,
+      plan: "New scoped executable helper/test plan; no external uploads.",
+    }),
+    signal(),
+  );
+  await f.workflow().ready(planned, signal());
+  expect(f.queue.get(planned.id).proposal.approval).toBeUndefined();
+  expect(f.names.has("orchestration-implementation-ready")).toBe(false);
+  await expect(
+    f.workflow().assertApproved(f.planned, signal()),
+  ).rejects.toThrow();
+
+  f.comments.push({
+    ...approvingComment(),
+    id: 101,
+    created_at: "2026-11-11T21:03:00Z",
+    updated_at: "2026-11-11T21:03:00Z",
+  });
+  await f.workflow().ready(planned, signal());
+  expect(f.queue.get(planned.id).proposal.status).toBe("approved");
+  expect(
+    [...f.names].filter((name) => orchestrationWorkflowLabels.includes(name)),
+  ).toEqual(["orchestration-implementation-ready"]);
+  await expect(
+    f.workflow().assertApproved(f.queue.get(planned.id).proposal, signal()),
+  ).resolves.toBeUndefined();
+});
 async function supersededLegacyPlan() {
   const f = await fixture(false, true);
   await f.workflow().ready(f.planned, signal());

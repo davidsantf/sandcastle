@@ -103,6 +103,19 @@ const init = Command.make(
 const list = Command.make("list", { database }, (args) =>
   withWorkspace(args.database, readWorkspaceConfiguration),
 );
+const configure = Command.make(
+  "configure",
+  { database, revision: Options.integer("revision"), file },
+  (args) =>
+    withWorkspace(args.database, (store) => {
+      const next = parseWorkspaceConfiguration(readJson(args.file));
+      if (next.revision !== args.revision)
+        throw new Error(
+          "configuration file revision must match the expected current revision",
+        );
+      return updateWorkspaceConfiguration(store, args.revision, () => next);
+    }),
+);
 const reconcilePlanning = Command.make(
   "reconcile-planning",
   { database, file },
@@ -492,6 +505,7 @@ export const orchestrationWorkspaceCommand = Command.make("workspace").pipe(
     add,
     remove,
     list,
+    configure,
     routeAdd,
     routeRemove,
     routes,

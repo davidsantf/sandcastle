@@ -75,6 +75,10 @@ Requires Node 22.13+ for this feature.
 
 For versioned local onboarding without a pre-existing PR, start with
 `sandcastle orchestrate workspace init --database <local-sqlite-file>`.
+Use revision-fenced `workspace configure --revision N --file <trusted-json>` to
+atomically advance an investigative lane to a scoped executable template and its
+matching validation. The new plan requires fresh approval; retained execution
+journals and separate upload/PR/merge permissions are unchanged.
 See [workspace setup and exact permissions](docs/agents/orchestration-workspace.md)
 and [user-local service controls](docs/agents/local-orchestration-service.md).
 GitHub sources support [linked allowed accounts](docs/agents/orchestration-workspace.md#linked-allowed-accounts):

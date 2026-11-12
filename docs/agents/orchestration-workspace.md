@@ -72,6 +72,38 @@ source IDs, stale revisions and provider mismatches fail validation.
 Configuration changes invalidate old approval bindings, never migrate approval or
 clear unknown invocations. Do not edit active unknown evidence to force recovery.
 
+## Advancing from investigation to execution
+
+An investigation-only override is a temporary scope fence, not the complete
+coding workflow. Approval of that investigative plan cannot authorize code edits.
+Once the local implementation scope is established, replace the override with a
+real executable task template, literal code/test scopes and matching trusted local
+validation. Unverified remote API details can remain an explicit upload gate while
+the offline interaction, approval and adapter-boundary code is implemented and tested.
+Never equate implementing that boundary with permission to upload an actual report.
+
+Use a revisioned, atomic configuration replacement when task scopes and validation
+must change together:
+
+```powershell
+sandcastle orchestrate workspace list --database C:\work\orchestration.sqlite > C:\work\configuration.json
+# Edit the exported trusted JSON; retain its current revision and workspace ID.
+sandcastle orchestrate workspace configure --database C:\work\orchestration.sqlite --revision 24 --file C:\work\configuration.json
+```
+
+`configure` validates the complete replacement before one configuration CAS; it
+rejects stale revisions, changed workspace identity and mismatched acceptance argv.
+It never imports, resets or modifies execution/proposal evidence. For installed
+workers, use the existing cooperative exclusive-maintenance path before changing
+scope, then restart the same canonical worker. Do not edit the live database directly.
+
+The new configuration requires a genuinely new executable plan and fresh approval
+after its publication; old plan approval is not carried forward. On approval,
+the ordinary workflow proceeds through implementation-ready, implementing,
+separate review and finished only after trusted checks and review pass. The default
+cap remains ten implementation/review pairs. PR publication, pushes, merge,
+deployment and each exact report/destination upload retain their separate grants.
+
 Native discovery and workflow reads/writes retrieve only the selected account's
 existing `gh` credential and verify its actual `/user` identity before repository
 requests. Ambient tokens cannot override this selection. Credentials stay in
