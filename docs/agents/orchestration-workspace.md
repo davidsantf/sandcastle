@@ -203,6 +203,40 @@ permits a newly revisioned corrected planning configuration only after the
 effect-free failure is independently established. Other malformed receipts,
 missing settlement evidence or retained changes still block.
 
+`"kind":"pre-model-catalog-authentication"` supports the exact Copilot CLI
+1.0.109 Microsoft 365 catalog credential-resolution failure, not arbitrary
+authentication errors. Supply `catalogLog: {"path":"<absolute original
+process-TIMESTAMP-PID.log>","digest":"<sha256>"}` alongside the original host-log
+evidence. Both log digests use the protocol's `digest(text)` convention:
+SHA-256 of `JSON.stringify` of the complete original UTF-8 text, not a raw
+file-byte hash. The verifier requires the original process to be absent, complete
+timestamped CLI diagnostics bound to the task branch/repository and launch time,
+`no_inference_bearer`, prompt failure, exit1 and completed shutdown. The host log
+must contain only the known startup/failed-catalog output, with no receipt or
+model/tool activity. Existing released-owner, zero-reservation, exact
+configuration/launch and unchanged creation-only branch/worktree gates still
+apply. Truncated, mixed, active, stale or ambiguous evidence remains held.
+
+Settlement preserves the unknown launch and does not retry it, create a plan,
+grant approval or change accounts/providers. Repair the actual catalog access
+first; any fresh planning requires a separately revisioned host configuration
+and fresh approval of its newly published plan. Microsoft 365 inference
+authentication is distinct from GitHub `gh` and ADO authentication. A present
+account is not proof of catalog access: inspect `/user` and `/model` in the
+installed CLI without sending a prompt; use its offered Microsoft Entra sign-in
+surface if interactive recovery is needed. Bare `/login` can select an existing
+GitHub account instead; verify the effective account/provider with `/user` and
+require the user's choice before accepting a different provider. Never copy host
+tokens into startup files or silently switch accounts/models as a workaround.
+
+On Windows, controlled native launches also admit the extended-path namespace
+alias of their existing canonical worktree via `--add-dir`. Long file paths can
+otherwise appear outside the CLI's ordinary-path working directory and request
+unavailable interactive path approval. This adds no different directory, model,
+shell, MCP or allow-all permission; literal task file grants are unchanged.
+An actual permission or content-exclusion denial still blocks and must not be
+bypassed with another tool or broader grants.
+
 ### Behavioral acceptance
 
 The workflow tests exercise attributed fresh approval versus third-party,

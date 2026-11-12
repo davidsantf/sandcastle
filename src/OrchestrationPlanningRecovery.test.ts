@@ -282,3 +282,284 @@ it.each([
     }
   },
 );
+
+async function catalogFixture() {
+  const f = await fixture();
+  const error =
+    "Microsoft 365 Copilot model catalog authentication is unavailable. Sign in again or check your organization's access requirements.";
+  const original = fs.readFileSync(f.log, "utf8");
+  const text =
+    original.slice(0, original.indexOf("Git worktree operation failed:")) +
+    [
+      "Setting up sandbox",
+      "Setting up sandbox done (0.3s)",
+      "Agent started",
+      "Agent invocation failed: copilot exited with code 1:",
+      "Warning: C:\\Users\\fixture\\.copilot\\agents\\devsquad.specify.agent.md: unknown field ignored: handoffs",
+      "Error: Failed to load models",
+      "",
+      `Error: ${error}`,
+      "",
+      "Copilot could not retrieve the list of available models.",
+      "",
+      "To resolve this, try the following:",
+      "  \u2022 If you set COPILOT_GITHUB_TOKEN, GH_TOKEN or GITHUB_TOKEN, verify it is a user token with Copilot access, or unset it to use your Copilot CLI login",
+      "  \u2022 Start 'copilot' and run the '/login' command to re-authenticate",
+      "  \u2022 Run 'gh auth status' to check your current authentication status",
+      "  \u2022 If the problem persists, retry later or contact support",
+      "",
+      "",
+    ].join("\n");
+  fs.writeFileSync(f.log, text);
+  const diagnosticPath = path.join(
+    f.root,
+    "process-1794428414062-2147483647.log",
+  );
+  const messages = [
+    "No model backend (auth, legacy provider, or BYOK registry) available, skipping custom agents load",
+    `dynamic context: flag=false, repo=org/api, branch=${f.task.branch}`,
+    '[rust:rt_model_provider_catalog::loki_provider] Microsoft 365 model discovery could not acquire an inference credential {"stage":"credential_resolution","operation":"discovery","reason":"no_inference_bearer"}',
+    `Error loading models: Error: ${error}`,
+    "runHeadlessMode: operation=prompt, succeeded=false",
+    "runHeadlessMode: exiting with code 1",
+    "[shutdown] Shutdown complete",
+  ];
+  const diagnostic =
+    messages
+      .map(
+        (message, index) =>
+          `${new Date(1794428414062 + index).toISOString()} [DEBUG] ${message}`,
+      )
+      .join("\n") + "\n";
+  fs.writeFileSync(diagnosticPath, diagnostic);
+  return {
+    ...f,
+    diagnostic,
+    diagnosticPath,
+    evidence: {
+      ...f.evidence,
+      kind: "pre-model-catalog-authentication",
+      logDigest: digest(text),
+      catalogLog: { path: diagnosticPath, digest: digest(diagnostic) },
+    },
+  };
+}
+
+it.each(["ordered", "asynchronous-shutdown"])(
+  "settles a proven pre-model catalog failure without replay, approval or replacing the unknown journal: %s",
+  async (logging) => {
+    const f = await catalogFixture();
+    try {
+      if (logging === "asynchronous-shutdown") {
+        const diagnostic = f.diagnostic.replace(
+          "2026-11-11T20:20:14.068Z [DEBUG] [shutdown] Shutdown complete",
+          [
+            "2026-11-11T20:20:14.067Z [DEBUG] Shutdown worker complete",
+            "2026-11-11T20:20:14.066Z [DEBUG] Shutdown background complete",
+            "2026-11-11T20:20:14.068Z [DEBUG] [shutdown] Shutdown complete",
+          ].join("\n"),
+        );
+        fs.writeFileSync(f.diagnosticPath, diagnostic);
+        f.evidence.catalogLog.digest = digest(diagnostic);
+      }
+      const launch = f.store.read(f.evidence.launchKey);
+      const result = await reconcileUnstartedWorkspacePlanning(
+        f.store,
+        f.evidence,
+      );
+      expect(result).toMatchObject({
+        status: "unknown",
+        diagnostic: expect.stringContaining(
+          "Microsoft 365 catalog authentication is unavailable",
+        ),
+        planningSettlement: { kind: "pre-model-catalog-authentication" },
+      });
+      expect(result.artifacts).toBeUndefined();
+      expect(result.approval).toBeUndefined();
+      expect(f.store.read(f.evidence.launchKey)).toEqual(launch);
+      expect(f.queue.ingest(intakeTestItem(), 2)).toEqual(result);
+      let invocations = 0;
+      await expect(
+        f.queue.plan(
+          result.id,
+          async () => {
+            invocations++;
+            throw new Error("must never replay");
+          },
+          new AbortController().signal,
+        ),
+      ).resolves.toEqual(result);
+      expect(invocations).toBe(0);
+      f.store.close();
+      f.store = new OrchestrationWorkspaceStore(
+        path.join(f.root, "fixture.sqlite"),
+      );
+      expect(
+        (await reconcileUnstartedWorkspacePlanning(f.store, f.evidence))
+          .planningSettlement,
+      ).toEqual(result.planningSettlement);
+      expect(f.store.read(f.evidence.launchKey)).toEqual(launch);
+    } finally {
+      f.store.close();
+    }
+  },
+);
+
+it.each([
+  "missing-diagnostic",
+  "diagnostic-digest",
+  "diagnostic-truncated",
+  "host-truncated",
+  "host-header-output",
+  "host-model-output",
+  "diagnostic-model-work",
+  "diagnostic-tool-work",
+  "diagnostic-mixed-invocations",
+  "wrong-branch",
+  "wrong-repository",
+  "wrong-time",
+  "diagnostic-marker-time",
+  "diagnostic-outside-process",
+  "wrong-exit",
+  "active-process",
+  "active-owner",
+  "reserved-operation",
+  "stale-configuration",
+  "stale-launch",
+  "changed-branch",
+  "retained-worktree",
+])(
+  "retains the unknown outcome with insufficient catalog evidence: %s",
+  async (change) => {
+    const f = await catalogFixture();
+    try {
+      let diagnostic = f.diagnostic;
+      if (change === "diagnostic-truncated")
+        diagnostic = diagnostic.slice(
+          0,
+          diagnostic.indexOf("[shutdown] Shutdown complete"),
+        );
+      if (change === "diagnostic-model-work")
+        diagnostic = diagnostic.replace(
+          "dynamic context:",
+          "Model invocation completed\n2026-11-11T20:20:14.062Z [DEBUG] dynamic context:",
+        );
+      if (change === "diagnostic-tool-work")
+        diagnostic = diagnostic.replace(
+          "dynamic context:",
+          "tool.execution_start\n2026-11-11T20:20:14.062Z [DEBUG] dynamic context:",
+        );
+      if (change === "diagnostic-mixed-invocations") diagnostic += f.diagnostic;
+      if (change === "wrong-branch")
+        diagnostic = diagnostic.replace(f.task.branch, "other-branch");
+      if (change === "wrong-repository")
+        diagnostic = diagnostic.replace("org/api", "other/repository");
+      if (change === "wrong-time")
+        diagnostic = diagnostic.replaceAll("20:20:14", "20:19:14");
+      if (change === "diagnostic-marker-time")
+        diagnostic = diagnostic.replace("20:20:14.067Z", "20:20:14.065Z");
+      if (change === "diagnostic-outside-process")
+        diagnostic = diagnostic.replace(
+          "2026-11-11T20:20:14.068Z",
+          "2026-11-11T20:20:14.067Z [DEBUG] Outside invocation\n2026-11-11T20:21:14.068Z [DEBUG] Outside invocation\n2026-11-11T20:20:14.068Z",
+        );
+      if (change === "wrong-exit")
+        diagnostic = diagnostic.replace(
+          "exiting with code 1",
+          "exiting with code 0",
+        );
+      fs.writeFileSync(f.diagnosticPath, diagnostic);
+      f.evidence.catalogLog.digest =
+        change === "diagnostic-digest" ? digest("wrong") : digest(diagnostic);
+      if (change === "missing-diagnostic") fs.rmSync(f.diagnosticPath);
+      if (change === "host-truncated") {
+        const text = fs.readFileSync(f.log, "utf8");
+        fs.writeFileSync(f.log, text.slice(0, text.indexOf("To resolve this")));
+      }
+      if (change === "host-header-output")
+        fs.writeFileSync(
+          f.log,
+          fs
+            .readFileSync(f.log, "utf8")
+            .replace(
+              "Setting up sandbox",
+              "Unassessed outputSetting up sandbox",
+            ),
+        );
+      if (change === "host-model-output")
+        fs.appendFileSync(
+          f.log,
+          "<orchestration-receipt>{}</orchestration-receipt>\n",
+        );
+      f.evidence.logDigest = digest(fs.readFileSync(f.log, "utf8"));
+      if (change === "active-process") {
+        const activePath = path.join(
+          f.root,
+          `process-1794428414062-${process.pid}.log`,
+        );
+        fs.copyFileSync(f.diagnosticPath, activePath);
+        f.evidence.catalogLog.path = activePath;
+      }
+      if (change === "active-owner")
+        f.store.compareAndSwap(f.ownerKey, 1, { state: "active" }, event());
+      if (change === "reserved-operation")
+        f.store.compareAndSwap(
+          `service-operations/${orchestrationServiceDigest("fixture")}`,
+          0,
+          {
+            active: [
+              {
+                id: "unsettled",
+                intentDigest: digest("unsettled"),
+                passId: "fixture",
+                projectId: "api",
+                action: "read-item",
+              },
+            ],
+            completed: 0,
+          },
+          event(),
+        );
+      if (change === "stale-configuration")
+        updateWorkspaceConfiguration(
+          f.store,
+          2,
+          (configuration) => configuration,
+        );
+      if (change === "stale-launch") {
+        const launch = f.store.read(f.evidence.launchKey);
+        f.store.compareAndSwap(
+          f.evidence.launchKey,
+          launch.version,
+          { ...(launch.value as object), configurationRevision: 1 },
+          event(),
+        );
+      }
+      if (change === "changed-branch") {
+        f.git("commit", "--allow-empty", "-m", "unassessed change");
+        f.git("branch", "-f", f.task.branch, "HEAD");
+      }
+      if (change === "retained-worktree")
+        fs.mkdirSync(
+          path.join(
+            f.root,
+            ".sandcastle",
+            "worktrees",
+            f.task.branch.replaceAll("/", "-"),
+          ),
+          { recursive: true },
+        );
+      await expect(
+        reconcileUnstartedWorkspacePlanning(f.store, f.evidence),
+      ).rejects.toThrow();
+      expect(
+        f.queue.get(f.evidence.proposalId).proposal.planningSettlement,
+      ).toBeUndefined();
+      expect(
+        f.store.read(`planning-settlement/${f.evidence.proposalId}`).value,
+      ).toBeNull();
+    } finally {
+      f.store.close();
+    }
+  },
+);

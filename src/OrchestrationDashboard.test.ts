@@ -136,6 +136,63 @@ it("shows an earlier unknown hold across source revisions without changing obser
     review: { iteration: 10, limit: 10, findings: ["Handle empty input"] },
   });
 });
+it("shows verified catalog settlement ahead of retained hub status without unblocking or hiding synchronization evidence", async () => {
+  const f = fixture();
+  try {
+    const queue = createOrchestrationProposalQueue({
+      store: f.store,
+      namespace: f.config.id,
+    });
+    const proposal = queue.ingest(
+      {
+        sourceId: "github",
+        projectId: "api",
+        id: "306",
+        kind: "issue",
+        title: "Scoped investigation",
+        body: "not public",
+        updatedAt: "2026-11-11T20:00:00Z",
+        url: "https://github.com/fixture/api/issues/306",
+        revision: "a".repeat(64),
+        feedback: [],
+        dependencies: [],
+      },
+      f.config.revision,
+    );
+    await queue.plan(
+      proposal.id,
+      async () => {
+        throw new Error("uncertain");
+      },
+      new AbortController().signal,
+    );
+    queue.settlePlanningOutcome(
+      proposal.id,
+      "b".repeat(64),
+      "pre-model-catalog-authentication",
+    );
+    f.put(githubWorkflowKey(f.config.id, "github", "306"), {
+      proposalId: proposal.id,
+      stage: "orchestration-planning",
+      sync: "blocked",
+      diagnostic: "Earlier uncertain outcome",
+    });
+    const result = await readDashboardWorkspace({
+      name: "Fixture",
+      database: f.database,
+    });
+    expect(result.proposals[0]).toMatchObject({
+      state: "unknown",
+      effectiveState: "blocked",
+      workflowSync: "blocked",
+      diagnostic: expect.stringMatching(
+        /^Planning terminated before model execution.*Microsoft 365 catalog authentication.*Hub status: Earlier uncertain outcome$/,
+      ),
+    });
+  } finally {
+    f.store.close();
+  }
+});
 it("maps real proposal and launch shapes; keeps unknown outcomes and local-proof boundaries without bodies or paths", async () => {
   const f = fixture();
   const queue = createOrchestrationProposalQueue({

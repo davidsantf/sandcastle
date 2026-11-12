@@ -84,6 +84,10 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
             throw new Error(
               "Local file root cannot be represented by literal tool approvals",
             );
+          // Native Windows reads can canonicalize long paths into this namespace.
+          // Admit only an alias of the already accessible working directory.
+          if (process.platform === "win32")
+            argv.push("--add-dir", path.toNamespacedPath(canonical));
           for (const scope of opts.scopedFiles) {
             let target = canonical;
             let directory = false;

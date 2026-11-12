@@ -162,6 +162,9 @@ describe("host-owned native execution controls", () => {
     const args = JSON.parse(result.stdout);
     expect(args).toEqual([
       special,
+      ...(process.platform === "win32"
+        ? ["--add-dir", path.toNamespacedPath(fs.realpathSync.native(cwd))]
+        : []),
       "--allow-tool",
       `read(${path.join(fs.realpathSync.native(cwd), "src", "value.txt")})`,
       "--allow-tool",
@@ -169,6 +172,43 @@ describe("host-owned native execution controls", () => {
     ]);
     await handle.close();
   });
+  it.skipIf(process.platform !== "win32")(
+    "admits only the same worktree namespace for Windows reads beyond MAX_PATH",
+    async () => {
+      const cwd = path.join(folder(), "nested".repeat(20));
+      fs.mkdirSync(cwd);
+      const scope = `${"evidence".repeat(10)}.txt`;
+      const target = path.join(cwd, scope);
+      expect(target.length).toBeGreaterThan(260);
+      fs.writeFileSync(target, "fixture");
+      const handle = await noSandbox().create({ worktreePath: cwd, env: {} });
+      try {
+        const result = await handle.execFile!(
+          process.execPath,
+          ["-e", "console.log(JSON.stringify(process.argv.slice(1)))", "--"],
+          {
+            signal: new AbortController().signal,
+            timeoutMs: 3000,
+            scopedFiles: [scope],
+          },
+        );
+        const canonical = fs.realpathSync.native(cwd);
+        const alias = path.toNamespacedPath(canonical);
+        expect(fs.realpathSync.native(alias)).toBe(canonical);
+        expect(result.exitCode, result.stderr).toBe(0);
+        expect(JSON.parse(result.stdout)).toEqual([
+          "--add-dir",
+          alias,
+          "--allow-tool",
+          `read(${path.join(canonical, scope)})`,
+          "--allow-tool",
+          `write(${path.join(canonical, scope)})`,
+        ]);
+      } finally {
+        await handle.close();
+      }
+    },
+  );
   it("kills the owned process tree on an actual deadline", async () => {
     const cwd = folder();
     const childPid = path.join(cwd, "child.pid");

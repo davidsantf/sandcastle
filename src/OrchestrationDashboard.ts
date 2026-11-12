@@ -156,6 +156,8 @@ export async function readDashboardWorkspace(
       const relevantWorkflow =
         workflow.proposalId === proposal.id ? workflow : {};
       const review = optionalRecord(relevantWorkflow.review);
+      const workflowDiagnostic = clean(relevantWorkflow.diagnostic);
+      const proposalDiagnostic = clean(proposal.diagnostic);
       const effectiveState =
         prior ||
         proposal.status === "unknown" ||
@@ -179,7 +181,16 @@ export async function readDashboardWorkspace(
         unresolvedPrior: Boolean(prior),
         diagnostic: prior
           ? `Earlier issue execution is unresolved (${prior.status}, planning/dispatch evidence retained). This observation is blocked, not runnable; no duplicate worker will launch.`
-          : clean(relevantWorkflow.diagnostic) || clean(proposal.diagnostic),
+          : proposal.planningSettlement
+            ? [
+                proposalDiagnostic,
+                workflowDiagnostic && workflowDiagnostic !== proposalDiagnostic
+                  ? `Hub status: ${workflowDiagnostic}`
+                  : "",
+              ]
+                .filter(Boolean)
+                .join(" ")
+            : workflowDiagnostic || proposalDiagnostic,
         workflowSync: clean(relevantWorkflow.sync),
         review: Object.keys(review).length
           ? {

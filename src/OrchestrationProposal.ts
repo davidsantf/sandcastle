@@ -136,7 +136,11 @@ const proposalSchema = z
       .optional(),
     planningSettlement: z
       .strictObject({
-        kind: z.enum(["not-started", "read-only-invalid-receipt"]),
+        kind: z.enum([
+          "not-started",
+          "read-only-invalid-receipt",
+          "pre-model-catalog-authentication",
+        ]),
         evidenceDigest: z.string().regex(/^[a-f0-9]{64}$/),
         at: z.number(),
       })
@@ -314,7 +318,10 @@ export function createOrchestrationProposalQueue(options: {
     settlePlanningOutcome(
       proposalId: string,
       evidenceDigest: string,
-      kind: "not-started" | "read-only-invalid-receipt" = "not-started",
+      kind:
+        | "not-started"
+        | "read-only-invalid-receipt"
+        | "pre-model-catalog-authentication" = "not-started",
     ) {
       z.string()
         .regex(/^[a-f0-9]{64}$/)
@@ -340,6 +347,9 @@ export function createOrchestrationProposalQueue(options: {
         )
           throw new Error("Proposal is not an unsettled planning-only outcome");
         proposal.planningSettlement = { kind, evidenceDigest, at: now() };
+        if (kind === "pre-model-catalog-authentication")
+          proposal.diagnostic =
+            "Planning terminated before model execution because Microsoft 365 catalog authentication is unavailable. Original unknown launch retained without replay; restore catalog access before separately revisioned planning.";
         return snapshot(proposal);
       });
     },
