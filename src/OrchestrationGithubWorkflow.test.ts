@@ -29,7 +29,11 @@ import {
   intakeTestItem,
 } from "./OrchestrationProposal.test.js";
 const signal = () => new AbortController().signal;
-async function fixture(labelOnly = false, legacyRevision = false) {
+async function fixture(
+  labelOnly = false,
+  legacyRevision = false,
+  artifacts = intakeTestArtifacts,
+) {
   const store = intakeTestStore();
   const config = defaultWorkspaceConfiguration("workflow");
   const source = orchestrationDiscoverySourceSchema.parse({
@@ -111,7 +115,7 @@ async function fixture(labelOnly = false, legacyRevision = false) {
   const proposal = queue.ingest(item, config.revision);
   const planned = await queue.plan(
     proposal.id,
-    async () => intakeTestArtifacts,
+    async () => artifacts,
     signal(),
   );
   const transport = vi.fn<GithubWorkflowTransport>(
@@ -208,6 +212,45 @@ const approvingComment = () => ({
   user: { login: "OWNER" },
   created_at: "2026-11-11T21:01:00Z",
   updated_at: "2026-11-11T21:01:00Z",
+});
+it("publishes complete bounded multi-phase plans above the former conservative limit without truncation", async () => {
+  const artifacts = {
+    ...intakeTestArtifacts,
+    investigation: "I".repeat(14267),
+    specification: "S".repeat(13022),
+    plan: "P".repeat(31146),
+  };
+  const f = await fixture(false, false, artifacts);
+  await f.workflow().ready(f.planned, signal());
+  expect(f.comments).toHaveLength(1);
+  const body = f.comments[0]!.body;
+  expect(body.length).toBeGreaterThan(58000);
+  expect(body.length).toBeLessThan(63000);
+  for (const artifact of [
+    artifacts.investigation,
+    artifacts.specification,
+    artifacts.plan,
+  ])
+    expect(body).toContain(artifact);
+  f.comments.push(approvingComment());
+  await f.workflow().ready(f.planned, signal());
+  const approved = f.queue.get(f.planned.id).proposal;
+  expect(approved.status).toBe("approved");
+  await f.workflow().assertApproved(approved, signal());
+});
+it("rejects oversized plan publication before any comment or stage mutation", async () => {
+  const f = await fixture(false, false, {
+    ...intakeTestArtifacts,
+    plan: "P".repeat(62000),
+  });
+  await expect(f.workflow().ready(f.planned, signal())).rejects.toThrow(
+    "Workflow comment exceeds safe publication boundaries",
+  );
+  expect(f.comments).toHaveLength(0);
+  expect(f.transport.mock.calls.every(([, method]) => method === "GET")).toBe(
+    true,
+  );
+  expect(f.names).toEqual(new Set(["orchestration-ready", "unrelated"]));
 });
 it("carries the source account binding through every workflow read/write without substituting the approver", async () => {
   const f = await fixture();

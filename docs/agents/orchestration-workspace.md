@@ -74,6 +74,11 @@ clear unknown invocations. Do not edit active unknown evidence to force recovery
 
 ## Advancing from investigation to execution
 
+Plan publication preserves complete investigation, specification and plan
+artifacts. Workflow comment bodies are limited to62,000 characters before the
+binding marker, leaving headroom below GitHub's issue-comment limit. Oversized
+or unsafe content is rejected before the comment write, never truncated.
+
 An investigation-only override is a temporary scope fence, not the complete
 coding workflow. Approval of that investigative plan cannot authorize code edits.
 Once the local implementation scope is established, replace the override with a

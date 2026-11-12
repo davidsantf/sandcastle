@@ -559,7 +559,7 @@ export function createGithubWorkflow(options: {
   ) => {
     const { endpoint } = sourceFor(proposal);
     if (
-      body.length > 58000 ||
+      body.length > 62000 ||
       /(?:gh[pousr]_[A-Za-z0-9]{20,}|Bearer [A-Za-z0-9._-]{20,}|-----BEGIN .*PRIVATE KEY)/.test(
         body,
       )
