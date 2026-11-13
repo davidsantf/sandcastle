@@ -30,6 +30,7 @@ export * from "./OrchestrationNativeReview.js";
 export * from "./OrchestrationPlanningRecovery.js";
 export * from "./OrchestrationIssueLimits.js";
 export * from "./OrchestrationIssueHistory.js";
+export * from "./OrchestrationImplementationRetention.js";
 export * from "./OrchestrationGithubWorkflow.js";
 export * from "./OrchestrationWorkflowContract.js";
 export * from "./OrchestrationFocus.js";

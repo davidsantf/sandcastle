@@ -35,6 +35,7 @@ import {
 import {
   createOrchestrationProposalQueue,
   parseOrchestrationProposal,
+  priorProposalExecutionHold,
   type OrchestrationProposal,
 } from "./OrchestrationProposal.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
@@ -114,6 +115,57 @@ function approved(proposal: OrchestrationProposal) {
   return proposal.artifacts;
 }
 
+/** Rehydrate the same approved catalog for dispatch and host-only recovery. */
+export function readNativeDispatchBinding(
+  store: Pick<WorkspaceNativeTickContext["store"], "read">,
+  namespace: string,
+  id: string,
+) {
+  const record = indexSchema
+    .parse(store.read(indexKey(namespace)).value ?? [])
+    .find((entry) => parseOrchestrationProposal(entry.proposal).id === id);
+  if (!record) throw new Error("Native lifecycle binding is missing");
+  const proposal = parseOrchestrationProposal(record.proposal);
+  const template = parseOrchestrationTasks([record.template])[0]!;
+  approved(proposal);
+  if (proposal.id !== id) throw new Error("Native lifecycle identity mismatch");
+  const binding = bindingFor(proposal, template);
+  const cause = {
+    recordKey: `native-proposal:${digest(binding)}`,
+    recordVersion: 1,
+    recordDigest: digest(binding),
+  };
+  const catalog = parseOrchestrationCatalog(record.catalog);
+  const task = catalog.tasks[0];
+  if (
+    catalog.id !== `native-${digest([namespace, id]).slice(0, 32)}` ||
+    catalog.tasks.length !== 1 ||
+    catalog.projects.length !== 1 ||
+    !task ||
+    digest(task) !==
+      digest(
+        parseOrchestrationTasks([
+          {
+            ...createOrchestrationProposalTask(
+              template,
+              proposal.source,
+              proposal.configurationRevision,
+            ),
+            sourceItem: {
+              provider:
+                proposal.source.kind === "issue" ? "github" : "azure-devops",
+              id: proposal.source.id,
+              url: proposal.source.url,
+              cause,
+            },
+          },
+        ])[0],
+      )
+  )
+    throw new Error("Native lifecycle catalog binding mismatch");
+  return { proposal, template, binding, cause, catalog, task };
+}
+
 /** Host-only bridge. A dispatch receipt acknowledges admission, never completion. */
 export function createWorkspaceNativeDispatcher(options: {
   context: WorkspaceNativeTickContext;
@@ -151,52 +203,8 @@ export function createWorkspaceNativeDispatcher(options: {
     store,
     namespace: configuration.id,
   });
-  const read = (id: string) => {
-    const record = records().find(
-      (entry) => parseOrchestrationProposal(entry.proposal).id === id,
-    );
-    if (!record) throw new Error("Native lifecycle binding is missing");
-    const proposal = parseOrchestrationProposal(record.proposal);
-    const template = parseOrchestrationTasks([record.template])[0]!;
-    approved(proposal);
-    if (proposal.id !== id)
-      throw new Error("Native lifecycle identity mismatch");
-    const binding = bindingFor(proposal, template);
-    const cause = {
-      recordKey: `native-proposal:${digest(binding)}`,
-      recordVersion: 1,
-      recordDigest: digest(binding),
-    };
-    const catalog = parseOrchestrationCatalog(record.catalog);
-    const task = catalog.tasks[0];
-    if (
-      catalog.id !== `native-${digest([configuration.id, id]).slice(0, 32)}` ||
-      catalog.tasks.length !== 1 ||
-      catalog.projects.length !== 1 ||
-      !task ||
-      digest(task) !==
-        digest(
-          parseOrchestrationTasks([
-            {
-              ...createOrchestrationProposalTask(
-                template,
-                proposal.source,
-                proposal.configurationRevision,
-              ),
-              sourceItem: {
-                provider:
-                  proposal.source.kind === "issue" ? "github" : "azure-devops",
-                id: proposal.source.id,
-                url: proposal.source.url,
-                cause,
-              },
-            },
-          ])[0],
-        )
-    )
-      throw new Error("Native lifecycle catalog binding mismatch");
-    return { proposal, template, binding, cause, catalog, task };
-  };
+  const read = (id: string) =>
+    readNativeDispatchBinding(store, configuration.id, id);
   const advance = async (id: string, signal: AbortSignal) => {
     if (!available)
       throw new Error("Native dispatch requires the fenced same-file journal");
@@ -235,6 +243,11 @@ export function createWorkspaceNativeDispatcher(options: {
         configuration.revision !== proposal.configurationRevision ||
         configuration.runtime.executionTrust !== "trusted-local" ||
         !currentSource ||
+        priorProposalExecutionHold(
+          proposal,
+          queue.list().map((entry) => entry.proposal),
+          { configuration, store },
+        ) ||
         !policyMatches ||
         !current ||
         !["approved", "dispatching", "dispatched", "unknown"].includes(
@@ -581,6 +594,16 @@ export function createWorkspaceNativeDispatcher(options: {
       signal: AbortSignal,
     ) {
       approved(proposal);
+      if (
+        priorProposalExecutionHold(
+          proposal,
+          queue.list().map((entry) => entry.proposal),
+          { configuration, store },
+        )
+      )
+        throw new Error(
+          "Earlier execution remains held; exact retained continuation evidence is required",
+        );
       if (
         !available ||
         item.sourceId !== proposal.source.sourceId ||

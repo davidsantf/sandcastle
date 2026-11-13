@@ -566,6 +566,76 @@ plan or proves completion. Post-edit execution recovery and independent
 completion remain separate evidence gates. Do not copy/reset the canonical
 database to evade a hold or recover an allowance.
 
+## Retained partial implementation and fresh-plan continuation
+
+A credit-limited implementation can make useful edits without producing a
+completed receipt. It is not a no-effects planning failure. Do not clear the
+journal, reopen the original invocation, or repeat its prompt.
+
+After stopping and settling service ownership, the host can retain exactly
+evidenced partial edits:
+
+```powershell
+sandcastle orchestrate workspace retain-interrupted-implementation --database C:\work\orchestration.sqlite --file C:\work\implementation-evidence.json
+```
+
+The bounded evidence file supplies `proposalId`, `launchKey`, `launchVersion`,
+`launchDigest`, `hostLogDigest`, `sessionId`, `sessionDigest`,
+`processLogFilename`, `processLogDigest`, `baseRevision` and
+`files: [{path, sha256}]`. Launch/host digests use Sandcastle's canonical JSON
+digest; session/process/file digests are raw SHA256. Use the existing canonical
+database, not a copied or newly initialized ledger.
+
+This narrow recovery requires the unchanged original configuration, human
+approval, native catalog/request/launch bindings and unknown implementation
+journal; exact charged terminal accounting and credit-limit warning; and a
+closed session/process with the original PID absent. Only the original
+file-only `view`/`apply_patch` session shape is accepted. Runtime-reported model
+metadata is checked, not promoted into account or independent-backend attestation.
+Dependencies, contracts, extra changed files, changed evidence or ambiguous
+execution remain held.
+
+The host verifies original Git ownership, base, branch, literal file scope and
+file bytes; writes durable prepared evidence; then records a local retention
+commit with hooks/signing disabled for that command. It verifies the commit and
+unchanged worktree before finalizing the proof. A retry recognizes that exact
+commit after a host interruption rather than committing or executing twice.
+The original invocation, queue approval, launch history and journal stay
+unchanged, including their unknown outcome.
+
+Retention alone releases nothing. For an existing GitHub human-approval
+workflow, explicitly apply a **new configuration revision** with the same task
+template's `baseBranch` pinned to the returned retention commit. Preserve the
+project, source/account/approver, template scopes/acceptance, launcher,
+agent/model definitions and local tool profile. The host then permits a new
+observation and genuine plan, requiring **fresh plan-bound approval** before
+implementation on a new branch from that commit. The old approval is stale.
+Changed account/model/tools/file scope or a merely prepared retention record
+does not qualify.
+
+```mermaid
+flowchart LR
+  A[Unknown implementation] --> B[Stop owner]
+  B --> C[Verify closed credit stop]
+  C --> D[Prepare retention proof]
+  D --> E[Commit scoped edits]
+  E --> F[Verify retained commit]
+  F --> G[New revision pins commit]
+  G --> H[Publish new plan]
+  H --> I[Fresh human approval]
+  I --> J[New scoped implementation]
+  C --> K[Ambiguous: remain held]
+  J --> L[Independent completion gates]
+```
+
+Historical usage still needs its separate complete audit. A new planning branch
+consumes the next cumulative cycle; retention itself does not spend credits or
+reset the ten-cycle counter. Credit/overshoot holds, host acceptance, separate
+review and mandatory independent-backend proof remain unchanged. The native
+wiring still lacks that final independent proof: this command cannot label an
+issue finished, create/register a PR, push, upload, merge or deploy. Those are
+separate integration/authorization gates, not consequences of preserving edits.
+
 ## Polling and local control
 
 ```powershell

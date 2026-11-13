@@ -495,11 +495,14 @@ const git = (
   });
 
 /** File-only workers cannot run Git. Commit only inspected edits on the exact owned branch. */
-async function recordScopedLocalChanges(
+export async function recordScopedLocalChanges(
   root: string,
   request: OrchestrationWorkerRequest,
   signal: AbortSignal,
+  retentionDigest?: string,
 ) {
+  if (retentionDigest && !/^[a-f0-9]{64}$/.test(retentionDigest))
+    throw new Error("Invalid interrupted-edit retention proof");
   const canonical = await realpath(root);
   const commonDirectory = async (directory: string) =>
     realpath(
@@ -594,7 +597,9 @@ async function recordScopedLocalChanges(
         "user.email=orchestration@example.invalid",
         "commit",
         "-m",
-        "Record host-scoped local orchestration edit",
+        retentionDigest
+          ? `Retain interrupted orchestration edits ${retentionDigest}`
+          : "Record host-scoped local orchestration edit",
         "-m",
         "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
       ],

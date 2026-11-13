@@ -57,7 +57,8 @@ export type OrchestrationIntakeAction = WorkspaceAction;
 export type OrchestrationNativeConfiguration = Pick<
   WorkspaceConfiguration,
   "id" | "revision" | "projects" | "discovery" | "focus"
->;
+> &
+  Partial<Pick<WorkspaceConfiguration, "taskTemplates" | "runtime">>;
 export interface OrchestrationNativeTickContext {
   configuration: OrchestrationNativeConfiguration;
   store: OrchestrationIntakeStore;
@@ -392,10 +393,11 @@ export function createOrchestrationNativeTick(options: {
       signal.throwIfAborted();
       if (!adapters.has(item.sourceId)) continue;
       if (
-        ["observed", "ready"].includes(proposal.status) &&
+        ["observed", "ready", "approved"].includes(proposal.status) &&
         priorProposalExecutionHold(
           proposal,
           queue.list().map((entry) => entry.proposal),
+          { configuration, store },
         )
       ) {
         diagnostics.push(

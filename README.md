@@ -161,6 +161,14 @@ without explicit user acceptance of that limitation, inference is blocked.
 This does not make the CLI a hard financial ceiling or settle unknown execution.
 See [issue accounting](docs/agents/orchestration-workspace.md#cumulative-issue-credits-and-cycles).
 
+For an interrupted local-files implementation with proven closed credit-stop
+evidence, `workspace retain-interrupted-implementation` can preserve its exact
+scoped edits in an evidence-bound local commit without changing the unknown
+invocation. A newer configuration pinned to that commit can publish a fresh plan
+and obtain fresh human approval; it cannot broaden account/model/tool/file scope
+or bypass cumulative spending, independent completion or publication gates.
+See [partial-edit continuation](docs/agents/orchestration-workspace.md#retained-partial-implementation-and-fresh-plan-continuation).
+
 Optional revisioned `runtime.localValidation` registers exact shell-free host
 check argv against the implementation's pinned detached Git snapshot. Each
 check must match trusted template acceptance and return a nonzero structured

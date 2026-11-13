@@ -48,6 +48,7 @@ import { runLocalOrchestrationPass } from "./LocalOrchestrationService.js";
 import { retryOrchestrationDiscovery } from "./OrchestrationNativeHost.js";
 import { reconcileUnstartedWorkspacePlanning } from "./OrchestrationPlanningRecovery.js";
 import { reconcileIssueAccounting } from "./OrchestrationIssueHistory.js";
+import { retainInterruptedWorkspaceImplementation } from "./OrchestrationImplementationRetention.js";
 
 const database = Options.text("database").pipe(
   Options.withDescription(
@@ -140,6 +141,19 @@ const reconcileUsage = Command.make(
     withWorkspace(args.database, (store) =>
       reconcileIssueAccounting(store, readJson(args.file)),
     ),
+);
+const retainImplementation = Command.make(
+  "retain-interrupted-implementation",
+  { database, file },
+  (args) =>
+    Effect.tryPromise(async (signal) => {
+      const result = await retainInterruptedWorkspaceImplementation(
+        path.resolve(args.database),
+        readJson(args.file),
+        signal,
+      );
+      console.log(JSON.stringify(result, null, 2));
+    }),
 );
 const migrate = Command.make("migrate", { database }, (args) =>
   withWorkspace(args.database, migrateWorkspaceConfiguration),
@@ -533,6 +547,7 @@ export const orchestrationWorkspaceCommand = Command.make("workspace").pipe(
     review,
     reconcilePlanning,
     reconcileUsage,
+    retainImplementation,
     ...createWorkspaceServiceCommands(runWorkspaceNativeTick),
   ]),
 );

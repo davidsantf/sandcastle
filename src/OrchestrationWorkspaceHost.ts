@@ -411,6 +411,7 @@ export function createWorkspaceNativeTick(
           priorProposalExecutionHold(
             proposal,
             queue.list().map((entry) => entry.proposal),
+            { configuration, store: context.store },
           )
         )
           continue;

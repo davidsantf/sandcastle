@@ -291,6 +291,7 @@ export function createGithubWorkflow(options: {
       priorProposalExecutionHold(
         proposal,
         queue.list().map((entry) => entry.proposal),
+        { configuration: config, store },
       )
     )
       throw new Error(

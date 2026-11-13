@@ -174,6 +174,7 @@ export async function readDashboardWorkspace(
       const prior = priorProposalExecutionHold(
         proposal,
         entries.map((entry) => entry.proposal),
+        { configuration: config, store },
       );
       const workflow = optionalRecord(
         store.read(
