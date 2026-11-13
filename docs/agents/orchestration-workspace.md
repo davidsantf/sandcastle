@@ -373,6 +373,17 @@ effects and never reruns the initial implementation or fabricates its receipt.
 Interrupted reassessment remains unknown; clean local review still holds for
 independent critical/final proof and separately authorized publication.
 
+An expired unknown loop may resume **only its reserved, proven-unadmitted fix**.
+The stock host requires the exact completed subordinate plan and current binding,
+settled complete issue accounting, exclusive fenced ownership, and no budget
+invocation or local execution record (including tombstones) for the old fix.
+An atomic one-time window records the expired deadline, old invocation and
+evidence digests before a distinct fix invocation. Attempts/cycles and the old
+plan/reservation remain; a crash after rearm does not grant another window.
+Admitted or ambiguous work stays unknown. Pure Git/receipt checks reuse the same
+pass's fenced approval observation; actual model admission, host validation and
+remote effects still perform their fresh authority checks.
+
 Host-only `runtime.planningOverrides` can select an exact source/item
 `investigationOnly:true` template with literal files and pinned base. This does
 not grant implementation even if an approval label is later added. Broader work

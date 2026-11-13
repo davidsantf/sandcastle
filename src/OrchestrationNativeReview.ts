@@ -49,6 +49,11 @@ export interface NativeReviewLoopOptions {
   maxIterations?: number;
   planRepairs?: boolean;
   repairValidation?: boolean;
+  resumeUnadmittedFix?: {
+    recordDigest: string;
+    invocation: string;
+    proofDigest: string;
+  };
   timeoutMs: number;
   signal: AbortSignal;
   execute: (
@@ -91,6 +96,17 @@ const recordSchema = z.strictObject({
   state: z.enum(["running", "clean", "failed", "unknown", "exhausted"]),
   findings: z.array(z.string()),
   findingsSource: z.enum(["host-validation", "review"]).optional(),
+  executionWindows: z
+    .array(
+      z.strictObject({
+        previousDeadline: z.number().int().positive(),
+        deadline: z.number().int().positive(),
+        invocation: z.string().min(1),
+        recordDigest: z.string().regex(/^[a-f0-9]{64}$/),
+        proofDigest: z.string().regex(/^[a-f0-9]{64}$/),
+      }),
+    )
+    .optional(),
   evidence: z.string(),
   history: z
     .array(
@@ -114,6 +130,38 @@ const recordSchema = z.strictObject({
 });
 
 export type NativeReviewRecord = z.infer<typeof recordSchema>;
+
+export function expiredUnadmittedNativeFix(
+  record: NativeReviewRecord | null,
+  now = Date.now(),
+) {
+  const last = record?.history.at(-1);
+  const plan = record?.history.at(-2);
+  return record?.state === "unknown" &&
+    record.deadline <= now &&
+    last?.stage === "fix" &&
+    last.state === "reserved" &&
+    !last.receipt &&
+    !last.resultingRevision &&
+    last.revision === record.revision &&
+    last.bindingDigest === record.bindingDigest &&
+    plan?.stage === "plan" &&
+    plan.state === "completed" &&
+    plan.receipt?.kind === "completed" &&
+    !Object.keys(plan.receipt.amendments ?? {}).length &&
+    !plan.receipt.findings.some((finding) =>
+      finding.trimStart().startsWith("APPROVAL_REQUIRED:"),
+    ) &&
+    plan.bindingDigest === record.bindingDigest &&
+    plan.revision === record.revision &&
+    plan.resultingRevision === record.revision &&
+    plan.attempt === last.attempt &&
+    !record.executionWindows?.some(
+      (window) => window.invocation === last.invocation,
+    )
+    ? last
+    : null;
+}
 
 export function readNativeReviewRecord(
   store: Pick<WorkspaceStore, "read">,
@@ -201,6 +249,38 @@ export async function runNativeReviewLoop(
     evidence: record.evidence,
     attempts: record.attempts,
   });
+  let resumeFix = false;
+  if (options.resumeUnadmittedFix) {
+    const proof = options.resumeUnadmittedFix;
+    const pending = expiredUnadmittedNativeFix(record);
+    if (
+      !pending ||
+      pending.invocation !== proof.invocation ||
+      digest(snapshot.value) !== proof.recordDigest ||
+      !/^[a-f0-9]{64}$/.test(proof.proofDigest) ||
+      record.bindingDigest !== digest(record.binding) ||
+      record.bindingDigest !== bindingDigest ||
+      record.maxIterations !== maxIterations ||
+      record.revision !== options.revision ||
+      options.signal.aborted
+    )
+      throw new Error("Unadmitted repair continuation proof changed");
+    const deadline = Date.now() + options.timeoutMs;
+    record.executionWindows = [
+      ...(record.executionWindows ?? []),
+      {
+        previousDeadline: record.deadline,
+        deadline,
+        invocation: pending.invocation,
+        recordDigest: proof.recordDigest,
+        proofDigest: proof.proofDigest,
+      },
+    ];
+    record.deadline = deadline;
+    record.state = "running";
+    write();
+    resumeFix = true;
+  }
   const remaining = Math.min(
     options.timeoutMs,
     Math.max(0, record.deadline - Date.now()),
@@ -316,7 +396,7 @@ export async function runNativeReviewLoop(
     validation: NativeReviewValidation,
   ) => {
     await exactRevision(record.revision);
-    const previous = record.history.at(-1);
+    const previous = record.history.at(stage === "fix" && resumeFix ? -2 : -1);
     const repairPlan =
       previous?.stage === "plan" && previous.receipt?.kind === "completed"
         ? previous.receipt.artifact
@@ -423,7 +503,7 @@ export async function runNativeReviewLoop(
         "failed",
         "Native review binding changed; retained attempt budget cannot reset",
       );
-    if (snapshot.value != null) {
+    if (snapshot.value != null && !resumeFix) {
       if (record.state === "running")
         return await block(
           "unknown",
@@ -453,6 +533,22 @@ export async function runNativeReviewLoop(
     }
     write();
     let validation = await validationFor(record.revision);
+    if (resumeFix) {
+      const fixed = await invoke("fix", validation);
+      resumeFix = false;
+      if (
+        fixed.receipt.kind !== "completed" ||
+        Object.keys(fixed.receipt.amendments ?? {}).length ||
+        fixed.actual === record.revision
+      )
+        return await block(
+          "unknown",
+          "Resumed repair lacks a completed unchanged-scope new revision",
+        );
+      record.revision = fixed.actual;
+      write();
+      validation = await validationFor(record.revision);
+    }
     while (true) {
       if (validation.state === "failed") {
         const finding = `Host local validation failed: ${validation.diagnostic ?? ""}`;

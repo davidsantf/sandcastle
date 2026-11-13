@@ -156,6 +156,10 @@ also enters the bounded scoped repair loop before separate read-only review.
 An older completed implementation held on failed acceptance can resume assessment
 from its exact journal/request/launch evidence without replaying implementation.
 Unknown outcomes, repeated failures and missing independent final proof still stop.
+An expired reserved repair can receive one audited bounded recovery window only
+when the fenced stock host proves no issue-budget or local execution admission,
+and retains its completed subordinate plan. Admitted or ambiguous work never
+extends automatically; the original implementation and plan are not replayed.
 
 Optional revisioned `runtime.issueLimits` adds cumulative **per-issue** AI-credit
 accounting and a ten-cycle plan/implement/review limit across proposal and

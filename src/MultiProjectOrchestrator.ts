@@ -57,6 +57,8 @@ export interface MultiProjectHost {
     signal: AbortSignal,
     reserve: () => void,
   ): Promise<OrchestrationPolicyEvidence | null>;
+  /** Explicit host proof is required to continue an interrupted local assessment. */
+  resumeInterruptedPhase?: MultiProjectHost["resumePhase"];
   /** Closed partial effects may unblock only the exact host-verified successor, never replay the old invocation. */
   continueReservation?(
     reservation: ReturnType<MultiProjectJournal["allReservations"]>[number],
@@ -1158,9 +1160,15 @@ export async function runMultiProjectOrchestrationPass(options: {
     }
     journal.recover(catalog.id, lease);
     const resumeRecordedPhases = async () => {
-      if (!host.resumePhase) return;
+      if (!host.resumePhase && !host.resumeInterruptedPhase) return;
       for (const original of journal.states(catalog.id)) {
-        if (original.status !== "needs-input") continue;
+        const resume =
+          original.status === "needs-input"
+            ? host.resumePhase
+            : original.status === "unknown"
+              ? host.resumeInterruptedPhase
+              : undefined;
+        if (!resume) continue;
         const task = catalog.tasks.find(
           (task) => taskKey(task) === original.key,
         )!;
@@ -1196,7 +1204,7 @@ export async function runMultiProjectOrchestrationPass(options: {
         try {
           outcome = await bounded(
             (signal) =>
-              host.resumePhase!(structuredClone(original), signal, () => {
+              resume.call(host, structuredClone(original), signal, () => {
                 if (reserved)
                   throw new Error("Phase reassessment already reserved");
                 reserved = update(
@@ -1234,12 +1242,21 @@ export async function runMultiProjectOrchestrationPass(options: {
           stop(reserved, "Reserved phase reassessment has no outcome", true);
           continue;
         }
-        const resolved = await host.resolveRevision(
-          projects.get(task.projectId)!,
-          task,
-          controller.signal,
-          original.baseRevision,
-        );
+        let resolved: string | undefined;
+        try {
+          resolved = await host.resolveRevision(
+            projects.get(task.projectId)!,
+            task,
+            controller.signal,
+            original.baseRevision,
+          );
+        } catch {
+          outcome = {
+            ...outcome,
+            state: "unknown",
+            evidence: `Phase reassessment current revision verification failed; no worker replay. ${outcome.evidence}`,
+          };
+        }
         const valid =
           outcome.state !== "passed" &&
           validRevision(outcome.revision) &&
@@ -1268,7 +1285,7 @@ export async function runMultiProjectOrchestrationPass(options: {
             revision: valid ? outcome.revision : original.revision,
             reason: valid
               ? outcome.evidence
-              : "Phase reassessment lacks exact revision-bound hold evidence",
+              : `Phase reassessment lacks exact revision-bound hold evidence: ${outcome.evidence}`,
           },
           "phase-reassessment-recorded",
         );

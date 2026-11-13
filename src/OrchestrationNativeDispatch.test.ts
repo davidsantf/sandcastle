@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -17,6 +17,12 @@ import type { WorkspaceNativeLifecycleHost } from "./OrchestrationNativePublicat
 import { createWorkspaceNativeDispatcher } from "./OrchestrationNativeDispatch.js";
 import * as nativePublisher from "./OrchestrationNativePublisher.js";
 import * as nativeReview from "./OrchestrationNativeReview.js";
+import * as nativeUsage from "./OrchestrationCopilotUsage.js";
+import {
+  issueLimitsKey,
+  issueLimitsRecordSchema,
+  nativeIssueIdentity,
+} from "./OrchestrationIssueLimits.js";
 import { createConfiguredDevsquadProposalPlanner } from "./OrchestrationNativeHost.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
 import { noSandbox } from "./sandboxes/no-sandbox.js";
@@ -62,6 +68,7 @@ vi.mock("node:child_process", async (original) => {
 const fixtures: { directory: string; store: OrchestrationWorkspaceStore }[] =
   [];
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.mocked(run).mockReset();
   nativeHelp = controlledHelp;
   for (const f of fixtures.splice(0)) {
@@ -1054,8 +1061,17 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
       f.store.read(nativeReviewKey(config.id, "assigned/api/1")).value,
     ).toMatchObject({ state: "exhausted", attempts: 10 });
   });
-  it.each(["new", "pre-upgrade-recorded"] as const)(
-    "repairs actual failed acceptance then separately reviews on the public native path: %s",
+  it.each([
+    "new",
+    "pre-upgrade-recorded",
+    "rearm",
+    "rearm-local-record",
+    "rearm-local-tombstone",
+    "rearm-budget-reserved",
+    "rearm-plan-mismatch",
+    "revoked-before-review",
+  ] as const)(
+    "handles actual failed acceptance and proof-bound recovery on the public native path: %s",
     async (mode) => {
       const f = await fixture("github", "execute", true, controls);
       const check = {
@@ -1086,6 +1102,16 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
             ...current.runtime,
             localValidation: [check],
             reviewLoop: { maxIterations: 10 },
+            ...(mode.startsWith("rearm")
+              ? {
+                  issueLimits: {
+                    account: "owner",
+                    creditEnforcement: "none" as const,
+                    acceptResponseOvershoot: false,
+                    maxCycles: 10 as const,
+                  },
+                }
+              : {}),
           },
         }),
       );
@@ -1110,6 +1136,21 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
         configurationRevision: configuration.revision,
         decision: "approve",
       });
+      if (mode === "revoked-before-review") {
+        const realLoop = nativeReview.runNativeReviewLoop;
+        vi.spyOn(nativeReview, "runNativeReviewLoop").mockImplementationOnce(
+          (options) =>
+            realLoop({
+              ...options,
+              validate: async (...args) => {
+                const validation = await options.validate(...args);
+                if (args[0] !== options.revision)
+                  f.raw.body = "Changed source after fresh host validation";
+                return validation;
+              },
+            }),
+        );
+      }
       const implement = vi.mocked(run).getMockImplementation()!;
       const phases: string[] = [];
       vi.mocked(run).mockImplementation(async (options) => {
@@ -1142,11 +1183,12 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
             "-m",
             "fixture scoped acceptance repair",
           );
-        } else {
-          expect(request.stage).toBe("review");
+        } else if (request.stage === "review") {
           expect(JSON.parse(request.artifacts.verify!).validation.state).toBe(
             "passed",
           );
+        } else {
+          expect(request.stage).toBe("plan");
         }
         return {
           branch: request.task.branch,
@@ -1162,6 +1204,139 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
           },
         };
       });
+      if (mode.startsWith("rearm")) {
+        const issue = nativeIssueIdentity(configuration.projects[0]!.hub, "1");
+        expect(
+          f.store.compareAndSwap(
+            issueLimitsKey(configuration.id, issue),
+            0,
+            issueLimitsRecordSchema.parse({
+              schemaVersion: 1,
+              issue,
+              account: "owner",
+              creditEnforcement: "none",
+              historicalUsageKnown: true,
+              historicalNanoAiu: 0,
+              historicalCycles: 0,
+              cycles: [],
+              invocations: [],
+            }),
+            {
+              kind: "fixture-known-zero-history",
+              at: new Date().toISOString(),
+            },
+          ),
+        ).toBe(true);
+        // Mock billing/model transport, retaining real stock admission, SQLite and Git.
+        vi.spyOn(nativeUsage, "createCopilotUsageCollector").mockImplementation(
+          (request) => ({
+            capture: () => {},
+            finish: async () => ({
+              state: "complete",
+              sessionId: randomUUID(),
+              sessionDigest: digest(request),
+              totalNanoAiu: 100,
+            }),
+          }),
+        );
+        const realLoop = nativeReview.runNativeReviewLoop;
+        vi.spyOn(nativeReview, "runNativeReviewLoop").mockImplementationOnce(
+          (options) =>
+            realLoop({
+              ...options,
+              onStage: async (event) => {
+                if (event.stage === "implementing")
+                  throw new Error("Fixture stopped before repair admission");
+                await options.onStage?.(event);
+              },
+            }),
+        );
+        const interrupted = await f.pass(configuration);
+        expect(phases, JSON.stringify(interrupted)).toEqual([
+          "implement",
+          "plan",
+        ]);
+        const key = nativeReview.nativeReviewKey(
+          configuration.id,
+          "assigned/api/1",
+        );
+        const snapshot = f.store.read(key);
+        const record = nativeReview.readNativeReviewRecord(f.store, key)!;
+        expect(record.state).toBe("unknown");
+        const pending = record.history.at(-1)!;
+        expect(pending).toMatchObject({ stage: "fix", state: "reserved" });
+        expect(
+          f.store.compareAndSwap(
+            key,
+            snapshot.version,
+            {
+              ...record,
+              deadline: Date.now() - 1,
+            },
+            { kind: "fixture-expired-window", at: new Date().toISOString() },
+          ),
+        ).toBe(true);
+        const launchKey = `local-execution/${digest([configuration.id, pending.invocation])}`;
+        if (mode === "rearm-local-record" || mode === "rearm-local-tombstone") {
+          expect(
+            f.store.compareAndSwap(
+              launchKey,
+              0,
+              mode === "rearm-local-record" ? { outcome: "admitted" } : null,
+              {
+                kind: "fixture-ambiguous-launch",
+                at: new Date().toISOString(),
+              },
+            ),
+          ).toBe(true);
+        }
+        if (mode === "rearm-budget-reserved") {
+          const ledgerKey = issueLimitsKey(
+            configuration.id,
+            nativeIssueIdentity(configuration.projects[0]!.hub, "1"),
+          );
+          const ledger = f.store.read(ledgerKey);
+          const value = issueLimitsRecordSchema.parse(ledger.value);
+          value.invocations.push({
+            invocation: pending.invocation,
+            requestDigest: pending.requestDigest,
+            stage: "fix",
+            branch: configuration.taskTemplates[0]!.branch,
+            cycle: 1,
+            state: "reserved",
+          });
+          expect(
+            f.store.compareAndSwap(ledgerKey, ledger.version, value, {
+              kind: "fixture-ambiguous-budget",
+              at: new Date().toISOString(),
+            }),
+          ).toBe(true);
+        }
+        if (mode === "rearm-plan-mismatch") {
+          const planKey = `local-execution/${digest([configuration.id, record.history.at(-2)!.invocation])}`;
+          const prior = f.store.read(planKey);
+          const value = z
+            .object({ requestDigest: z.string() })
+            .passthrough()
+            .parse(prior.value);
+          expect(
+            f.store.compareAndSwap(
+              planKey,
+              prior.version,
+              { ...value, requestDigest: digest("different plan") },
+              { kind: "fixture-mixed-plan", at: new Date().toISOString() },
+            ),
+          ).toBe(true);
+        }
+        if (mode !== "rearm") {
+          await f.pass(configuration);
+          expect(phases).toEqual(["implement", "plan"]);
+          expect(
+            nativeReview.readNativeReviewRecord(f.store, key)?.executionWindows,
+          ).toBeUndefined();
+          return;
+        }
+      }
       if (mode === "pre-upgrade-recorded") {
         // Model the old release's acceptance hold without a review reservation.
         const oldRelease = vi
@@ -1211,7 +1386,21 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
         ).toBe(true);
       }
       const result = await f.pass(configuration);
-      expect(phases).toEqual(["implement", "fix", "review"]);
+      if (mode === "revoked-before-review") {
+        expect(phases).toEqual(["implement", "fix"]);
+        expect(
+          nativeReview.readNativeReviewRecord(
+            f.store,
+            nativeReview.nativeReviewKey(configuration.id, "assigned/api/1"),
+          )?.state,
+        ).toBe("unknown");
+        return;
+      }
+      const expected =
+        mode === "rearm"
+          ? ["implement", "plan", "fix", "review"]
+          : ["implement", "fix", "review"];
+      expect(phases).toEqual(expected);
       expect(result.result!.lifecycles[0]!.tasks[0]).toMatchObject({
         status: "needs-input",
         implementationRecorded: true,
@@ -1221,13 +1410,27 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
         "Mandatory independent",
       );
       await f.pass(configuration);
-      expect(phases).toEqual(["implement", "fix", "review"]);
+      expect(phases).toEqual(expected);
       expect(
         nativeReview.readNativeReviewRecord(
           f.store,
           nativeReview.nativeReviewKey(configuration.id, "assigned/api/1"),
         ),
       ).toMatchObject({ state: "clean", attempts: 2, backendAttested: false });
+      if (mode === "rearm") {
+        const retained = nativeReview.readNativeReviewRecord(
+          f.store,
+          nativeReview.nativeReviewKey(configuration.id, "assigned/api/1"),
+        )!;
+        expect(retained.executionWindows).toHaveLength(1);
+        const proof = f.store.read(
+          `native-repair-prelaunch/${retained.executionWindows![0]!.proofDigest}`,
+        );
+        expect(proof.value).toMatchObject({
+          recordDigest: retained.executionWindows![0]!.recordDigest,
+          evidence: { launch: { version: 0, value: null } },
+        });
+      }
     },
   );
   it("runs a real separate reviewer invocation after actual validation on the public native path without manufacturing critical proof", async () => {

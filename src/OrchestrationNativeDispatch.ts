@@ -64,10 +64,14 @@ import {
   nativeReviewKey,
   readNativeReviewRecord,
   runNativeReviewLoop,
+  expiredUnadmittedNativeFix,
 } from "./OrchestrationNativeReview.js";
 import {
   createIssueLimits,
   nativeIssueIdentity,
+  issueLimitsKey,
+  issueLimitsRecordSchema,
+  issueUsageSchema,
 } from "./OrchestrationIssueLimits.js";
 
 export type WorkspaceNativeTickContext =
@@ -288,6 +292,7 @@ export function createWorkspaceNativeDispatcher(options: {
         source.id === proposal.source.sourceId &&
         source.projectId === project.id,
     );
+    let observedCurrent = false;
     const assertCurrent = async () => {
       if (
         configuration.discovery.find(
@@ -366,7 +371,26 @@ export function createWorkspaceNativeDispatcher(options: {
         throw new Error(
           "Native lifecycle Git root/origin no longer matches registration",
         );
+      observedCurrent = true;
       return item;
+    };
+    const assertObservedCurrent = async () => {
+      signal.throwIfAborted();
+      const current = queue.get(id).proposal;
+      if (
+        !observedCurrent ||
+        !["approved", "dispatching", "dispatched"].includes(current.status) ||
+        digest(bindingFor(current, template)) !== digest(binding) ||
+        guards.some((guard) => {
+          const held = store.read(guard.key);
+          return (
+            held.version !== guard.version ||
+            digest(held.value) !== guard.valueDigest ||
+            (guard.expiresAt !== undefined && guard.expiresAt <= Date.now())
+          );
+        })
+      )
+        throw new Error("Observed native authority is stale");
     };
     const execute = createDevsquadOrchestrationWorker({
       ...setup,
@@ -409,6 +433,115 @@ export function createWorkspaceNativeDispatcher(options: {
       Date.now,
       guards,
     );
+    let resumeUnadmittedFix:
+      | { recordDigest: string; invocation: string; proofDigest: string }
+      | undefined;
+    const unadmittedRepairProof = () => {
+      const record = readNativeReviewRecord(
+        store,
+        nativeReviewKey(
+          configuration.id,
+          `${proposal.source.sourceId}/${proposal.source.projectId}/${proposal.source.id}`,
+        ),
+      );
+      const pending = expiredUnadmittedNativeFix(record);
+      const policy = configuration.runtime.issueLimits;
+      if (!record || !pending || !policy) return undefined;
+      for (const guard of guards) {
+        const held = store.read(guard.key);
+        if (
+          held.version !== guard.version ||
+          digest(held.value) !== guard.valueDigest ||
+          (guard.expiresAt !== undefined && guard.expiresAt <= Date.now())
+        )
+          return undefined;
+      }
+      const launch = store.read(
+        `local-execution/${digest([configuration.id, pending.invocation])}`,
+      );
+      const ledger = store.read(
+        issueLimitsKey(
+          configuration.id,
+          nativeIssueIdentity(project.hub, proposal.source.id),
+        ),
+      );
+      const parsed = issueLimitsRecordSchema.safeParse(ledger.value);
+      const plan = record.history.at(-2)!;
+      const plannedLaunch = store.read(
+        `local-execution/${digest([configuration.id, plan.invocation])}`,
+      );
+      const completedPlan = z
+        .object({
+          schemaVersion: z.literal(1),
+          trust: z.literal("trusted-local"),
+          backendAttested: z.literal(false),
+          stage: z.literal("plan"),
+          outcome: z.literal("completed"),
+          invocation: z.literal(plan.invocation),
+          intent: z.literal(plan.intent),
+          requestDigest: z.literal(plan.requestDigest),
+          configurationRevision: z.literal(configuration.revision),
+          usage: issueUsageSchema.refine((usage) => usage.state === "complete"),
+        })
+        .safeParse(plannedLaunch.value);
+      if (
+        launch.version !== 0 ||
+        launch.value !== null ||
+        !parsed.success ||
+        !parsed.data.historicalUsageKnown ||
+        parsed.data.account !== policy.account ||
+        parsed.data.issue !==
+          nativeIssueIdentity(project.hub, proposal.source.id) ||
+        parsed.data.invocations.some(
+          (entry) =>
+            entry.invocation === pending.invocation ||
+            entry.state !== "settled" ||
+            entry.usage?.state !== "complete",
+        ) ||
+        !parsed.data.invocations.some(
+          (entry) =>
+            entry.invocation === plan.invocation &&
+            entry.stage === "plan" &&
+            entry.requestDigest === plan.requestDigest,
+        ) ||
+        !completedPlan.success ||
+        digest(completedPlan.data.usage) !==
+          digest(
+            parsed.data.invocations.find(
+              (entry) => entry.invocation === plan.invocation,
+            )?.usage ?? null,
+          )
+      )
+        return undefined;
+      const evidence = {
+        guards,
+        issueLedger: {
+          version: ledger.version,
+          valueDigest: digest(ledger.value),
+        },
+        launch,
+        completedPlan: {
+          version: plannedLaunch.version,
+          valueDigest: digest(plannedLaunch.value),
+          invocation: plan.invocation,
+        },
+        invariant:
+          "Stock worker reserves issue usage and local execution before creating an execution process; prior owners are fenced.",
+      };
+      return {
+        recordDigest: digest(
+          store.read(
+            nativeReviewKey(
+              configuration.id,
+              `${proposal.source.sourceId}/${proposal.source.projectId}/${proposal.source.id}`,
+            ),
+          ).value,
+        ),
+        invocation: pending.invocation,
+        proofDigest: digest(evidence),
+        evidence,
+      };
+    };
     let registrationContext: OrchestrationHostRunContext | undefined;
     const publicationOnly =
       configuration.runtime.changeRequests?.some(
@@ -620,19 +753,21 @@ export function createWorkspaceNativeDispatcher(options: {
         };
       },
       async resumePhase(state, abort, reserve) {
+        const priorReview = readNativeReviewRecord(
+          store,
+          nativeReviewKey(
+            configuration.id,
+            `${proposal.source.sourceId}/${proposal.source.projectId}/${proposal.source.id}`,
+          ),
+        );
+        const continuation = priorReview ? unadmittedRepairProof() : undefined;
         if (
           !configuration.runtime.reviewLoop ||
           options.lifecycleHost ||
           state.stage !== "implement" ||
           !state.invocation ||
           !state.artifacts.implement ||
-          readNativeReviewRecord(
-            store,
-            nativeReviewKey(
-              configuration.id,
-              `${proposal.source.sourceId}/${proposal.source.projectId}/${proposal.source.id}`,
-            ),
-          ) ||
+          (priorReview && !continuation) ||
           readNativeLocalValidation(
             store,
             nativeValidationKey(configuration.id, id),
@@ -714,7 +849,31 @@ export function createWorkspaceNativeDispatcher(options: {
           return null;
         await assertCurrent();
         reserve();
+        if (continuation) {
+          const currentProof = unadmittedRepairProof();
+          if (digest(currentProof ?? null) !== digest(continuation))
+            throw new Error(
+              "Unadmitted repair evidence changed after reservation",
+            );
+          if (
+            !currentProof ||
+            !store.compareAndSwap(
+              `native-repair-prelaunch/${currentProof.proofDigest}`,
+              0,
+              currentProof,
+              {
+                kind: "native-repair-prelaunch-proof",
+                at: new Date().toISOString(),
+              },
+            )
+          )
+            throw new Error("Unadmitted repair proof reservation conflict");
+          resumeUnadmittedFix = currentProof;
+        }
         return this.assessRecordedPhase(request, state.revision, abort);
+      },
+      async resumeInterruptedPhase(state, abort, reserve) {
+        return this.resumePhase!(state, abort, reserve);
       },
       async assessPhase(request, receipt, revision, abort) {
         return this.assessRecordedPhase(request, revision, abort, receipt);
@@ -780,12 +939,13 @@ export function createWorkspaceNativeDispatcher(options: {
               configuration.runtime.reviewLoop?.maxIterations ?? 10,
             planRepairs: !!configuration.runtime.issueLimits,
             repairValidation: !!configuration.runtime.reviewLoop,
+            resumeUnadmittedFix,
             timeoutMs: configuration.focus.budgets.maxRuntimeMs,
             signal: abort,
             execute,
-            assertCurrent: async () => {
-              await assertCurrent();
-            },
+            // Pure Git/receipt checks reuse this pass's fenced observation.
+            // Every worker admission, host validation and publication still refreshes remotely.
+            assertCurrent: assertObservedCurrent,
             resolveRevision: (reviewSignal) =>
               resolveOrchestrationGitRevision(
                 project,
@@ -1165,20 +1325,23 @@ export function createWorkspaceNativeDispatcher(options: {
                 (s) =>
                   ["pending", "running"].includes(s.status) ||
                   (configuration.runtime.reviewLoop &&
-                    s.status === "needs-input" &&
+                    ["needs-input", "unknown"].includes(s.status) &&
                     s.stage === "implement" &&
                     s.artifacts.implement &&
                     readNativeLocalValidation(
                       store,
                       nativeValidationKey(configuration.id, id),
                     )?.state === "failed" &&
-                    !readNativeReviewRecord(
-                      store,
-                      nativeReviewKey(
-                        configuration.id,
-                        `${proposal.source.sourceId}/${proposal.source.projectId}/${proposal.source.id}`,
-                      ),
-                    )),
+                    (() => {
+                      const review = readNativeReviewRecord(
+                        store,
+                        nativeReviewKey(
+                          configuration.id,
+                          `${proposal.source.sourceId}/${proposal.source.projectId}/${proposal.source.id}`,
+                        ),
+                      );
+                      return !review || !!expiredUnadmittedNativeFix(review);
+                    })()),
               );
           } finally {
             journal.close();

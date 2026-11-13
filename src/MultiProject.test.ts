@@ -115,7 +115,12 @@ const host = (overrides: Partial<MultiProjectHost> = {}): MultiProjectHost => ({
   ...overrides,
 });
 
-it.each(["hold", "interrupted", "invalid-proof"] as const)(
+it.each([
+  "hold",
+  "interrupted",
+  "revision-interrupted",
+  "invalid-proof",
+] as const)(
   "reassesses completed local work under the lease without replaying or advancing: %s",
   async (mode) => {
     const source = catalog();
@@ -123,10 +128,14 @@ it.each(["hold", "interrupted", "invalid-proof"] as const)(
     const file = path.join(temp(), "phase-resume.sqlite");
     let journal = open(file);
     let revision = sha;
+    let revisionInterrupted = false;
     const execute = vi.fn(host().execute);
     const heldHost = host({
       execute,
-      resolveRevision: async () => revision,
+      resolveRevision: async () => {
+        if (revisionInterrupted) throw new Error("Revision check canceled");
+        return revision;
+      },
       assessPhase: async (request, _receipt, current) => ({
         state: request.stage === "implement" ? "blocked" : "passed",
         revision: current,
@@ -159,6 +168,7 @@ it.each(["hold", "interrupted", "invalid-proof"] as const)(
         reserve();
         expect(journal.states(c.id)[0]!.status).toBe("running");
         if (mode === "interrupted") throw new Error("Unresolved reassessment");
+        revisionInterrupted = mode === "revision-interrupted";
         revision = sha2;
         return {
           state: mode === "invalid-proof" ? "passed" : "needs-human",
@@ -187,6 +197,10 @@ it.each(["hold", "interrupted", "invalid-proof"] as const)(
         .events(c.id)
         .some((event) => event.kind === "phase-reassessment-recorded"),
     ).toBe(true);
+    if (mode === "revision-interrupted")
+      expect(result.tasks[0]!.reason).toContain(
+        "current revision verification failed",
+      );
     if (mode !== "hold") {
       await runMultiProjectOrchestrationPass({
         catalog: c,
@@ -194,6 +208,35 @@ it.each(["hold", "interrupted", "invalid-proof"] as const)(
         host: { ...heldHost, resumePhase },
       });
       expect(resumePhase).toHaveBeenCalledOnce();
+    }
+    if (mode === "interrupted") {
+      const resumeInterruptedPhase = vi.fn<
+        NonNullable<MultiProjectHost["resumeInterruptedPhase"]>
+      >(async (_state, _signal, reserve) => {
+        reserve();
+        revision = sha2;
+        return {
+          state: "needs-human",
+          revision,
+          supersedesRevision: sha,
+          evaluatedScope: 1,
+          checks: [{ name: "actual-validation", state: "passed" }],
+          evidence: "Explicit host proof permits only interrupted assessment",
+        };
+      });
+      const resumed = await runMultiProjectOrchestrationPass({
+        catalog: c,
+        journal,
+        host: { ...heldHost, resumePhase, resumeInterruptedPhase },
+      });
+      expect(resumed.tasks[0]).toMatchObject({
+        stage: "implement",
+        status: "needs-input",
+        revision: sha2,
+      });
+      expect(resumeInterruptedPhase).toHaveBeenCalledOnce();
+      expect(resumePhase).toHaveBeenCalledOnce();
+      expect(execute).toHaveBeenCalledTimes(calls);
     }
   },
 );
