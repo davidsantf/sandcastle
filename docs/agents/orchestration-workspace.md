@@ -765,6 +765,10 @@ prove live identity, hub writes, performance or deployment.
 
 ## Windows dashboard sign-in startup
 
+The read-only phase history includes sanitized retained worker diagnostics,
+including credit-limit stops, without exposing raw logs. A diagnostic does not
+settle an unknown outcome, release its execution hold or authorize a retry.
+
 The execution service's `workspace startup` command remains preview-only.
 The separate opt-in installer below registers **only the read-only dashboard**:
 

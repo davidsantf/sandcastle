@@ -225,6 +225,8 @@ it("maps real proposal and launch shapes; keeps unknown outcomes and local-proof
   f.put("local-execution/fixture", {
     stage: "specify",
     outcome: "unknown",
+    diagnostic:
+      "Copilot session credit limit exhausted (30.20648 AI credits used); token=abc C:\\private\\path",
     requestedAgent: "devsquad:devsquad.specify",
     taskId: "fixture-task",
     configurationRevision: f.config.revision,
@@ -264,6 +266,8 @@ it("maps real proposal and launch shapes; keeps unknown outcomes and local-proof
   expect(result.phases[0]).toMatchObject({
     stage: "specify",
     outcome: "unknown",
+    diagnostic:
+      "Copilot session credit limit exhausted (30.20648 AI credits used); [redacted] [local path]",
   });
   expect(result.validations[0]).toMatchObject({
     state: "failed",

@@ -127,6 +127,7 @@ export async function readDashboardWorkspace(
       return {
         stage: clean(value.stage),
         outcome: clean(value.outcome),
+        diagnostic: clean(value.diagnostic),
         at: row.at,
         agent: clean(value.requestedAgent, 200),
         task: clean(value.taskId, 100),

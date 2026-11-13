@@ -51,7 +51,7 @@ function render(){
   if(q.review){$('detail').append(el('h4','Review / fix cycle'),el('p','Iteration '+q.review.iteration+' of '+q.review.limit+' · commit '+q.review.revision),el('p',q.review.trust,'hint'));q.review.findings.forEach(f=>$('detail').append(el('p',f)));if(q.review.reason)$('detail').append(el('p',q.review.reason))}
   $('detail').append(el('h4','Agent phase evidence'));
   if(!p.phases.length)$('detail').append(el('p','No native worker launch recorded for this workspace.'));
-  for(const phase of p.phases)$('detail').append(el('p',phase.agent+' · '+phase.stage+' · '+phase.outcome+' · '+stamp(phase.at)+' (workspace launch history; not necessarily this issue)'));
+  for(const phase of p.phases){$('detail').append(el('p',phase.agent+' · '+phase.stage+' · '+phase.outcome+' · '+stamp(phase.at)+' (workspace launch history; not necessarily this issue)'));if(phase.diagnostic)$('detail').append(el('p',phase.diagnostic))}
   $('detail').append(el('h4','Local validation'));
   if(!p.validations.length)$('detail').append(el('p','No live local validation recorded. Isolated fixture proofs are not shown as task progress.'));
   p.validations.forEach(v=>$('detail').append(el('p',v.state+' · '+v.evaluatedScope+' test evaluations · '+stamp(v.at))));
