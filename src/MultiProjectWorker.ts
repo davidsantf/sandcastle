@@ -250,7 +250,10 @@ export function createDevsquadOrchestrationWorker(options: {
   invoke?: typeof run;
   executionControls?: CopilotExecutionControls;
   issueBudget?: {
-    reserve(request: OrchestrationWorkerRequest): number;
+    reserve(
+      request: OrchestrationWorkerRequest,
+      sessionCreditLimit?: number,
+    ): number;
     settle(request: OrchestrationWorkerRequest, usage: IssueUsage): void;
   };
 }) {
@@ -335,7 +338,13 @@ export function createDevsquadOrchestrationWorker(options: {
       try {
         launchControls = {
           ...executionControls,
-          maxAiCredits: options.issueBudget.reserve(request),
+          maxAiCredits: Math.min(
+            executionControls.maxAiCredits,
+            options.issueBudget.reserve(
+              request,
+              executionControls.maxAiCredits,
+            ),
+          ),
         };
       } catch (error) {
         return {

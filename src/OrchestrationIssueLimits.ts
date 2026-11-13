@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { copilotExecutionControlsSchema } from "./CopilotExecutionControls.js";
 import {
   digest,
   type OrchestrationProject,
@@ -172,7 +173,10 @@ export function createIssueLimits(options: {
   return {
     key,
     status: () => load().record,
-    reserve(request: OrchestrationWorkerRequest): number {
+    reserve(
+      request: OrchestrationWorkerRequest,
+      sessionCreditLimit?: number,
+    ): number {
       if (!policy.monthlyAllowance)
         throw new Error(
           "Verified monthly account AI-credit allowance is required",
@@ -181,8 +185,14 @@ export function createIssueLimits(options: {
         throw new Error("Monthly allowance evidence is from the future");
       if (!policy.acceptResponseOvershoot)
         throw new Error(
-          "Copilot enforces a response-level soft cap, not a hard credit ceiling; explicit user acceptance is required",
+          "The native Copilot print runtime has only a response-level soft cap and no verified bound on all in-flight billed work; it cannot enforce the requested hard cumulative credit ceiling. No inference was launched",
         );
+      const requested =
+        sessionCreditLimit === undefined
+          ? undefined
+          : copilotExecutionControlsSchema.shape.maxAiCredits.parse(
+              sessionCreditLimit,
+            );
       const { version, record: previous } = load();
       const record: IssueLimitsRecord = previous ?? {
         schemaVersion: 1,
@@ -216,6 +226,7 @@ export function createIssueLimits(options: {
         throw new Error(
           "Issue credit budget exhausted or below Copilot's 30-credit minimum",
         );
+      const allowanceCredits = Math.min(requested ?? remaining, remaining);
       const last = record.invocations.at(-1) ?? record.historicalLast;
       if (request.stage === "fix" && last?.stage === "review")
         throw new Error(
@@ -242,7 +253,7 @@ export function createIssueLimits(options: {
         stage: request.stage,
         branch: request.task.branch,
         cycle: record.historicalCycles + record.cycles.length,
-        allowanceCredits: remaining,
+        allowanceCredits,
         state: "reserved",
       });
       write(
@@ -250,7 +261,7 @@ export function createIssueLimits(options: {
         record,
         "issue-inference-reserved",
       );
-      return remaining;
+      return allowanceCredits;
     },
     settle(request: OrchestrationWorkerRequest, observation: IssueUsage) {
       const usage = issueUsageSchema.parse(observation);

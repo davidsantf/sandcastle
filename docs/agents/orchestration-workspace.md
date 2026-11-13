@@ -648,10 +648,13 @@ planning, implementation, repair-planning and separate-review invocations:
 }
 ```
 
-This example deliberately **blocks inference**. Set the acceptance field to true
-only after the user explicitly accepts the CLI's response-level overshoot. Its
-minimum session limit is 30 credits; no documented maximum per-response cost is
-assumed. Missing allowance, unaccepted overshoot, unknown or incomplete billing,
+This example deliberately **blocks inference** on the native print runtime,
+because that transport cannot establish the requested hard metered ceiling.
+This is a runtime-enforcement limitation, not a missing plan approval.
+Set the acceptance field to true only if the user instead explicitly permits
+the CLI's response-level overshoot; never change it to bypass a hard-cap request.
+Its minimum session limit is 30 credits. Missing allowance, unsupported hard-cap
+enforcement, unknown or incomplete billing,
 an outstanding reservation, or less than 30 remaining credits stops the next
 launch. The host never rounds a small remainder up, substitutes premium requests,
 or invents an allowance from an Enterprise/Business contribution to a shared pool.
@@ -659,11 +662,24 @@ Verify the account and its actual allowance through a supported account surface;
 the model name alone does not establish an account's identity or entitlement.
 
 The issue allowance is ten percent of the verified monthly number. A new
-process receives the remaining whole-credit balance, not another fixed
-30-credit allowance. Actual spending, including overshoot, is retained in integer
+process receives the lesser of its configured session ceiling and the remaining
+whole-credit issue balance. A large issue balance never raises a configured
+30-credit session ceiling. Actual spending, including overshoot, is retained in integer
 nano-AIU. A complete, exact native CLI session is required; absent receipts do not
 erase charges. Credit-limit diagnostics survive receipt-extraction failures.
 Unaccounted external execution backends cannot opt into this native policy.
+
+The documented SDK `models.list` and `models.listTokenPriceUnits` calls can
+return model token maxima and account-specific credit prices without creating
+an inference session. This enables estimating a bound for one selected-model
+call, but is not by itself a bound for the print process: hidden compaction is
+billed, can run asynchronously, and may use a runtime-selected model.
+The print transport exposes no documented control to disable that work or bound
+all outstanding calls. Its post-response limit therefore remains insufficient
+for an absolute cumulative spending guarantee, regardless of available headroom.
+The SDK offers `infiniteSessions: { enabled: false }` and explicit tool/agent
+selection as building blocks for a controlled alternative transport; this host
+does not yet implement that execution path or claim it is financially bounded.
 
 The durable identity uses the GitHub repository/issue or ADO project/work item;
 an ADO repository change does not create another allowance. Configuration,

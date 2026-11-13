@@ -156,8 +156,12 @@ accounting and a ten-cycle plan/implement/review limit across proposal and
 configuration changes. The allowance is ten percent of verified account evidence,
 not an inferred Enterprise seat contribution or legacy premium-request count.
 Complete native billing is required, including audited historical launches.
+Each native process retains its configured session ceiling, further reduced
+when the remaining issue balance is smaller; issue headroom never raises it.
 Copilot's minimum is 30 credits and its response-level cap can overshoot:
-without explicit user acceptance of that limitation, inference is blocked.
+the native print transport cannot enforce an absolute hard metered ceiling.
+It blocks hard-cap requests rather than treating missing plan approval as the
+cause or silently opting into overshoot.
 This does not make the CLI a hard financial ceiling or settle unknown execution.
 See [issue accounting](docs/agents/orchestration-workspace.md#cumulative-issue-credits-and-cycles).
 

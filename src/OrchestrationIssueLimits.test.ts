@@ -109,10 +109,34 @@ describe("durable cumulative issue limits", () => {
     [{ monthlyAllowance: undefined }, "Verified monthly"],
     [{ acceptResponseOvershoot: false }, "soft cap"],
   ] as const)(
-    "requires allowance evidence and the user's soft-cap decision",
+    "requires allowance evidence and refuses unsupported hard-cap enforcement",
     (patch, message) => {
       const { limits } = setup({ policy: { ...policy, ...patch } });
       expect(() => limits.reserve(request())).toThrow(message);
+      expect(limits.status()).toBeUndefined();
+    },
+  );
+  it("never inflates a configured session ceiling and retains the actual ceiling across reconstruction", () => {
+    const { options, limits } = setup({
+      policy: {
+        ...policy,
+        monthlyAllowance: { ...policy.monthlyAllowance!, credits: 1000 },
+      },
+    });
+    const plan = request();
+    expect(limits.reserve(plan, 30)).toBe(30);
+    expect(limits.status()!.invocations[0]!.allowanceCredits).toBe(30);
+    limits.settle(plan, usage(30.20648));
+    const resumed = createIssueLimits(options);
+    const implementation = request("implement");
+    expect(resumed.reserve(implementation, 80)).toBe(69);
+    expect(resumed.status()!.invocations[1]!.allowanceCredits).toBe(69);
+  });
+  it.each([29, 30.5, NaN, Infinity, 9_000_001])(
+    "refuses invalid session ceilings before creating a reservation: %s",
+    (ceiling) => {
+      const { limits } = setup();
+      expect(() => limits.reserve(request(), ceiling)).toThrow();
       expect(limits.status()).toBeUndefined();
     },
   );

@@ -179,6 +179,7 @@ describe("explicit installed DevSquad execution", () => {
       reason:
         "Copilot session credit limit exhausted (30.20648 AI credits used); worker stopped before a completed receipt",
     });
+    expect(budget.reserve).toHaveBeenCalledWith(input, 30);
     expect(budget.settle).toHaveBeenCalledWith(
       input,
       expect.objectContaining({
@@ -198,7 +199,13 @@ describe("explicit installed DevSquad execution", () => {
         prompt: "fixture",
         dangerouslySkipPermissions: false,
       }).process!.args,
-    ).toContain("99969");
+    ).toContain("30");
+    expect(
+      vi.mocked(run).mock.calls[0]![0].agent.buildPrintCommand({
+        prompt: "fixture",
+        dangerouslySkipPermissions: false,
+      }).process!.args,
+    ).not.toContain("99969");
   });
   it("does not reserve or invoke an unaccounted external backend with native issue limits", async () => {
     const budget = { reserve: vi.fn(() => 100_000), settle: vi.fn() };
