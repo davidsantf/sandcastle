@@ -820,6 +820,12 @@ project, source/account/approver, template scopes/acceptance, launcher,
 agent/model definitions and local tool profile. The host then permits a new
 observation and genuine plan, requiring **fresh plan-bound approval** before
 implementation on a new branch from that commit. The old approval is stale.
+The native scheduler rechecks that exact retention proof, original launch
+version/digest and unknown journal state before excluding the old reservation
+from the successor's scope/concurrency admission. It appends a fenced
+`retained-reservation-continuation` audit record for that successor. The original
+unknown state/events remain unchanged, and the reservation still excludes any
+unrelated or unproven successor. Missing or changed proof never releases it.
 Changed account/model/tools/file scope or a merely prepared retention record
 does not qualify.
 

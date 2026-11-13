@@ -27,6 +27,7 @@ import { runLocalOrchestrationPass } from "./LocalOrchestrationService.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
 import {
   publicationReadinessKey,
+  parseOrchestrationCatalog,
   type OrchestrationWorkerRequest,
 } from "./MultiProjectProtocol.js";
 import { readOrchestrationOperationSummary } from "./OrchestrationOperations.js";
@@ -1736,6 +1737,51 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
     } finally {
       journal.close();
     }
+  });
+  it("persists a pending scope-held lifecycle without undefined summary fields", async () => {
+    const f = await fixture();
+    const journal = new MultiProjectJournal(f.filename);
+    const lease = journal.claim(30_000);
+    const blocker = parseOrchestrationCatalog({
+      id: "fixture-unresolved-scope",
+      projects: f.configuration.projects,
+      tasks: [
+        {
+          ...f.configuration.taskTemplates[0]!,
+          id: "prior",
+          branch: "work/prior",
+        },
+      ],
+    });
+    journal.initialize(blocker, lease);
+    const initial = journal.states(blocker.id)[0]!;
+    journal.checkpoint(
+      blocker.id,
+      lease,
+      initial,
+      {
+        ...initial,
+        status: "unknown",
+        reason: "Fixture unresolved scope, not closed-stop proof",
+      },
+      "fixture-unknown",
+      "unknown",
+    );
+    journal.release(lease);
+    journal.close();
+    const { result } = await f.pass();
+    expect(run).not.toHaveBeenCalled();
+    expect(result!.lifecycles[0]!.tasks[0]).toMatchObject({
+      status: "pending",
+    });
+    expect(result!.lifecycles[0]!.tasks[0]).not.toHaveProperty("reason");
+    expect(
+      f.store.compareAndSwap("fixture:durable-pass", 0, result, {
+        kind: "fixture-pass-result",
+        at: new Date().toISOString(),
+      }),
+    ).toBe(true);
+    expect(f.store.read("fixture:durable-pass").value).toEqual(result);
   });
   it("blocks a mismatching origin before the worker can launch", async () => {
     const f = await fixture();

@@ -215,7 +215,7 @@ type ContinuationContext = {
     Partial<Pick<WorkspaceConfiguration, "taskTemplates" | "runtime">>;
   store: Pick<WorkspaceStore, "read">;
 };
-function retainedImplementationAllowsContinuation(
+export function retainedImplementationAllowsContinuation(
   prior: OrchestrationProposal,
   proposal: OrchestrationProposal,
   context: ContinuationContext,

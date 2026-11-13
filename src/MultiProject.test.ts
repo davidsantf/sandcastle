@@ -115,6 +115,91 @@ const host = (overrides: Partial<MultiProjectHost> = {}): MultiProjectHost => ({
   ...overrides,
 });
 
+it("continues only a host-proven successor while preserving unknown reservations across restart", async () => {
+  const c = catalog();
+  const original = {
+    ...c,
+    id: "original",
+    maxConcurrency: 1,
+    maxRounds: 1,
+    tasks: [{ ...c.tasks[2]!, id: "original" }],
+  };
+  const file = path.join(temp(), "continuation.sqlite");
+  let journal = open(file);
+  await runMultiProjectOrchestrationPass({
+    catalog: original,
+    journal,
+    host: host({
+      execute: async () => ({
+        kind: "unknown",
+        reason: "Fixture interrupted work",
+      }),
+    }),
+  });
+  const history = journal.events(original.id);
+  const successor = {
+    ...original,
+    id: "successor",
+    tasks: [
+      { ...original.tasks[0]!, id: "successor", branch: "work/successor" },
+    ],
+  };
+  const execute = vi.fn(host().execute);
+  const blocked = await runMultiProjectOrchestrationPass({
+    catalog: successor,
+    journal,
+    host: host({ execute }),
+  });
+  expect(blocked.tasks[0]!.status).toBe("pending");
+  expect(execute).not.toHaveBeenCalled();
+  const continuedHost = host({
+    execute,
+    continueReservation: async (reservation, task) =>
+      reservation.run === original.id && task.id === "successor"
+        ? "Fixture closed-stop proof for exact successor, not backend attestation"
+        : null,
+  });
+  await runMultiProjectOrchestrationPass({
+    catalog: successor,
+    journal,
+    host: continuedHost,
+  });
+  expect(execute).toHaveBeenCalledOnce();
+  expect(execute.mock.calls[0]![0].task.id).toBe("successor");
+  expect(journal.events(original.id)).toEqual(history);
+  expect(journal.states(original.id)[0]!.status).toBe("unknown");
+  expect(
+    journal.hostEvents(successor.id).map(({ event }) => event),
+  ).toContainEqual({
+    kind: "retained-reservation-continuation",
+  });
+  journals.splice(journals.indexOf(journal), 1);
+  journal.close();
+  journal = open(file);
+  await runMultiProjectOrchestrationPass({
+    catalog: successor,
+    journal,
+    host: continuedHost,
+  });
+  expect(execute).toHaveBeenCalledTimes(2);
+  expect(journal.events(original.id)).toEqual(history);
+  const unrelated = {
+    ...successor,
+    id: "unrelated",
+    tasks: [
+      { ...successor.tasks[0]!, id: "unrelated", branch: "work/unrelated" },
+    ],
+  };
+  const denied = await runMultiProjectOrchestrationPass({
+    catalog: unrelated,
+    journal,
+    host: continuedHost,
+  });
+  expect(denied.tasks[0]!.status).toBe("pending");
+  expect(execute).toHaveBeenCalledTimes(2);
+  expect(journal.allReservations()).toHaveLength(1);
+});
+
 describe("fenced host policy lifecycle", () => {
   const passed = (): OrchestrationPolicyEvidence => ({
     state: "passed",

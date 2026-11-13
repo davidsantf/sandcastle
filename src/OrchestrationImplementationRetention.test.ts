@@ -36,6 +36,7 @@ import { MultiProjectJournal } from "./MultiProjectJournal.js";
 import { buildMultiProjectWorkerPrompt } from "./MultiProjectWorker.js";
 import { orchestrationServiceDigest } from "./OrchestrationOperations.js";
 import { buildLogFilename } from "./run.js";
+import { retainedNativeReservationContinuation } from "./OrchestrationNativeDispatch.js";
 
 const roots: string[] = [];
 const hash = (value: string) =>
@@ -581,6 +582,70 @@ it("continues from the retained bytes only on a newly revisioned identical scope
     expect(approved.approval?.proposalDigest).not.toBe(
       original.approval?.proposalDigest,
     );
+    for (let reopen = 0; reopen < 2; reopen++) {
+      const journal = new MultiProjectJournal(f.database);
+      try {
+        const reservation = journal.allReservations()[0]!;
+        const continuation = () =>
+          retainedNativeReservationContinuation(
+            f.store,
+            next,
+            approved,
+            journal,
+            reservation,
+          );
+        expect(continuation()).toContain("retained-partial-effects:");
+        expect(
+          retainedNativeReservationContinuation(
+            f.store,
+            next,
+            { ...approved, approval: undefined },
+            journal,
+            reservation,
+          ),
+        ).toBeNull();
+        expect(
+          retainedNativeReservationContinuation(
+            f.store,
+            next,
+            approved,
+            journal,
+            { ...reservation, key: "api:another-task" },
+          ),
+        ).toBeNull();
+        expect(
+          retainedNativeReservationContinuation(
+            {
+              read: (key) => {
+                const record = f.store.read(key);
+                return key === f.evidence.launchKey
+                  ? { ...record, version: record.version + 1 }
+                  : record;
+              },
+            },
+            next,
+            approved,
+            journal,
+            reservation,
+          ),
+        ).toBeNull();
+        const states = vi.spyOn(journal, "states");
+        states.mockReturnValue(
+          journal
+            .events(f.catalog.id)
+            .slice(-1)
+            .map(({ state }) => ({
+              ...state,
+              reason: "Fixture changed original state",
+            })),
+        );
+        expect(continuation()).toBeNull();
+        states.mockRestore();
+        expect(journal.events(f.catalog.id)).toEqual(f.before);
+      } finally {
+        journal.close();
+      }
+    }
     await tick(context);
     await tick(context);
     expect(dispatch).toHaveBeenCalledOnce();

@@ -51,6 +51,12 @@ export interface OrchestrationPolicyEvidence {
 }
 
 export interface MultiProjectHost {
+  /** Closed partial effects may unblock only the exact host-verified successor, never replay the old invocation. */
+  continueReservation?(
+    reservation: ReturnType<MultiProjectJournal["allReservations"]>[number],
+    task: OrchestrationTask,
+    signal: AbortSignal,
+  ): Promise<string | null>;
   /** Explicit opt-in permits publication before a needs-human phase hold, not advancement. */
   publicationReadiness?(
     request: OrchestrationWorkerRequest,
@@ -1215,9 +1221,56 @@ export async function runMultiProjectOrchestrationPass(options: {
         state: OrchestrationTaskState;
       }[] = [];
       const reservations = journal.allReservations();
+      const continuations = new Map<string, Set<string>>();
+      if (host.continueReservation)
+        for (const task of catalog.tasks) {
+          if (
+            states.find((state) => state.key === taskKey(task))?.status !==
+            "pending"
+          )
+            continue;
+          for (const reservation of reservations) {
+            if (
+              reservation.run === catalog.id ||
+              path.resolve(reservation.projectRoot).toLowerCase() !==
+                roots.get(task.projectId)!.toLowerCase() ||
+              !scopeOverlap(reservation.scopes, task.scopes)
+            )
+              continue;
+            const evidence = await bounded(
+              (signal) => host.continueReservation!(reservation, task, signal),
+              catalog.invocationTimeoutMs,
+              controller.signal,
+            );
+            if (!evidence?.trim()) continue;
+            const reservationId = digest([reservation.run, reservation.key]);
+            const continuation = { reservation, task: taskKey(task), evidence };
+            const key = `reservation-continuation:${digest([catalog.id, continuation])}`;
+            if (
+              journal.readHostRecord(key).version === 0 &&
+              !journal.compareAndSwapHostRecord(
+                catalog.id,
+                lease,
+                key,
+                0,
+                continuation,
+                { kind: "retained-reservation-continuation" },
+              )
+            )
+              throw new Error("Retained reservation continuation conflict");
+            const successors =
+              continuations.get(reservationId) ?? new Set<string>();
+            successors.add(taskKey(task));
+            continuations.set(reservationId, successors);
+          }
+        }
       const capacity = Math.max(
         0,
-        catalog.maxConcurrency - reservations.length,
+        catalog.maxConcurrency -
+          reservations.filter(
+            (reservation) =>
+              !continuations.has(digest([reservation.run, reservation.key])),
+          ).length,
       );
       for (const task of catalog.tasks) {
         const state = states.find((s) => s.key === taskKey(task))!;
@@ -1251,7 +1304,9 @@ export async function runMultiProjectOrchestrationPass(options: {
           reservations.some(
             (r) =>
               path.resolve(r.projectRoot).toLowerCase() ===
-                root.toLowerCase() && scopeOverlap(r.scopes, task.scopes),
+                root.toLowerCase() &&
+              scopeOverlap(r.scopes, task.scopes) &&
+              !continuations.get(digest([r.run, r.key]))?.has(taskKey(task)),
           ) ||
           selected.some(
             (s) =>

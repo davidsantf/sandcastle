@@ -179,6 +179,9 @@ scoped edits in an evidence-bound local commit without changing the unknown
 invocation. A newer configuration pinned to that commit can publish a fresh plan
 and obtain fresh human approval; it cannot broaden account/model/tool/file scope
 or bypass cumulative spending, independent completion or publication gates.
+The host rechecks the exact retention, unchanged launch and unknown journal
+before allowing only that successor past the old reservation; unrelated work
+and the original invocation remain held.
 See [partial-edit continuation](docs/agents/orchestration-workspace.md#retained-partial-implementation-and-fresh-plan-continuation).
 
 Optional revisioned `runtime.localValidation` registers exact shell-free host

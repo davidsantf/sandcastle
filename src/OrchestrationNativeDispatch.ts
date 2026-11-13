@@ -45,6 +45,8 @@ import {
   createOrchestrationProposalQueue,
   parseOrchestrationProposal,
   priorProposalExecutionHold,
+  retainedImplementationAllowsContinuation,
+  implementationRetentionKey,
   type OrchestrationProposal,
 } from "./OrchestrationProposal.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
@@ -174,6 +176,64 @@ export function readNativeDispatchBinding(
   )
     throw new Error("Native lifecycle catalog binding mismatch");
   return { proposal, template, binding, cause, catalog, task };
+}
+
+export function retainedNativeReservationContinuation(
+  store: Pick<WorkspaceNativeTickContext["store"], "read">,
+  configuration: WorkspaceConfiguration,
+  proposal: OrchestrationProposal,
+  journal: MultiProjectJournal,
+  reservation: ReturnType<MultiProjectJournal["allReservations"]>[number],
+): string | null {
+  const prior = indexSchema
+    .parse(store.read(indexKey(configuration.id)).value ?? [])
+    .map((record) => parseOrchestrationProposal(record.proposal))
+    .find(
+      (candidate) =>
+        candidate.id !== proposal.id &&
+        candidate.source.sourceId === proposal.source.sourceId &&
+        candidate.source.projectId === proposal.source.projectId &&
+        candidate.source.id === proposal.source.id &&
+        `native-${digest([configuration.id, candidate.id]).slice(0, 32)}` ===
+          reservation.run,
+    );
+  if (
+    !prior ||
+    !proposal.approval ||
+    !retainedImplementationAllowsContinuation(prior, proposal, {
+      configuration,
+      store,
+    })
+  )
+    return null;
+  const { task } = readNativeDispatchBinding(store, configuration.id, prior.id);
+  if (taskKey(task) !== reservation.key) return null;
+  const key = implementationRetentionKey(configuration.id, prior.id);
+  const retained = z
+    .object({
+      journalStateDigest: z.string(),
+      evidence: z.object({
+        launchKey: z.string(),
+        launchVersion: z.number().int().positive(),
+        launchDigest: z.string(),
+      }),
+    })
+    .safeParse(store.read(key).value);
+  if (!retained.success) return null;
+  const state = journal
+    .states(reservation.run)
+    .find((state) => state.key === reservation.key);
+  const launch = store.read(retained.data.evidence.launchKey);
+  if (
+    !state ||
+    state.status !== "unknown" ||
+    state.stage !== "implement" ||
+    digest(state) !== retained.data.journalStateDigest ||
+    launch.version !== retained.data.evidence.launchVersion ||
+    digest(launch.value) !== retained.data.evidence.launchDigest
+  )
+    return null;
+  return `retained-partial-effects:${key}:${digest(store.read(key).value)}`;
 }
 
 /** Host-only bridge. A dispatch receipt acknowledges admission, never completion. */
@@ -416,6 +476,18 @@ export function createWorkspaceNativeDispatcher(options: {
       return { review, validation };
     };
     const host: MultiProjectHost = {
+      async continueReservation(reservation, successor, abort) {
+        abort.throwIfAborted();
+        await assertCurrent();
+        if (digest(successor) !== digest(task)) return null;
+        return retainedNativeReservationContinuation(
+          store,
+          configuration,
+          proposal,
+          journal,
+          reservation,
+        );
+      },
       bindRun(runContext) {
         const { lease } = runContext;
         registrationContext = {
@@ -997,7 +1069,9 @@ export function createWorkspaceNativeDispatcher(options: {
                   key: taskKey(catalog.tasks[0]!),
                   stage: state.stage,
                   status: state.status,
-                  reason: state.reason,
+                  ...(state.reason !== undefined
+                    ? { reason: state.reason }
+                    : {}),
                   implementationRecorded: Boolean(state.artifacts.implement),
                   ...(state.pullRequest
                     ? {
