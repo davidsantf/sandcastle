@@ -533,6 +533,13 @@ for fresh approval. A new proposal branch or repair plan following review starts
 another cycle; the limit is ten aggregate plan/implement/review cycles, not ten
 for every worker. Restart and reconfiguration retain the counter.
 
+When configured, the read-only dashboard shows retained issue-wide credits and
+cycles separately from the current review run. Unknown history or outstanding
+billing displays only a known-spending subtotal, never an available balance or
+an invented zero cycle count. Changed allowance/account evidence suppresses the
+available balance until reconciled. The display also states whether the user
+has accepted response overshoot; showing a balance does not authorize inference.
+
 For pre-existing work, stop and settle service ownership before using:
 
 ```powershell

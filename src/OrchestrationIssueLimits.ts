@@ -84,6 +84,39 @@ export type IssueLimitsRecord = z.infer<typeof issueLimitsRecordSchema>;
 export const issueLimitsKey = (namespace: string, issue: string) =>
   `native-issue-limits/${digest([namespace, issue])}`;
 
+/** Unknown history or billing is a subtotal, never an available balance. */
+export function summarizeIssueLimits(record: IssueLimitsRecord) {
+  let knownSpentNanoAiu = record.historicalUsageKnown
+    ? record.historicalNanoAiu
+    : 0;
+  let diagnostic = record.historicalUsageKnown
+    ? ""
+    : "Historical issue AI-credit usage and cycle count are unknown; audited accounting is required";
+  for (const invocation of record.invocations) {
+    if (
+      invocation.state === "settled" &&
+      invocation.usage?.state === "complete" &&
+      invocation.usage.totalNanoAiu !== undefined
+    )
+      knownSpentNanoAiu += invocation.usage.totalNanoAiu;
+    else
+      diagnostic ||=
+        "Issue invocation usage is unknown or still reserved; no further inference";
+    nanoCredits.parse(knownSpentNanoAiu);
+  }
+  return {
+    knownSpentNanoAiu,
+    spentNanoAiu: diagnostic ? undefined : knownSpentNanoAiu,
+    remainingNanoAiu: diagnostic
+      ? undefined
+      : Math.max(0, record.limitNanoAiu - knownSpentNanoAiu),
+    cyclesUsed: record.historicalUsageKnown
+      ? record.historicalCycles + record.cycles.length
+      : undefined,
+    diagnostic,
+  };
+}
+
 /** Issue identity is the provider destination, never a proposal/configuration/source alias. */
 export function nativeIssueIdentity(
   hub: OrchestrationProject["hub"],
@@ -132,24 +165,9 @@ export function createIssueLimits(options: {
       throw new Error("Per-issue limits ownership/reservation conflict");
   };
   const spent = (record: IssueLimitsRecord) => {
-    if (!record.historicalUsageKnown)
-      throw new Error(
-        "Historical issue AI-credit usage and cycle count are unknown; audited accounting is required",
-      );
-    let total = record.historicalNanoAiu;
-    for (const invocation of record.invocations) {
-      if (
-        invocation.state !== "settled" ||
-        invocation.usage?.state !== "complete" ||
-        invocation.usage.totalNanoAiu === undefined
-      )
-        throw new Error(
-          "Issue invocation usage is unknown or still reserved; no further inference",
-        );
-      total += invocation.usage.totalNanoAiu;
-      nanoCredits.parse(total);
-    }
-    return total;
+    const summary = summarizeIssueLimits(record);
+    if (summary.spentNanoAiu === undefined) throw new Error(summary.diagnostic);
+    return summary.spentNanoAiu;
   };
   return {
     key,

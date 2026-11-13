@@ -20,6 +20,13 @@ import {
   dashboardJs,
 } from "./OrchestrationDashboardPage.js";
 import { nativePollKey } from "./OrchestrationNativeHost.js";
+import { digest } from "./MultiProjectProtocol.js";
+import {
+  issueLimitsKey,
+  issueLimitsRecordSchema,
+  nativeIssueIdentity,
+  summarizeIssueLimits,
+} from "./OrchestrationIssueLimits.js";
 
 export const dashboardConfigurationSchema = z
   .strictObject({
@@ -141,6 +148,29 @@ export async function readDashboardWorkspace(
       namespace: config.id,
     }).list();
     const proposals = entries.map(({ proposal }) => {
+      const project = config.projects.find(
+        (project) => project.id === proposal.source.projectId,
+      );
+      const limitsValue =
+        project && config.runtime.issueLimits
+          ? store.read(
+              issueLimitsKey(
+                config.id,
+                nativeIssueIdentity(project.hub, proposal.source.id),
+              ),
+            ).value
+          : null;
+      const limits =
+        limitsValue === null
+          ? undefined
+          : issueLimitsRecordSchema.parse(limitsValue);
+      const spending = limits ? summarizeIssueLimits(limits) : undefined;
+      const limitsMatchPolicy =
+        limits &&
+        config.runtime.issueLimits?.monthlyAllowance &&
+        limits.account === config.runtime.issueLimits.account &&
+        limits.allowanceDigest ===
+          digest(config.runtime.issueLimits.monthlyAllowance);
       const prior = priorProposalExecutionHold(
         proposal,
         entries.map((entry) => entry.proposal),
@@ -193,6 +223,28 @@ export async function readDashboardWorkspace(
                 .join(" ")
             : workflowDiagnostic || proposalDiagnostic,
         workflowSync: clean(relevantWorkflow.sync),
+        issueLimits: config.runtime.issueLimits
+          ? {
+              enforceability: "response-level soft cap",
+              overshootAccepted:
+                config.runtime.issueLimits.acceptResponseOvershoot,
+              maxCycles: config.runtime.issueLimits.maxCycles,
+              limitCredits: limits ? limits.limitNanoAiu / 1e9 : undefined,
+              knownSpentCredits: spending
+                ? spending.knownSpentNanoAiu / 1e9
+                : undefined,
+              remainingCredits:
+                !limitsMatchPolicy || spending?.remainingNanoAiu === undefined
+                  ? undefined
+                  : spending.remainingNanoAiu / 1e9,
+              cyclesUsed: spending?.cyclesUsed,
+              diagnostic:
+                limits && !limitsMatchPolicy
+                  ? "Retained issue accounting does not match the current verified allowance/account; no available balance is established"
+                  : (spending?.diagnostic ??
+                    "Issue ledger is not initialized; no spending or remaining balance is established"),
+            }
+          : undefined,
         review: Object.keys(review).length
           ? {
               iteration: Number(review.attempt ?? 0),

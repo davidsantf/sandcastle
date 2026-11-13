@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   createIssueLimits,
   nativeIssueIdentity,
+  summarizeIssueLimits,
   type IssueLimitsPolicy,
 } from "./OrchestrationIssueLimits.js";
 import { intakeTestStore } from "./OrchestrationProposal.test.js";
@@ -68,6 +69,28 @@ const setup = (
 };
 
 describe("durable cumulative issue limits", () => {
+  it("reports known spending as a subtotal, not an available balance, while history or a reservation is unresolved", () => {
+    const historical = setup({ historicalWork: true }).limits;
+    expect(() => historical.reserve(request())).toThrow("Historical");
+    expect(summarizeIssueLimits(historical.status()!)).toMatchObject({
+      knownSpentNanoAiu: 0,
+      spentNanoAiu: undefined,
+      remainingNanoAiu: undefined,
+      cyclesUsed: undefined,
+    });
+    const { limits } = setup();
+    const plan = request();
+    limits.reserve(plan);
+    limits.settle(plan, usage(12.5));
+    limits.reserve(request("implement"));
+    expect(summarizeIssueLimits(limits.status()!)).toMatchObject({
+      knownSpentNanoAiu: 12_500_000_000,
+      spentNanoAiu: undefined,
+      remainingNanoAiu: undefined,
+      cyclesUsed: 1,
+      diagnostic: expect.stringContaining("still reserved"),
+    });
+  });
   it("uses ten percent of verified allowance, retains exact overshoot and spending across reconstruction", () => {
     const { options, limits } = setup();
     const plan = request();
