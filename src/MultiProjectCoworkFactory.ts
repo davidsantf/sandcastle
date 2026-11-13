@@ -191,6 +191,145 @@ const registrationSchema = z.strictObject({
     .optional(),
 });
 
+/** Shared, lease-fenced publication protocol; creation includes branch publication. */
+export function createOrchestrationChangeRequestRegistrar(
+  context: OrchestrationHostRunContext,
+  publisher: CoworkOrchestrationFactoryOptions["changeRequests"],
+  policy?: unknown,
+): NonNullable<MultiProjectHost["registerChangeRequest"]> {
+  const { journal, runId } = context;
+  const lease = Object.freeze({ ...context.lease });
+  return async (request, signal) => {
+    const task = request.task;
+    const intent = coworkDigest({
+      task: taskKey(task),
+      source: task.sourceItem,
+      branch: task.branch,
+      revision: request.revision,
+      baseRevision: request.baseRevision,
+      artifacts: request.artifacts,
+      ...(policy === undefined ? {} : { policy }),
+    });
+    const key = `change-request:${coworkDigest({ runId, task: taskKey(task), source: task.sourceItem })}`;
+    const prior = journal.readHostRecord(key);
+    if (prior.value !== null) {
+      const record = registrationSchema.parse(prior.value);
+      if (record.intent !== intent)
+        return {
+          state: "unknown",
+          evidence:
+            "Immutable change request intent differs; explicit reconciliation required",
+        };
+      if (
+        record.state === "completed" &&
+        record.receipt &&
+        !signal.aborted &&
+        (await publisher.attest(request, record.receipt, signal)) &&
+        !signal.aborted
+      )
+        return { state: "registered", ...record.receipt, evidence: key };
+      return {
+        state: record.state === "blocked" ? "blocked" : "unknown",
+        evidence: "Retained registration cannot be redispatched",
+      };
+    }
+    signal.throwIfAborted();
+    if (
+      !journal.compareAndSwapHostRecord(
+        runId,
+        lease,
+        key,
+        0,
+        { intent, state: "reserved" },
+        { kind: "change-request-reserved" },
+      )
+    )
+      return {
+        state: "unknown",
+        evidence: "Change request reservation conflict",
+      };
+    if (!(await publisher.authorize(request, intent, signal))) {
+      journal.compareAndSwapHostRecord(
+        runId,
+        lease,
+        key,
+        1,
+        { intent, state: "blocked" },
+        { kind: "change-request-denied" },
+      );
+      return {
+        state: "blocked",
+        evidence: "Host denied change request publication",
+      };
+    }
+    signal.throwIfAborted();
+    if (
+      !journal.compareAndSwapHostRecord(
+        runId,
+        lease,
+        key,
+        1,
+        { intent, state: "reserved" },
+        { kind: "change-request-authorized" },
+      )
+    )
+      return {
+        state: "unknown",
+        evidence: "Change request authorization fence changed",
+      };
+    let outcome: Awaited<ReturnType<typeof publisher.create>>;
+    try {
+      outcome = await publisher.create(request, intent, signal);
+    } catch {
+      return {
+        state: "unknown",
+        evidence: "Change request transport outcome is unresolved",
+      };
+    }
+    if (
+      outcome.state !== "completed" ||
+      signal.aborted ||
+      outcome.receipt.intent !== intent ||
+      outcome.receipt.revision !== request.revision ||
+      !registrationSchema.safeParse({
+        intent,
+        state: "completed",
+        receipt: outcome.receipt,
+      }).success ||
+      !(await publisher.attest(request, outcome.receipt, signal))
+    ) {
+      journal.compareAndSwapHostRecord(
+        runId,
+        lease,
+        key,
+        2,
+        { intent, state: "unknown" },
+        { kind: "change-request-unknown" },
+      );
+      return {
+        state: "unknown",
+        evidence:
+          "Change request creation lacks independent current attestation",
+      };
+    }
+    if (
+      !journal.compareAndSwapHostRecord(
+        runId,
+        lease,
+        key,
+        2,
+        { intent, state: "completed", receipt: outcome.receipt },
+        { kind: "change-request-completed" },
+      )
+    )
+      return {
+        state: "unknown",
+        evidence: "Change request receipt checkpoint failed",
+      };
+    return { state: "registered", ...outcome.receipt, evidence: key };
+  };
+}
+
 export function createCoworkOrchestrationFactory(
   options: CoworkOrchestrationFactoryOptions,
 ): MultiProjectHost {
@@ -530,125 +669,10 @@ export function createCoworkOrchestrationFactory(
               state: "blocked",
               evidence: "Source item publication is not retained and attested",
             };
-          const intent = coworkDigest({
-            task: taskKey(task),
-            source: task.sourceItem,
-            branch: task.branch,
-            revision: request.revision,
-            baseRevision: request.baseRevision,
-            artifacts: request.artifacts,
-          });
-          const key = `change-request:${coworkDigest({ runId, task: taskKey(task), source: task.sourceItem })}`;
-          const prior = journal.readHostRecord(key);
-          if (prior.value !== null) {
-            const record = registrationSchema.parse(prior.value);
-            if (record.intent !== intent)
-              return {
-                state: "unknown",
-                evidence:
-                  "Immutable change request intent differs; explicit reconciliation required",
-              };
-            if (
-              record.state === "completed" &&
-              record.receipt &&
-              (await options.changeRequests.attest(
-                request,
-                record.receipt,
-                signal,
-              ))
-            )
-              return { state: "registered", ...record.receipt, evidence: key };
-            return {
-              state: record.state === "blocked" ? "blocked" : "unknown",
-              evidence: "Retained registration cannot be redispatched",
-            };
-          }
-          const reserved = { intent, state: "reserved" as const };
-          if (
-            !journal.compareAndSwapHostRecord(runId, lease, key, 0, reserved, {
-              kind: "change-request-reserved",
-            })
-          )
-            return {
-              state: "unknown",
-              evidence: "Change request reservation conflict",
-            };
-          if (
-            !(await options.changeRequests.authorize(request, intent, signal))
-          ) {
-            journal.compareAndSwapHostRecord(
-              runId,
-              lease,
-              key,
-              1,
-              { intent, state: "blocked" },
-              { kind: "change-request-denied" },
-            );
-            return {
-              state: "blocked",
-              evidence: "Host denied change request publication",
-            };
-          }
-          let outcome: Awaited<
-            ReturnType<typeof options.changeRequests.create>
-          >;
-          try {
-            outcome = await options.changeRequests.create(
-              request,
-              intent,
-              signal,
-            );
-          } catch {
-            return {
-              state: "unknown",
-              evidence: "Change request transport outcome is unresolved",
-            };
-          }
-          if (
-            outcome.state !== "completed" ||
-            signal.aborted ||
-            outcome.receipt.intent !== intent ||
-            outcome.receipt.revision !== request.revision ||
-            !registrationSchema.safeParse({
-              intent,
-              state: "completed",
-              receipt: outcome.receipt,
-            }).success ||
-            !(await options.changeRequests.attest(
-              request,
-              outcome.receipt,
-              signal,
-            ))
-          ) {
-            journal.compareAndSwapHostRecord(
-              runId,
-              lease,
-              key,
-              1,
-              { intent, state: "unknown" },
-              { kind: "change-request-unknown" },
-            );
-            return {
-              state: "unknown",
-              evidence:
-                "Change request creation lacks independent current attestation",
-            };
-          }
-          if (
-            !journal.compareAndSwapHostRecord(
-              runId,
-              lease,
-              key,
-              1,
-              { intent, state: "completed", receipt: outcome.receipt },
-              { kind: "change-request-completed" },
-            )
-          )
-            return {
-              state: "unknown",
-              evidence: "Change request receipt checkpoint failed",
-            };
-          return { state: "registered", ...outcome.receipt, evidence: key };
+          return createOrchestrationChangeRequestRegistrar(
+            { journal, runId, lease },
+            options.changeRequests,
+          )(request, signal);
         },
         async afterTask(project, task, state, signal) {
           const inherited = await base.afterTask?.(

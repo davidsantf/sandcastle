@@ -224,6 +224,11 @@ export interface WorkspaceConfiguration {
     executionTrust?: "independent-backend" | "trusted-local";
     executionControls?: import("./CopilotExecutionControls.js").CopilotExecutionControls;
     issueLimits?: IssueLimitsPolicy;
+    changeRequests?: {
+      sourceId: string;
+      targetBranch: string;
+      draft: boolean;
+    }[];
     localValidation?: z.infer<typeof workspaceLocalValidationSchema>[];
     proposalPolicy?: {
       kind: "bounded-local";
@@ -277,6 +282,17 @@ export const workspaceConfigurationSchema = z.strictObject({
     executionTrust: z.enum(["independent-backend", "trusted-local"]).optional(),
     executionControls: copilotExecutionControlsSchema.optional(),
     issueLimits: issueLimitsPolicySchema.optional(),
+    changeRequests: z
+      .array(
+        z.strictObject({
+          sourceId: identifier,
+          targetBranch: z.string().min(1).max(200),
+          draft: z.boolean(),
+        }),
+      )
+      .min(1)
+      .max(100)
+      .optional(),
     localValidation: z
       .array(workspaceLocalValidationSchema)
       .min(1)
@@ -397,6 +413,30 @@ export function parseWorkspaceConfiguration(
     if (new Set(values).size !== values.length)
       throw new Error(`duplicate ${label}`);
   };
+  unique(
+    (config.runtime.changeRequests ?? []).map((rule) => rule.sourceId),
+    "change request source",
+  );
+  for (const rule of config.runtime.changeRequests ?? []) {
+    const source = config.discovery.find((entry) => entry.id === rule.sourceId);
+    const templates = config.taskTemplates.filter(
+      (task) => task.projectId === source?.projectId,
+    );
+    if (
+      !source ||
+      templates.length !== 1 ||
+      /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(rule.targetBranch) ||
+      rule.targetBranch === templates[0]!.branch
+    )
+      throw new Error(
+        "change request target requires one registered source/template and an explicit distinct target branch, not a commit SHA",
+      );
+    parseOrchestrationCatalog({
+      id: config.id,
+      projects: config.projects,
+      tasks: [{ ...templates[0]!, baseBranch: rule.targetBranch }],
+    });
+  }
   if (config.runtime.localValidation) {
     if (!config.runtime.executionControls)
       throw new Error(

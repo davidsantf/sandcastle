@@ -111,6 +111,14 @@ const recordSchema = z.strictObject({
 
 export type NativeReviewRecord = z.infer<typeof recordSchema>;
 
+export function readNativeReviewRecord(
+  store: Pick<WorkspaceStore, "read">,
+  key: string,
+): NativeReviewRecord | null {
+  const value = store.read(key).value;
+  return value === null ? null : recordSchema.parse(value);
+}
+
 export const nativeReviewKey = (namespace: string, runKey: string): string =>
   `native-local-review/${digest([namespace, runKey])}`;
 

@@ -12,6 +12,7 @@ import {
   updateWorkspaceConfiguration,
 } from "./OrchestrationWorkspace.js";
 import { createWorkspaceNativeTick } from "./OrchestrationWorkspaceHost.js";
+import type { WorkspaceNativeLifecycleHost } from "./OrchestrationNativePublication.js";
 import { createWorkspaceNativeDispatcher } from "./OrchestrationNativeDispatch.js";
 import { createConfiguredDevsquadProposalPlanner } from "./OrchestrationNativeHost.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
@@ -25,7 +26,10 @@ import { runLocalOrchestrationPass } from "./LocalOrchestrationService.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
 import { type OrchestrationWorkerRequest } from "./MultiProjectProtocol.js";
 import { readOrchestrationOperationSummary } from "./OrchestrationOperations.js";
-import type { WorkspaceFocus } from "./OrchestrationWorkspaceContract.js";
+import {
+  parseWorkspaceConfiguration,
+  type WorkspaceFocus,
+} from "./OrchestrationWorkspaceContract.js";
 import type { CopilotExecutionControls } from "./CopilotExecutionControls.js";
 
 const controlledHelp =
@@ -324,13 +328,23 @@ async function fixture(
     transport: () => transport,
     invoke: run,
   });
-  const pass = async (activeConfiguration = configuration) => {
+  const pass = async (
+    activeConfiguration = configuration,
+    lifecycleHost?: WorkspaceNativeLifecycleHost,
+  ) => {
+    const activeTick = lifecycleHost
+      ? createWorkspaceNativeTick({
+          transport: () => transport,
+          invoke: run,
+          lifecycleHost,
+        })
+      : tick;
     let result: Awaited<ReturnType<typeof tick>> | undefined;
     const status = await runLocalOrchestrationPass({
       configuration: activeConfiguration,
       store,
       tick: async (context) => {
-        result = await tick({ ...context, journalPath: filename });
+        result = await activeTick({ ...context, journalPath: filename });
       },
     });
     return { result, status };
@@ -360,6 +374,381 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
     timeoutMs: 2000,
     disabledMcpServers: ["fixture-server"],
   };
+  it("rejects ambiguous publication targets, commit destinations and implicit draft choices", async () => {
+    const f = await fixture("github", "execute", true, controls);
+    const rule = { sourceId: "assigned", targetBranch: "main", draft: true };
+    for (const changeRequests of [
+      [{ ...rule, targetBranch: "a".repeat(40) }],
+      [{ ...rule, targetBranch: "work/task" }],
+      [{ ...rule, sourceId: "unregistered" }],
+      [rule, rule],
+      [{ sourceId: "assigned", targetBranch: "main" }],
+    ])
+      expect(() =>
+        parseWorkspaceConfiguration({
+          ...f.configuration,
+          runtime: { ...f.configuration.runtime, changeRequests },
+        }),
+      ).toThrow();
+    expect(vi.mocked(run)).not.toHaveBeenCalled();
+  });
+  async function publicationFixture(
+    provider: "github" | "ado",
+    missing?: "grant" | "account" | "target",
+    repair = false,
+  ) {
+    const f = await fixture(provider, "execute", true, controls);
+    const implementation = vi.mocked(run).getMockImplementation()!;
+    let reviewed = 0;
+    vi.mocked(run).mockImplementation(async (options) => {
+      const request: OrchestrationWorkerRequest = JSON.parse(
+        String(options.prompt)
+          .split("Host request (JSON data):\n")[1]!
+          .split("\n\nReturn exactly")[0]!,
+      );
+      if (request.stage === "implement") return implementation(options);
+      if (request.stage === "fix") {
+        fs.writeFileSync(
+          path.join(f.repositoryRoot, "src", "value.txt"),
+          "reviewed repair\n",
+        );
+        git(f.repositoryRoot, "add", "src/value.txt");
+        git(
+          f.repositoryRoot,
+          "-c",
+          "user.name=Fixture",
+          "-c",
+          "user.email=fixture@example.invalid",
+          "commit",
+          "-m",
+          "fixture review repair",
+        );
+      } else {
+        expect(request.stage).toBe("review");
+        reviewed++;
+      }
+      return {
+        branch: request.task.branch,
+        iterations: [],
+        stdout: "",
+        commits: [],
+        output: {
+          kind: "completed",
+          artifact:
+            "Fixture separate read-only review of the exact source and actual checks.",
+          contracts: {},
+          findings:
+            repair && request.stage === "review" && reviewed === 1
+              ? ["Fixture actionable scoped regression"]
+              : [],
+        },
+      };
+    });
+    const check = {
+      projectId: "api",
+      label: "regression",
+      executable: process.execPath,
+      args: [
+        "-e",
+        'console.log(JSON.stringify({schemaVersion:1,state:"passed",evaluatedScope:2}))',
+      ],
+      timeoutMs: 3000,
+    };
+    const configuration = updateWorkspaceConfiguration(
+      f.store,
+      f.configuration.revision,
+      (current) => ({
+        ...current,
+        discovery: current.discovery.map((source) => ({
+          ...source,
+          ...(missing === "account"
+            ? {}
+            : {
+                authentication:
+                  provider === "github"
+                    ? {
+                        kind: "github-cli" as const,
+                        account: "fixture-account",
+                        allowedAccounts: ["fixture-account"],
+                      }
+                    : {
+                        kind: "azure-cli" as const,
+                        expectedIdentity: "fixture@example.invalid",
+                      },
+              }),
+        })),
+        focus: {
+          ...current.focus,
+          permissions: [
+            ...current.focus.permissions,
+            ...(missing === "grant"
+              ? []
+              : [{ projectId: "api", action: "publish-pr" as const }]),
+          ],
+        },
+        taskTemplates: current.taskTemplates.map((task) => ({
+          ...task,
+          acceptance: [
+            {
+              label: check.label,
+              command: JSON.stringify([check.executable, ...check.args]),
+            },
+          ],
+        })),
+        runtime: {
+          ...current.runtime,
+          localValidation: [check],
+          ...(missing === "target"
+            ? {}
+            : {
+                changeRequests: [
+                  { sourceId: "assigned", targetBranch: "main", draft: true },
+                ],
+              }),
+        },
+      }),
+    );
+    const observed = f.queue.ingest(f.item, configuration.revision);
+    const planned = await f.queue.plan(
+      observed.id,
+      async () => ({
+        ...artifacts,
+        acceptance: [
+          {
+            criterion: "Trusted host check regression must pass",
+            verification: `Run configured host check: ${configuration.taskTemplates[0]!.acceptance[0]!.command}`,
+          },
+        ],
+      }),
+      signal(),
+    );
+    f.queue.review({
+      proposalId: planned.id,
+      proposalDigest: planned.digest!,
+      sourceRevision: planned.sourceRevision,
+      configurationRevision: configuration.revision,
+      decision: "approve",
+    });
+    const calls: string[] = [];
+    const publisher = {
+      authorize: vi.fn(async () => {
+        calls.push("authorize");
+        return true;
+      }),
+      create: vi.fn(
+        async (request: OrchestrationWorkerRequest, intent: string) => {
+          calls.push("publish-branch-and-linked-pr");
+          return {
+            state: "completed" as const,
+            receipt: {
+              pullRequest: 91,
+              revision: request.revision!,
+              intent,
+              url:
+                provider === "github"
+                  ? "https://github.com/fixture/api/pull/91"
+                  : "https://dev.azure.com/fixture/project/_git/api/pullrequest/91",
+            },
+          };
+        },
+      ),
+      attest: vi.fn(async () => {
+        calls.push("attest");
+        return true;
+      }),
+    };
+    const lifecycleHost: WorkspaceNativeLifecycleHost = {
+      authorize: async () => true,
+      assessPhase: vi.fn<WorkspaceNativeLifecycleHost["assessPhase"]>(
+        async (_request, _receipt, revision) => ({
+          state: "passed",
+          revision,
+          evaluatedScope: 1,
+          checks: [{ name: "fixture-independent-critic", state: "passed" }],
+          evidence:
+            "Injected independent proof fixture, not a live attestation",
+        }),
+      ),
+      afterTask: async (_project, _task, state) => ({
+        state: "blocked",
+        revision: state.revision!,
+        evaluatedScope: 1,
+        checks: [{ name: "fixture-final-proof", state: "failed" }],
+        evidence: "Fixture deliberately refuses final completion",
+      }),
+      validate: vi.fn<WorkspaceNativeLifecycleHost["validate"]>(
+        async (request) => {
+          calls.push("remote-acceptance");
+          return {
+            revision: request.revision!,
+            evaluatedScope: 2,
+            regressions: 0,
+            checks: [{ name: "regression", state: "passed" }],
+            contracts: {},
+          };
+        },
+      ),
+      observe: vi.fn<WorkspaceNativeLifecycleHost["observe"]>(
+        async (_project, task) => {
+          calls.push("remote-checks");
+          return {
+            revision: git(f.repositoryRoot, "rev-parse", task.branch),
+            policiesKnown: true,
+            required: ["ci"],
+            checks: [{ name: "ci", state: "pending" }],
+            labels: [],
+          };
+        },
+      ),
+      publisher: vi.fn(() => publisher),
+    };
+    return { ...f, configuration, calls, publisher, lifecycleHost };
+  }
+  it.each(["github", "ado"] as const)(
+    "publishes the %s branch and linked PR before remote checks, never equating registration with finished",
+    async (provider) => {
+      const f = await publicationFixture(provider);
+      const implemented = await f.pass(f.configuration, f.lifecycleHost);
+      expect(implemented.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+        stage: "verify",
+        status: "pending",
+        implementationRecorded: true,
+      });
+      expect(f.publisher.create).not.toHaveBeenCalled();
+      await f.pass(f.configuration, f.lifecycleHost);
+      expect(f.calls).toEqual([
+        "authorize",
+        "publish-branch-and-linked-pr",
+        "attest",
+      ]);
+      expect(f.lifecycleHost.publisher).toHaveBeenCalledWith(
+        expect.objectContaining({
+          source: expect.objectContaining({
+            id: "assigned",
+            authentication: expect.objectContaining(
+              provider === "github"
+                ? { account: "fixture-account" }
+                : { expectedIdentity: "fixture@example.invalid" },
+            ),
+          }),
+          headBranch: f.requests[0]!.task.branch,
+          targetBranch: "main",
+          draft: true,
+        }),
+      );
+      const pending = await f.pass(f.configuration, f.lifecycleHost);
+      expect(f.calls).toContain("remote-checks");
+      expect(pending.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+        stage: "verify",
+        status: "pending",
+      });
+      expect(f.publisher.create).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(run)).toHaveBeenCalledTimes(2);
+    },
+  );
+  it("revalidates and independently assesses a scoped review repair before publishing its new revision", async () => {
+    const f = await publicationFixture("github", undefined, true);
+    const first = await f.pass(f.configuration, f.lifecycleHost);
+    expect(first.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+      stage: "verify",
+      status: "pending",
+    });
+    const revision = git(
+      f.repositoryRoot,
+      "rev-parse",
+      f.requests[0]!.task.branch,
+    );
+    expect(f.lifecycleHost.assessPhase).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      revision,
+      expect.anything(),
+    );
+    await f.pass(f.configuration, f.lifecycleHost);
+    expect(f.publisher.create).toHaveBeenCalledWith(
+      expect.objectContaining({ revision }),
+      expect.any(String),
+      expect.anything(),
+    );
+    expect(vi.mocked(run)).toHaveBeenCalledTimes(4);
+  });
+  it.each([
+    ["grant", "publish-pr"],
+    ["account", "account"],
+    ["target", "target"],
+  ] as const)(
+    "names missing publication %s without effects",
+    async (missing, reason) => {
+      const f = await publicationFixture("github", missing);
+      const held = await f.pass(f.configuration, f.lifecycleHost);
+      expect(held.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+        status: "needs-input",
+        implementationRecorded: true,
+        reason: expect.stringContaining(reason),
+      });
+      expect(f.publisher.create).not.toHaveBeenCalled();
+      expect(f.lifecycleHost.assessPhase).not.toHaveBeenCalled();
+    },
+  );
+  it("does not publish without independent critic proof despite clean local validation and review", async () => {
+    const f = await publicationFixture("github");
+    vi.mocked(f.lifecycleHost.assessPhase).mockImplementation(
+      async (_request, _receipt, revision) => ({
+        state: "needs-human",
+        revision,
+        evaluatedScope: 0,
+        checks: [],
+        evidence: "Real independent backend proof is unavailable",
+      }),
+    );
+    const held = await f.pass(f.configuration, f.lifecycleHost);
+    expect(held.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+      status: "needs-input",
+      reason: expect.stringContaining("independent backend"),
+    });
+    await f.pass(f.configuration, f.lifecycleHost);
+    expect(f.publisher.create).not.toHaveBeenCalled();
+  });
+  it.each(["denied", "unknown", "changed-head"] as const)(
+    "holds native publication without replay after %s",
+    async (outcome) => {
+      const f = await publicationFixture("github");
+      if (outcome === "denied") f.publisher.authorize.mockResolvedValue(false);
+      else if (outcome === "unknown")
+        f.publisher.create.mockRejectedValue(
+          new Error("Fixture transport lost its reply"),
+        );
+      else
+        f.publisher.authorize.mockImplementation(async () => {
+          fs.writeFileSync(
+            path.join(f.repositoryRoot, "src", "value.txt"),
+            "unreviewed\n",
+          );
+          git(f.repositoryRoot, "add", "src/value.txt");
+          git(
+            f.repositoryRoot,
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "fixture unreviewed change",
+          );
+          return true;
+        });
+      await f.pass(f.configuration, f.lifecycleHost);
+      const held = await f.pass(f.configuration, f.lifecycleHost);
+      expect(held.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+        status: outcome === "denied" ? "needs-input" : "unknown",
+      });
+      await f.pass(f.configuration, f.lifecycleHost);
+      expect(f.publisher.create).toHaveBeenCalledTimes(
+        outcome === "unknown" ? 1 : 0,
+      );
+      expect(vi.mocked(run)).toHaveBeenCalledTimes(2);
+    },
+  );
   it("blocks another initial implementation after an exhausted issue run, even on a newly approved configuration revision", async () => {
     const f = await fixture("github", "execute", true, controls);
     const { nativeReviewKey } = await import("./OrchestrationNativeReview.js");

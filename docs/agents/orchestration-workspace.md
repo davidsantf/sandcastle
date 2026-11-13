@@ -204,6 +204,77 @@ completion, so this native host does not currently set `orchestration-finished`.
 Failed/unknown reviewers, synchronization failures and exhausted limits are
 visible blocked outcomes, not successful reviews.
 
+### Native publication handoff
+
+The generic orchestration core already registers a source-linked PR in `verify`
+before checking its remote CI/policies. Native workspace hosts can now reach that
+existing durable protocol through the optional `lifecycleHost` passed to
+`createWorkspaceNativeTick` or `createWorkspaceNativeDispatcher`. This is a
+trusted JavaScript host integration, **not** JSON worker authority or an enabled
+standalone CLI publisher.
+
+```mermaid
+flowchart LR
+  A[Fresh approved plan] --> B[Scoped implementation]
+  B --> C[Actual local validation]
+  C --> D[Separate read-only review]
+  D -->|Scoped findings| E[Bounded repair]
+  E --> C
+  D -->|Clean| F[Independent phase policy]
+  F --> G[Publication authorization]
+  G --> H[Publish branch and linked PR]
+  H --> I[Remote acceptance and checks]
+  I --> J[Final review and independent policy]
+  J --> K[Finished, not merged]
+```
+
+In addition to existing plan, source, model/account, issue-budget and scope gates:
+
+- Grant `publish-pr` explicitly inside the current project/team/iteration focus.
+  Plan approval or `implement`/`publish-item` permission does not grant it.
+- Bind the discovery source to an allowlisted GitHub CLI account or an Azure CLI
+  `expectedIdentity`. An unbound account/PAT is not publication authority.
+- Set a revisioned `runtime.changeRequests` entry such as
+  `{"sourceId":"assigned-api","targetBranch":"main","draft":true}`. The source must
+  have one matching task template. A retained implementation base commit is not
+  inferred to be a PR destination; duplicate sources, commit destinations and
+  omitted draft choices are rejected.
+- Supply `WorkspaceNativeLifecycleHost`: trusted `authorize`, `assessPhase`,
+  `afterTask`, `validate`, `observe` and `publisher(target)` implementations.
+  Reuse the existing Cowork change-request publisher contract: `authorize`
+  decides the exact operation, `create` publishes the branch and linked PR,
+  and `attest` independently confirms the actual account/repository, head,
+  target, linked source and revision. A model-generated receipt is not evidence.
+
+Missing publication prerequisites name the project, hub, account, head, target,
+draft choice and precise missing grant/integration in the durable needs-input
+reason. Passing validation or local review does not satisfy independent backend,
+critical approval or final completion proof.
+
+Before publication, the native host rechecks current approval/source/config,
+the exact clean review binding, revision-bound passing nonzero validation and
+the actual Git head. A scoped review repair must be revalidated and independently
+assessed on its new head. The host explicitly records `supersedesRevision` for
+that repair; the core independently resolves the new head, requires current
+nonvacuous policy proof and preserves the original implementation checkpoint.
+Ordinary critics still cannot silently change source, and verification/review
+stages cannot use this amendment path.
+
+Publication reserves an immutable intent before effects and re-fences ownership
+after asynchronous authorization. Unknown/reserved outcomes cannot be retried
+automatically, including after restart; completed registration is independently
+reattested. PR registration precedes remote checks, so there is no
+finished-before-PR circular gate. Pending/missing/failed checks, final review or
+final policy still prevent completion. Publication does not authorize merge,
+deployment, uploads or broader edits.
+
+The stock native CLI currently supplies **neither** a real independent
+attestor/critic **nor** this lifecycle/publisher integration. Merely adding the
+JSON target entry does not activate either. The GitHub/ADO integration regressions
+use injected publisher and policy fixtures, not live remote writes or backend
+attestation. Existing stopped live issues remain stopped until their actual
+authorization, accounting and independent evidence requirements are met.
+
 Optional strict `runtime.reviewLoop: {"maxIterations":10}` accepts integers1-100;
 omitting it uses10 for workflow sources. One iteration is one implementation
 attempt followed by review. Initial implementation counts1; at most9 further

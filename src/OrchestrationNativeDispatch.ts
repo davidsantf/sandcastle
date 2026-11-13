@@ -17,7 +17,13 @@ import { MultiProjectJournal } from "./MultiProjectJournal.js";
 import {
   runMultiProjectOrchestrationPass,
   type MultiProjectHost,
+  type OrchestrationHostRunContext,
 } from "./MultiProjectOrchestrator.js";
+import { createOrchestrationChangeRequestRegistrar } from "./MultiProjectCoworkFactory.js";
+import {
+  nativePublicationGate,
+  type WorkspaceNativeLifecycleHost,
+} from "./OrchestrationNativePublication.js";
 import {
   createDevsquadOrchestrationWorker,
   resolveOrchestrationGitRevision,
@@ -50,6 +56,7 @@ import type { createGithubWorkflow } from "./OrchestrationGithubWorkflow.js";
 import { retainedGithubWorkflowAdmission } from "./OrchestrationWorkflowContract.js";
 import {
   nativeReviewKey,
+  readNativeReviewRecord,
   runNativeReviewLoop,
 } from "./OrchestrationNativeReview.js";
 import {
@@ -174,6 +181,7 @@ export function createWorkspaceNativeDispatcher(options: {
   ) => OrchestrationDiscoveryTransport | undefined;
   invoke?: typeof run;
   workflow?: ReturnType<typeof createGithubWorkflow>;
+  lifecycleHost?: WorkspaceNativeLifecycleHost;
 }) {
   const { context } = options;
   const { configuration, store } = context;
@@ -337,8 +345,14 @@ export function createWorkspaceNativeDispatcher(options: {
       Date.now,
       guards,
     );
+    let registrationContext: OrchestrationHostRunContext | undefined;
     const host: MultiProjectHost = {
-      bindRun({ lease }) {
+      bindRun(runContext) {
+        const { lease } = runContext;
+        registrationContext = {
+          ...runContext,
+          lease: Object.freeze({ ...lease }),
+        };
         const previous = journal.readHostRecord(cause.recordKey);
         if (previous.version === 0) {
           if (
@@ -396,14 +410,27 @@ export function createWorkspaceNativeDispatcher(options: {
         return this;
       },
       async authorize(request) {
+        const { pullRequest: _pullRequest, ...requestedTask } = request.task;
         if (
-          request.stage !== "implement" ||
           request.task.id !== task.id ||
           request.task.projectId !== project.id ||
-          digest(request.task) !== digest(task)
+          digest(requestedTask) !== digest(task)
         )
           return false;
         await assertCurrent();
+        if (request.stage !== "implement") {
+          const gate = nativePublicationGate(
+            configuration,
+            proposal,
+            task,
+            !!options.lifecycleHost,
+          );
+          return (
+            !gate.missing.length &&
+            !!options.lifecycleHost &&
+            options.lifecycleHost.authorize(request, signal)
+          );
+        }
         if (
           store.read(
             nativeReviewKey(
@@ -426,7 +453,8 @@ export function createWorkspaceNativeDispatcher(options: {
           evidence: `native-source:${proposal.sourceRevision}`,
         };
       },
-      async assessPhase(request, _receipt, revision, abort) {
+      async assessPhase(request, receipt, revision, abort) {
+        const implementedRevision = revision;
         const validateRevision = async (
           expected: string,
           validationSignal: AbortSignal,
@@ -458,11 +486,13 @@ export function createWorkspaceNativeDispatcher(options: {
           });
         const validation = await validateRevision(revision, abort);
         let reviewEvidence = "";
+        let reviewed = false;
         if (
           validation?.state === "passed" &&
           validation.evaluatedScope > 0 &&
           (configuration.runtime.reviewLoop ||
-            options.workflow?.enabled(proposal))
+            options.workflow?.enabled(proposal) ||
+            options.lifecycleHost)
         ) {
           const review = await runNativeReviewLoop({
             store,
@@ -537,14 +567,53 @@ export function createWorkspaceNativeDispatcher(options: {
               evidence: reviewEvidence,
             };
           revision = review.revision;
+          reviewed = true;
+        }
+        if (validation?.state === "passed") {
+          const gate = nativePublicationGate(
+            configuration,
+            proposal,
+            task,
+            !!options.lifecycleHost,
+          );
+          if (!gate.missing.length && reviewed && options.lifecycleHost) {
+            await assertCurrent();
+            const policy = await options.lifecycleHost.assessPhase(
+              request,
+              receipt,
+              revision,
+              abort,
+            );
+            return {
+              ...policy,
+              ...(revision !== implementedRevision
+                ? { supersedesRevision: implementedRevision }
+                : {}),
+            };
+          }
+          return {
+            state: "needs-human",
+            revision,
+            evaluatedScope: validation.evaluatedScope,
+            checks: validation.checks.map(({ name, state }) => ({
+              name,
+              state,
+            })),
+            evidence:
+              reviewEvidence +
+              gate.evidence +
+              (!reviewed
+                ? " Separate clean read-only review is required."
+                : "") +
+              " Mandatory independent phase-critic/critical approval proof remains required before advancing; finished is not required for PR registration.",
+          };
         }
         return {
-          state:
-            validation && validation.state !== "passed"
-              ? validation.state === "failed"
-                ? "blocked"
-                : "unknown"
-              : "needs-human",
+          state: validation
+            ? validation.state === "failed"
+              ? "blocked"
+              : "unknown"
+            : "needs-human",
           revision,
           evaluatedScope: validation?.evaluatedScope ?? 0,
           checks:
@@ -558,21 +627,136 @@ export function createWorkspaceNativeDispatcher(options: {
             "Native implementation recorded; independent phase-critic/critical approval proof is unavailable. Verification, publication and completion remain blocked.",
         };
       },
-      async validate() {
+      async afterTask(registeredProject, registeredTask, state, abort) {
+        await assertCurrent();
+        if (!options.lifecycleHost)
+          return {
+            state: "needs-human",
+            revision: state.revision ?? "",
+            evaluatedScope: 0,
+            checks: [],
+            evidence:
+              "Native completion still requires an independent final host policy",
+          };
+        return options.lifecycleHost.afterTask(
+          registeredProject,
+          registeredTask,
+          state,
+          abort,
+        );
+      },
+      async validate(request, abort) {
+        if (options.lifecycleHost && request.task.pullRequest) {
+          await assertCurrent();
+          return options.lifecycleHost.validate(request, abort);
+        }
         throw new Error(
           "Native acceptance requires independently verified host evidence",
         );
       },
-      async observe() {
+      async observe(registeredProject, registeredTask, abort) {
+        if (options.lifecycleHost && registeredTask.pullRequest) {
+          await assertCurrent();
+          return options.lifecycleHost.observe(
+            registeredProject,
+            registeredTask,
+            abort,
+          );
+        }
         throw new Error(
           "Native hub gates require explicit change-request binding and current policy evidence",
         );
       },
-      async registerChangeRequest() {
-        return {
-          state: "blocked",
-          evidence: "Native dispatch does not grant publication authority",
+      async registerChangeRequest(request, abort) {
+        await assertCurrent();
+        const gate = nativePublicationGate(
+          configuration,
+          proposal,
+          task,
+          !!options.lifecycleHost,
+        );
+        if (
+          gate.missing.length ||
+          !gate.target ||
+          !options.lifecycleHost ||
+          !registrationContext
+        )
+          return { state: "blocked", evidence: gate.evidence };
+        const assertPublishable = async () => {
+          abort.throwIfAborted();
+          const item = await assertCurrent();
+          if (
+            !evaluateOrchestrationFocus(configuration.focus, {
+              projectId: project.id,
+              action: "publish-pr",
+              ...item.scope,
+            }).allowed
+          )
+            throw new Error("Exact current publish-pr scope grant required");
+          const review = readNativeReviewRecord(
+            store,
+            nativeReviewKey(
+              configuration.id,
+              `${proposal.source.sourceId}/${proposal.source.projectId}/${proposal.source.id}`,
+            ),
+          );
+          const validation = readNativeLocalValidation(
+            store,
+            nativeValidationKey(
+              configuration.id,
+              review?.revision === review?.initialRevision
+                ? id
+                : `${id}/review/${request.revision}`,
+            ),
+          );
+          if (
+            review?.state !== "clean" ||
+            review.revision !== request.revision ||
+            review.binding.proposalId !== id ||
+            review.binding.configurationRevision !== configuration.revision ||
+            review.binding.proposalDigest !== proposal.digest ||
+            review.binding.sourceRevision !== proposal.sourceRevision ||
+            validation?.state !== "passed" ||
+            validation.revision !== request.revision ||
+            validation.configurationRevision !== configuration.revision ||
+            validation.commandsDigest !==
+              digest(
+                configuration.runtime.localValidation?.filter(
+                  (check) => check.projectId === project.id,
+                ),
+              ) ||
+            validation.evaluatedScope <= 0 ||
+            (await resolveOrchestrationGitRevision(
+              project,
+              task,
+              abort,
+              request.baseRevision,
+            )) !== request.revision
+          )
+            throw new Error(
+              "Publication requires current passing validation and separate clean review on the exact approved revision",
+            );
         };
+        await assertPublishable();
+        const publisher = options.lifecycleHost.publisher(gate.target);
+        return createOrchestrationChangeRequestRegistrar(
+          registrationContext,
+          {
+            async authorize(...args) {
+              await assertPublishable();
+              return publisher.authorize(...args);
+            },
+            async create(...args) {
+              await assertPublishable();
+              return publisher.create(...args);
+            },
+            async attest(...args) {
+              await assertPublishable();
+              return publisher.attest(...args);
+            },
+          },
+          gate.target,
+        )(request, abort);
       },
     };
     try {

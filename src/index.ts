@@ -27,6 +27,7 @@ export * from "./OrchestrationAzureCliTransport.js";
 export * from "./OrchestrationGithubAccount.js";
 export * from "./OrchestrationNativeDispatch.js";
 export * from "./OrchestrationNativeReview.js";
+export * from "./OrchestrationNativePublication.js";
 export * from "./OrchestrationPlanningRecovery.js";
 export * from "./OrchestrationIssueLimits.js";
 export * from "./OrchestrationIssueHistory.js";
@@ -97,6 +98,7 @@ export type {
 } from "./MultiProjectCoworkPolicy.js";
 export {
   createCoworkJournalStore,
+  createOrchestrationChangeRequestRegistrar,
   createCoworkOrchestrationFactory,
 } from "./MultiProjectCoworkFactory.js";
 export type {

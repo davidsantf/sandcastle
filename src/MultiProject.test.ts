@@ -267,6 +267,36 @@ describe("fenced host policy lifecycle", () => {
       "needs-input",
     );
   });
+  it.each(["missing", "stale", "unproved", "current"] as const)(
+    "requires explicit prior revision and current nonvacuous proof for a host-scoped repair: %s",
+    async (mode) => {
+      const c = { ...individual(), maxRounds: 4 };
+      const journal = open();
+      let revision = sha;
+      const result = await runMultiProjectOrchestrationPass({
+        catalog: c,
+        journal,
+        host: host({
+          resolveRevision: async () => revision,
+          assessPhase: async (request) => {
+            if (request.stage !== "implement") return passed();
+            revision = sha2;
+            return {
+              ...passed(),
+              revision: mode === "stale" ? sha : sha2,
+              ...(mode === "missing" ? {} : { supersedesRevision: sha }),
+              ...(mode === "unproved" ? { evaluatedScope: 0, checks: [] } : {}),
+            };
+          },
+        }),
+      });
+      expect(result.tasks[0]).toMatchObject(
+        mode === "current"
+          ? { status: "pending", stage: "verify", revision: sha2 }
+          : { status: mode === "missing" ? "unknown" : "needs-input" },
+      );
+    },
+  );
   it("retains unknown policy reservations across restart without redispatch", async () => {
     const c = individual();
     const journal = open();

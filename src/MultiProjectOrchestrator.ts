@@ -43,6 +43,8 @@ export interface OrchestrationPolicyEvidence {
   evaluatedScope: number;
   checks: OrchestrationCheck[];
   evidence: string;
+  /** Host-owned scoped repair; proof must bind to the independently resolved new revision. */
+  supersedesRevision?: string;
 }
 
 export interface MultiProjectHost {
@@ -778,7 +780,6 @@ export async function runMultiProjectOrchestrationPass(options: {
               revision,
               signal,
             );
-            if (!acceptPolicy(state, request, policy, revision)) return;
             const current = await host.resolveRevision(
               project,
               task,
@@ -786,7 +787,10 @@ export async function runMultiProjectOrchestrationPass(options: {
               state.baseRevision,
             );
             if (
-              current !== revision ||
+              !validRevision(current) ||
+              (current !== revision &&
+                (policy.supersedesRevision !== revision ||
+                  (state.stage !== "implement" && state.stage !== "fix"))) ||
               !(await prerequisitesCurrent(task, request, signal))
             ) {
               stop(
@@ -796,6 +800,13 @@ export async function runMultiProjectOrchestrationPass(options: {
               );
               return;
             }
+            if (!acceptPolicy(state, request, policy, current)) return;
+            if (current !== revision)
+              state = update(
+                state,
+                { revision: current },
+                "phase-assessment-revision-recorded",
+              );
           }
           if (state.stage === "review") {
             const revision = await host.resolveRevision(

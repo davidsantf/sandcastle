@@ -3,6 +3,7 @@ import {
   type WorkspaceNativeTickContext,
 } from "./OrchestrationNativeDispatch.js";
 import type { run } from "./run.js";
+import type { WorkspaceNativeLifecycleHost } from "./OrchestrationNativePublication.js";
 import type {
   WorkspaceConfiguration,
   WorkspaceDiscoverySource,
@@ -313,6 +314,7 @@ export function createWorkspaceNativeTick(
     /** Trusted test/embedding seam; public CLI uses the actual installed runner. */
     invoke?: typeof run;
     githubWorkflowTransport?: GithubWorkflowTransport;
+    lifecycleHost?: WorkspaceNativeLifecycleHost;
   } = {},
 ) {
   return async (context: WorkspaceNativeTickContext) => {
@@ -329,6 +331,7 @@ export function createWorkspaceNativeTick(
       transport,
       invoke: options.invoke,
       workflow,
+      lifecycleHost: options.lifecycleHost,
     });
     const retained = dispatcher.summaries();
     const diagnostics = [
