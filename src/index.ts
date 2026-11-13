@@ -28,6 +28,7 @@ export * from "./OrchestrationGithubAccount.js";
 export * from "./OrchestrationNativeDispatch.js";
 export * from "./OrchestrationNativeReview.js";
 export * from "./OrchestrationNativePublication.js";
+export * from "./OrchestrationNativePublisher.js";
 export * from "./OrchestrationPlanningRecovery.js";
 export * from "./OrchestrationIssueLimits.js";
 export * from "./OrchestrationIssueHistory.js";

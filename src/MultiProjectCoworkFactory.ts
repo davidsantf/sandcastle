@@ -123,9 +123,10 @@ export interface CoworkOrchestrationFactoryOptions {
       request: OrchestrationWorkerRequest,
       intent: string,
       signal: AbortSignal,
+      beforeEffect?: () => Promise<void>,
     ): Promise<
       | { state: "completed"; receipt: CoworkChangeRequestReceipt }
-      | { state: "unknown" | "failed" }
+      | { state: "unknown" | "failed"; evidence?: string }
     >;
     attest(
       request: OrchestrationWorkerRequest,
@@ -278,8 +279,23 @@ export function createOrchestrationChangeRequestRegistrar(
         evidence: "Change request authorization fence changed",
       };
     let outcome: Awaited<ReturnType<typeof publisher.create>>;
+    let publicationVersion = 2;
     try {
-      outcome = await publisher.create(request, intent, signal);
+      outcome = await publisher.create(request, intent, signal, async () => {
+        signal.throwIfAborted();
+        if (
+          !journal.compareAndSwapHostRecord(
+            runId,
+            lease,
+            key,
+            publicationVersion,
+            { intent, state: "reserved" },
+            { kind: "change-request-effect-authorized" },
+          )
+        )
+          throw new Error("Change request effect reservation lost");
+        publicationVersion++;
+      });
     } catch {
       return {
         state: "unknown",
@@ -302,14 +318,16 @@ export function createOrchestrationChangeRequestRegistrar(
         runId,
         lease,
         key,
-        2,
+        publicationVersion,
         { intent, state: "unknown" },
         { kind: "change-request-unknown" },
       );
       return {
         state: "unknown",
         evidence:
-          "Change request creation lacks independent current attestation",
+          outcome.state !== "completed" && outcome.evidence
+            ? outcome.evidence
+            : "Change request creation lacks independent current attestation",
       };
     }
     if (
@@ -317,7 +335,7 @@ export function createOrchestrationChangeRequestRegistrar(
         runId,
         lease,
         key,
-        2,
+        publicationVersion,
         { intent, state: "completed", receipt: outcome.receipt },
         { kind: "change-request-completed" },
       )

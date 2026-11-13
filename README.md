@@ -207,12 +207,14 @@ Trusted-local execution never satisfies independent critic/attestation gates.
 The offline demo does not execute DevSquad.
 
 Embedded native workspace hosts can connect `createWorkspaceNativeTick`'s
-`lifecycleHost` to trusted independent policy, acceptance, hub and publication
-adapters. Scoped `publish-pr` permission, an identity-bound account and explicit
+`lifecycleHost` to trusted independent policy, acceptance and hub adapters.
+The stock workspace CLI includes a host-owned GitHub/ADO branch/PR publisher.
+Scoped `publish-pr` permission, an identity-bound account and explicit
 `runtime.changeRequests` target/draft policy are required. The host publishes the
 branch and linked PR **before** remote PR checks, not after `finished`; unresolved
-publication is never replayed automatically. The standalone CLI does not supply
-these trusted integrations or gain push permission from plan approval.
+publication is never replayed automatically. The standalone CLI still lacks
+independent execution/critic proof and completion integrations; having a publisher
+does not bypass them or gain push permission from plan approval.
 See [native publication handoff](docs/agents/orchestration-workspace.md#native-publication-handoff).
 See [setup, authority boundaries, and recovery](docs/agents/multi-project-orchestration.md).
 Cowork composition adds diverse critics, governed instruction/component checks,

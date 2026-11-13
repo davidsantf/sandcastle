@@ -14,6 +14,7 @@ import {
 import { createWorkspaceNativeTick } from "./OrchestrationWorkspaceHost.js";
 import type { WorkspaceNativeLifecycleHost } from "./OrchestrationNativePublication.js";
 import { createWorkspaceNativeDispatcher } from "./OrchestrationNativeDispatch.js";
+import * as nativePublisher from "./OrchestrationNativePublisher.js";
 import { createConfiguredDevsquadProposalPlanner } from "./OrchestrationNativeHost.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
 import { noSandbox } from "./sandboxes/no-sandbox.js";
@@ -669,8 +670,30 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
       expect.objectContaining({ revision }),
       expect.any(String),
       expect.anything(),
+      expect.any(Function),
     );
     expect(vi.mocked(run)).toHaveBeenCalledTimes(4);
+  });
+  it("uses the built-in publisher from the stock workspace tick without a custom publisher hook", async () => {
+    const f = await publicationFixture("github");
+    const selected = vi
+      .spyOn(nativePublisher, "createNativeChangeRequestPublisher")
+      .mockReturnValue(f.publisher);
+    try {
+      const lifecycleHost = { ...f.lifecycleHost, publisher: undefined };
+      await f.pass(f.configuration, lifecycleHost);
+      expect(f.publisher.create).not.toHaveBeenCalled();
+      await f.pass(f.configuration, lifecycleHost);
+      expect(selected).toHaveBeenCalledWith({
+        configuration: expect.objectContaining({
+          revision: f.configuration.revision,
+        }),
+        target: expect.objectContaining({ targetBranch: "main", draft: true }),
+      });
+      expect(f.publisher.create).toHaveBeenCalledOnce();
+    } finally {
+      selected.mockRestore();
+    }
   });
   it.each([
     ["grant", "publish-pr"],

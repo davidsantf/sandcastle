@@ -13,6 +13,7 @@ export interface NativePublicationTarget {
   headBranch: string;
   targetBranch: string;
   draft: boolean;
+  scope?: { team?: string; iteration?: string; query?: string };
 }
 
 /** Trusted host integrations, never worker-provided receipts or permissions. */
@@ -23,7 +24,7 @@ export interface WorkspaceNativeLifecycleHost {
   validate: MultiProjectHost["validate"];
   observe: MultiProjectHost["observe"];
   /** Create publishes the branch and linked PR; attest verifies both remotely. */
-  publisher(
+  publisher?(
     target: NativePublicationTarget,
   ): CoworkOrchestrationFactoryOptions["changeRequests"];
 }
@@ -75,6 +76,7 @@ export function nativePublicationGate(
           headBranch: task.branch,
           targetBranch: rule.targetBranch,
           draft: rule.draft,
+          scope: structuredClone(proposal.source.scope),
         }
       : null;
   return {

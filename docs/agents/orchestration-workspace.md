@@ -209,9 +209,10 @@ visible blocked outcomes, not successful reviews.
 The generic orchestration core already registers a source-linked PR in `verify`
 before checking its remote CI/policies. Native workspace hosts can now reach that
 existing durable protocol through the optional `lifecycleHost` passed to
-`createWorkspaceNativeTick` or `createWorkspaceNativeDispatcher`. This is a
-trusted JavaScript host integration, **not** JSON worker authority or an enabled
-standalone CLI publisher.
+`createWorkspaceNativeTick` or `createWorkspaceNativeDispatcher`. Independent
+policy remains a trusted JavaScript host integration, **not** JSON worker
+authority. The stock workspace tick/CLI now selects the real host-owned
+`createNativeChangeRequestPublisher` unless a trusted host overrides it.
 
 ```mermaid
 flowchart LR
@@ -240,8 +241,9 @@ In addition to existing plan, source, model/account, issue-budget and scope gate
   inferred to be a PR destination; duplicate sources, commit destinations and
   omitted draft choices are rejected.
 - Supply `WorkspaceNativeLifecycleHost`: trusted `authorize`, `assessPhase`,
-  `afterTask`, `validate`, `observe` and `publisher(target)` implementations.
-  Reuse the existing Cowork change-request publisher contract: `authorize`
+  `afterTask`, `validate` and `observe` implementations. Optional
+  `publisher(target)` overrides the built-in adapter.
+  The existing Cowork change-request publisher contract remains: `authorize`
   decides the exact operation, `create` publishes the branch and linked PR,
   and `attest` independently confirms the actual account/repository, head,
   target, linked source and revision. A model-generated receipt is not evidence.
@@ -261,19 +263,50 @@ Ordinary critics still cannot silently change source, and verification/review
 stages cannot use this amendment path.
 
 Publication reserves an immutable intent before effects and re-fences ownership
-after asynchronous authorization. Unknown/reserved outcomes cannot be retried
+after asynchronous authorization and immediately before each branch/PR effect.
+Each native transport effect rechecks exact current approval, validation/review
+binding and source head, then fences the original journal lease/reservation.
+Unknown/reserved outcomes cannot be retried
 automatically, including after restart; completed registration is independently
 reattested. PR registration precedes remote checks, so there is no
 finished-before-PR circular gate. Pending/missing/failed checks, final review or
 final policy still prevent completion. Publication does not authorize merge,
 deployment, uploads or broader edits.
 
-The stock native CLI currently supplies **neither** a real independent
-attestor/critic **nor** this lifecycle/publisher integration. Merely adding the
-JSON target entry does not activate either. The GitHub/ADO integration regressions
-use injected publisher and policy fixtures, not live remote writes or backend
-attestation. Existing stopped live issues remain stopped until their actual
-authorization, accounting and independent evidence requirements are met.
+The built-in publisher uses installed Git plus the existing named `gh` account
+selection or Azure CLI identity-bound ADO credential. GitHub/ADO REST calls create
+the PR and independently read its repository, author, branches, draft status,
+intent marker, source issue/work-item link and current commit. GitHub linkage must
+also appear in the issue timeline (bounded to eight pages of 100 events); ADO must
+return the work-item association. Exhausted/unavailable evidence never passes.
+Readback is not a model's success claim and is distinct from mandatory independent
+execution/critic proof.
+
+Git pushes use the literal authorized HTTPS URL, verify fetch URL expansion and
+reject any applicable `pushInsteadOf` rewrite before effects. They disable
+redirects/prompts/pre-push hooks
+and clear inherited Git credential overrides. No remote or credential is saved
+to repository configuration. A create-only empty branch lease prevents overwriting
+a racing branch. An already-published **identical** head can be used without
+another push; a differing branch or pre-existing PR requires reconciliation,
+not automatic adoption/update. Tokens stay in subprocess memory/environment or
+HTTP headers, never arguments, prompts, receipts or logs. This is still
+**trusted-local** execution, not credential/network isolation.
+
+Transport failures identify the publication phase and preserve an unknown
+outcome without retry. A pushed branch followed by a failed PR write, delayed
+link visibility or unavailable readback is not success and cannot be blindly
+replayed. Publication proof never authorizes merges, uploads or completion.
+
+The stock native CLI still has **no real independent execution attestor/critic
+or final lifecycle integration**. Missing independent proof is separate from
+publisher availability: adding JSON target policy alone does not activate
+publication. Regressions exercise the real adapter's Git/HTTP/authentication
+boundaries with mocked network effects, installed Git's credential/destination
+configuration, and injected lifecycle proof fixtures; they are not live remote
+writes or independent backend attestation. Existing stopped live issues remain
+stopped until their actual authorization, accounting and independent evidence
+requirements are met.
 
 Optional strict `runtime.reviewLoop: {"maxIterations":10}` accepts integers1-100;
 omitting it uses10 for workflow sources. One iteration is one implementation

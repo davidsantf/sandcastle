@@ -24,6 +24,7 @@ import {
   nativePublicationGate,
   type WorkspaceNativeLifecycleHost,
 } from "./OrchestrationNativePublication.js";
+import { createNativeChangeRequestPublisher } from "./OrchestrationNativePublisher.js";
 import {
   createDevsquadOrchestrationWorker,
   resolveOrchestrationGitRevision,
@@ -423,7 +424,7 @@ export function createWorkspaceNativeDispatcher(options: {
             configuration,
             proposal,
             task,
-            !!options.lifecycleHost,
+            true,
           );
           return (
             !gate.missing.length &&
@@ -574,7 +575,7 @@ export function createWorkspaceNativeDispatcher(options: {
             configuration,
             proposal,
             task,
-            !!options.lifecycleHost,
+            true,
           );
           if (!gate.missing.length && reviewed && options.lifecycleHost) {
             await assertCurrent();
@@ -669,18 +670,8 @@ export function createWorkspaceNativeDispatcher(options: {
       },
       async registerChangeRequest(request, abort) {
         await assertCurrent();
-        const gate = nativePublicationGate(
-          configuration,
-          proposal,
-          task,
-          !!options.lifecycleHost,
-        );
-        if (
-          gate.missing.length ||
-          !gate.target ||
-          !options.lifecycleHost ||
-          !registrationContext
-        )
+        const gate = nativePublicationGate(configuration, proposal, task, true);
+        if (gate.missing.length || !gate.target || !registrationContext)
           return { state: "blocked", evidence: gate.evidence };
         const assertPublishable = async () => {
           abort.throwIfAborted();
@@ -738,7 +729,12 @@ export function createWorkspaceNativeDispatcher(options: {
             );
         };
         await assertPublishable();
-        const publisher = options.lifecycleHost.publisher(gate.target);
+        const publisher =
+          options.lifecycleHost?.publisher?.(gate.target) ??
+          createNativeChangeRequestPublisher({
+            configuration,
+            target: gate.target,
+          });
         return createOrchestrationChangeRequestRegistrar(
           registrationContext,
           {
@@ -746,9 +742,16 @@ export function createWorkspaceNativeDispatcher(options: {
               await assertPublishable();
               return publisher.authorize(...args);
             },
-            async create(...args) {
+            async create(request, intent, signal, beforeEffect) {
               await assertPublishable();
-              return publisher.create(...args);
+              return publisher.create(request, intent, signal, async () => {
+                await assertPublishable();
+                if (!beforeEffect)
+                  throw new Error(
+                    "Durable publication effect fence unavailable",
+                  );
+                await beforeEffect();
+              });
             },
             async attest(...args) {
               await assertPublishable();

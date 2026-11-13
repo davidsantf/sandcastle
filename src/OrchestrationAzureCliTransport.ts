@@ -112,24 +112,19 @@ const claimsSchema = z.object({
   unique_name: z.string().optional(),
 });
 
-/** Existing host Azure CLI credentials only; never logs in or persists a token. */
-export function createOrchestrationAzureCliReadTransport(
+/** Existing, identity-bound host credential; never logs in or persists a token. */
+export function createOrchestrationAzureCliCredential(
   options: { expectedIdentity: string },
   dependencies: {
     execute?: Execute;
     now?: () => number;
-    transport?: (credential: {
-      kind: "bearer";
-      token: string;
-    }) => OrchestrationDiscoveryTransport;
   } = {},
-): OrchestrationDiscoveryTransport {
+) {
   const expected = z.email().parse(options.expectedIdentity).toLowerCase();
   const execute = dependencies.execute ?? executeAzureCli;
   const now = dependencies.now ?? Date.now;
   let cached: { token: string; expiresAt: number; account: string } | undefined;
-  return async (request, signal) => {
-    let credentialReady = false;
+  const get = async (signal: AbortSignal) => {
     try {
       signal.throwIfAborted();
       const account = accountSchema.parse(
@@ -210,23 +205,52 @@ export function createOrchestrationAzureCliReadTransport(
           throw new OrchestrationAzureCliAuthError("identity-mismatch");
       }
       signal.throwIfAborted();
-      credentialReady = true;
-      const response = await (
-        dependencies.transport ?? createOrchestrationAdoReadTransport
-      )({
-        kind: "bearer",
-        token: cached.token,
-      })(request, signal);
-      if ([401, 403].includes(response.status))
-        throw new OrchestrationAzureCliAuthError("access-denied");
-      return response;
+      return { kind: "bearer" as const, token: cached.token };
     } catch (error) {
       cached = undefined;
       signal.throwIfAborted();
       if (error instanceof OrchestrationDiscoveryError) throw error;
-      if (credentialReady) throw new OrchestrationDiscoveryError("transport");
       // Subprocess stdout/stderr, Zod input and fetch causes may contain secrets.
       throw new OrchestrationAzureCliAuthError("reauthentication-required");
+    }
+  };
+  return {
+    get,
+    invalidate: () => {
+      cached = undefined;
+    },
+  };
+}
+
+/** Read-only discovery transport using the shared identity-bound credential. */
+export function createOrchestrationAzureCliReadTransport(
+  options: { expectedIdentity: string },
+  dependencies: {
+    execute?: Execute;
+    now?: () => number;
+    transport?: (credential: {
+      kind: "bearer";
+      token: string;
+    }) => OrchestrationDiscoveryTransport;
+  } = {},
+): OrchestrationDiscoveryTransport {
+  const credential = createOrchestrationAzureCliCredential(
+    options,
+    dependencies,
+  );
+  return async (request, signal) => {
+    try {
+      const response = await (
+        dependencies.transport ?? createOrchestrationAdoReadTransport
+      )(await credential.get(signal))(request, signal);
+      if ([401, 403].includes(response.status))
+        throw new OrchestrationAzureCliAuthError("access-denied");
+      return response;
+    } catch (error) {
+      credential.invalidate();
+      signal.throwIfAborted();
+      if (error instanceof OrchestrationDiscoveryError) throw error;
+      throw new OrchestrationDiscoveryError("transport");
     }
   };
 }
