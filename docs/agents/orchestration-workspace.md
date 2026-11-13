@@ -677,9 +677,24 @@ billed, can run asynchronously, and may use a runtime-selected model.
 The print transport exposes no documented control to disable that work or bound
 all outstanding calls. Its post-response limit therefore remains insufficient
 for an absolute cumulative spending guarantee, regardless of available headroom.
-The SDK offers `infiniteSessions: { enabled: false }` and explicit tool/agent
-selection as building blocks for a controlled alternative transport; this host
-does not yet implement that execution path or claim it is financially bounded.
+The SDK offers `infiniteSessions: { enabled: false }`, exact `allowedModels`,
+explicit tool/agent selection and empty-mode defaults that disable embeddings,
+memory, skills, hooks and session-store integration. These reduce implicit work;
+they do not establish an upper bound on **every** billable request. Its
+[session-limit contract](https://github.com/github/copilot-sdk/blob/main/docs/features/session-limits.md)
+is also post-response. Its public hooks authorize tools, prompts and session or
+agent lifecycle events, not each model request before billing. CAPI options
+select routing/HTTP versus WebSocket transport; they do not supply a request
+admission callback. The generated `session.settings.snapshot` method is explicitly
+runtime-internal and unavailable as a supported external enforcement contract.
+
+The missing capability is either atomic admission for every billable request,
+or a documented bound on all in-flight/extra billable requests together with
+complete model prices/token maxima and settlement. Killing a local process or
+observing usage afterward cannot retract an already accepted remote request.
+The host therefore does not implement an SDK execution path advertised as
+hard-cap-safe; no configuration flag or guessed response multiplier substitutes
+for this missing runtime guarantee.
 
 The durable identity uses the GitHub repository/issue or ADO project/work item;
 an ADO repository change does not create another allowance. Configuration,

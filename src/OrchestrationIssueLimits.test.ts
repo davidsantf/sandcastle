@@ -131,6 +131,14 @@ describe("durable cumulative issue limits", () => {
     const implementation = request("implement");
     expect(resumed.reserve(implementation, 80)).toBe(69);
     expect(resumed.status()!.invocations[1]!.allowanceCredits).toBe(69);
+    resumed.settle(implementation, usage(69));
+    const exhausted = createIssueLimits(options);
+    expect(() => exhausted.reserve(request("review"), 30)).toThrow(
+      "30-credit minimum",
+    );
+    expect(summarizeIssueLimits(exhausted.status()!).spentNanoAiu).toBe(
+      99_206_480_000,
+    );
   });
   it.each([29, 30.5, NaN, Infinity, 9_000_001])(
     "refuses invalid session ceilings before creating a reservation: %s",
@@ -143,13 +151,49 @@ describe("durable cumulative issue limits", () => {
   it("blocks on missing history, unknown usage, concurrent launch and replay rather than assuming zero", () => {
     const { limits: legacy } = setup({ historicalWork: true });
     expect(() => legacy.reserve(request())).toThrow("Historical");
-    const { limits } = setup();
+    const { options, limits } = setup();
     const first = request();
-    limits.reserve(first);
-    expect(() => limits.reserve(request())).toThrow("still reserved");
+    limits.reserve(first, 30);
+    const concurrent = createIssueLimits(options);
+    expect(() => concurrent.reserve(request(), 30)).toThrow("still reserved");
     limits.settle(first, { state: "unknown", diagnostic: "Partial billing" });
-    expect(() => limits.reserve(request())).toThrow("usage is unknown");
-    expect(() => limits.reserve(first)).toThrow("no replay");
+    const restarted = createIssueLimits(options);
+    expect(() => restarted.reserve(request(), 30)).toThrow("usage is unknown");
+    expect(() => restarted.reserve(first, 30)).toThrow("no replay");
+    expect(restarted.status()!.invocations).toHaveLength(1);
+  });
+  it("admits only one configured-ceiling reservation when two hosts race on the same ledger version", () => {
+    const backing = intakeTestStore();
+    let compete: (() => void) | undefined;
+    const store = {
+      ...backing,
+      read(key: string) {
+        const snapshot = backing.read(key);
+        const contender = compete;
+        compete = undefined;
+        contender?.();
+        return snapshot;
+      },
+    };
+    const { options, limits } = setup({ store });
+    const first = request();
+    limits.reserve(first, 30);
+    limits.settle(first, usage(1));
+    const competingRequest = request("implement");
+    const concurrent = createIssueLimits(options);
+    compete = () => {
+      expect(concurrent.reserve(competingRequest, 30)).toBe(30);
+    };
+    const losingRequest = request("implement");
+    expect(() => limits.reserve(losingRequest, 30)).toThrow(
+      "ownership/reservation conflict",
+    );
+    expect(
+      limits.status()!.invocations.map((entry) => entry.invocation),
+    ).toEqual([first.invocation, competingRequest.invocation]);
+    expect(() => limits.reserve(losingRequest, 30)).toThrow("still reserved");
+    concurrent.settle(competingRequest, usage(2));
+    expect(createIssueLimits(options).reserve(losingRequest, 30)).toBe(30);
   });
   it("never resets the ten full-cycle budget on a different proposal branch or reconstructed host", () => {
     const { options } = setup();
