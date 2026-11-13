@@ -1,4 +1,5 @@
 import path from "node:path";
+import { realpathSync } from "node:fs";
 import { z } from "zod";
 import type { run } from "./run.js";
 import type { LocalOrchestrationTickContext } from "./LocalOrchestrationService.js";
@@ -475,7 +476,14 @@ export function createWorkspaceNativeDispatcher(options: {
         );
       return { review, validation };
     };
-    const host: MultiProjectHost = {
+    const host: MultiProjectHost & {
+      assessRecordedPhase(
+        request: OrchestrationWorkerRequest,
+        revision: string,
+        abort: AbortSignal,
+        receipt?: Parameters<NonNullable<MultiProjectHost["assessPhase"]>>[1],
+      ): ReturnType<NonNullable<MultiProjectHost["assessPhase"]>>;
+    } = {
       async continueReservation(reservation, successor, abort) {
         abort.throwIfAborted();
         await assertCurrent();
@@ -611,7 +619,107 @@ export function createWorkspaceNativeDispatcher(options: {
           evidence: `native-source:${proposal.sourceRevision}`,
         };
       },
+      async resumePhase(state, abort, reserve) {
+        if (
+          !configuration.runtime.reviewLoop ||
+          options.lifecycleHost ||
+          state.stage !== "implement" ||
+          !state.invocation ||
+          !state.artifacts.implement ||
+          readNativeReviewRecord(
+            store,
+            nativeReviewKey(
+              configuration.id,
+              `${proposal.source.sourceId}/${proposal.source.projectId}/${proposal.source.id}`,
+            ),
+          ) ||
+          readNativeLocalValidation(
+            store,
+            nativeValidationKey(configuration.id, id),
+          )?.state !== "failed"
+        )
+          return null;
+        const events = journal.events(catalog.id);
+        const prior = events.find(
+          (event) =>
+            event.kind === "reserved" &&
+            event.state.key === state.key &&
+            event.state.invocation === state.invocation,
+        )?.state;
+        const recorded = events.find(
+          (event) =>
+            event.kind === "phase-outcome-recorded" &&
+            event.state.key === state.key &&
+            event.state.invocation === state.invocation &&
+            event.state.revision === state.revision &&
+            event.state.artifacts.implement === state.artifacts.implement,
+        );
+        if (
+          !prior ||
+          prior.stage !== "implement" ||
+          prior.intent !== state.intent ||
+          prior.baseRevision !== state.baseRevision ||
+          !recorded ||
+          task.requiresContracts.length
+        )
+          return null;
+        const payload = {
+          stage: prior.stage,
+          project: {
+            id: project.id,
+            repositoryRoot: realpathSync(project.repositoryRoot),
+          },
+          task,
+          artifacts: prior.artifacts,
+          contracts: {},
+          revision: prior.revision,
+          baseRevision: prior.baseRevision,
+          failures: prior.failures,
+        };
+        const request: OrchestrationWorkerRequest = {
+          ...payload,
+          invocation: state.invocation,
+          intent: digest(payload),
+        };
+        const launch = z
+          .object({
+            schemaVersion: z.literal(1),
+            trust: z.literal("trusted-local"),
+            backendAttested: z.literal(false),
+            invocation: z.literal(state.invocation),
+            intent: z.literal(request.intent),
+            stage: z.literal("implement"),
+            projectId: z.literal(project.id),
+            taskId: z.literal(task.id),
+            outcome: z.literal("completed"),
+            requestDigest: z.literal(digest(request)),
+            configurationRevision: z.literal(configuration.revision),
+          })
+          .safeParse(
+            store.read(
+              `local-execution/${digest([configuration.id, state.invocation])}`,
+            ).value,
+          );
+        if (
+          !launch.success ||
+          request.intent !== prior.intent ||
+          state.revision !==
+            (await resolveOrchestrationGitRevision(
+              project,
+              task,
+              abort,
+              state.baseRevision,
+            ))
+        )
+          return null;
+        await assertCurrent();
+        reserve();
+        return this.assessRecordedPhase(request, state.revision, abort);
+      },
       async assessPhase(request, receipt, revision, abort) {
+        return this.assessRecordedPhase(request, revision, abort, receipt);
+      },
+      async assessRecordedPhase(request, revision, abort, receipt) {
         const implementedRevision = revision;
         const validateRevision = async (
           expected: string,
@@ -623,7 +731,10 @@ export function createWorkspaceNativeDispatcher(options: {
             projectId: project.id,
             repositoryRoot: project.repositoryRoot,
             revision: expected,
-            validationAttempt: expected === revision ? undefined : expected,
+            validationAttempt:
+              expected === implementedRevision && receipt
+                ? undefined
+                : expected,
             signal: validationSignal,
             store,
             write,
@@ -642,11 +753,13 @@ export function createWorkspaceNativeDispatcher(options: {
                 );
             },
           });
-        const validation = await validateRevision(revision, abort);
+        let validation = await validateRevision(revision, abort);
         let reviewEvidence = "";
         let reviewed = false;
         if (
-          validation?.state === "passed" &&
+          (validation?.state === "passed" ||
+            (configuration.runtime.reviewLoop &&
+              validation?.state === "failed")) &&
           validation.evaluatedScope > 0 &&
           (configuration.runtime.reviewLoop ||
             publicationOnly ||
@@ -666,6 +779,7 @@ export function createWorkspaceNativeDispatcher(options: {
             maxIterations:
               configuration.runtime.reviewLoop?.maxIterations ?? 10,
             planRepairs: !!configuration.runtime.issueLimits,
+            repairValidation: !!configuration.runtime.reviewLoop,
             timeoutMs: configuration.focus.budgets.maxRuntimeMs,
             signal: abort,
             execute,
@@ -713,11 +827,14 @@ export function createWorkspaceNativeDispatcher(options: {
                 }
               : undefined,
           });
-          reviewEvidence = `Separate read-only reviewer ${review.state}; iterations ${review.attempts}; ${review.evidence}. `;
+          reviewEvidence = `Native acceptance/repair/review loop ${review.state}; iterations ${review.attempts}; ${review.evidence}. `;
           if (review.state !== "clean")
             return {
               state: review.state === "unknown" ? "unknown" : "blocked",
               revision: review.revision,
+              ...(review.revision !== implementedRevision
+                ? { supersedesRevision: implementedRevision }
+                : {}),
               evaluatedScope: validation.evaluatedScope,
               checks: validation.checks.map(({ name, state }) => ({
                 name,
@@ -726,6 +843,7 @@ export function createWorkspaceNativeDispatcher(options: {
               evidence: reviewEvidence,
             };
           revision = review.revision;
+          validation = await validateRevision(revision, abort);
           reviewed = true;
         }
         if (validation?.state === "passed") {
@@ -735,7 +853,12 @@ export function createWorkspaceNativeDispatcher(options: {
             task,
             true,
           );
-          if (!gate.missing.length && reviewed && options.lifecycleHost) {
+          if (
+            !gate.missing.length &&
+            reviewed &&
+            options.lifecycleHost &&
+            receipt
+          ) {
             await assertCurrent();
             const policy = await options.lifecycleHost.assessPhase(
               request,
@@ -753,7 +876,7 @@ export function createWorkspaceNativeDispatcher(options: {
           return {
             state: "needs-human",
             revision,
-            ...(publicationOnly && reviewed && revision !== implementedRevision
+            ...(reviewed && revision !== implementedRevision
               ? { supersedesRevision: implementedRevision }
               : {}),
             evaluatedScope: validation.evaluatedScope,
@@ -1030,7 +1153,7 @@ export function createWorkspaceNativeDispatcher(options: {
       if (!available) return diagnostics;
       for (const id of ids()) {
         try {
-          const { catalog } = read(id);
+          const { catalog, proposal } = read(id);
           const journal = new MultiProjectJournal(context.journalPath!);
           let resumable: boolean;
           try {
@@ -1038,7 +1161,25 @@ export function createWorkspaceNativeDispatcher(options: {
             const states = exists ? journal.states(catalog.id) : [];
             resumable =
               !exists ||
-              states.some((s) => ["pending", "running"].includes(s.status));
+              states.some(
+                (s) =>
+                  ["pending", "running"].includes(s.status) ||
+                  (configuration.runtime.reviewLoop &&
+                    s.status === "needs-input" &&
+                    s.stage === "implement" &&
+                    s.artifacts.implement &&
+                    readNativeLocalValidation(
+                      store,
+                      nativeValidationKey(configuration.id, id),
+                    )?.state === "failed" &&
+                    !readNativeReviewRecord(
+                      store,
+                      nativeReviewKey(
+                        configuration.id,
+                        `${proposal.source.sourceId}/${proposal.source.projectId}/${proposal.source.id}`,
+                      ),
+                    )),
+              );
           } finally {
             journal.close();
           }
@@ -1065,35 +1206,45 @@ export function createWorkspaceNativeDispatcher(options: {
             currentConfiguration:
               proposal.configurationRevision === configuration.revision,
             tasks: journal.hasRun(catalog.id)
-              ? journal.states(catalog.id).map((state) => ({
-                  key: taskKey(catalog.tasks[0]!),
-                  stage: state.stage,
-                  status: state.status,
-                  ...(state.reason !== undefined
-                    ? { reason: state.reason }
-                    : {}),
-                  implementationRecorded: Boolean(state.artifacts.implement),
-                  ...(state.pullRequest
-                    ? {
-                        pullRequest: state.pullRequest,
-                        changeRequestEvidence: state.changeRequestEvidence,
-                      }
-                    : {}),
-                  ...(state.publicationOnly
-                    ? { publicationOnly: true as const }
-                    : {}),
-                  ...(readNativeLocalValidation(
-                    store,
-                    nativeValidationKey(configuration.id, id),
-                  )
-                    ? {
-                        localValidation: readNativeLocalValidation(
+              ? journal.states(catalog.id).map((state) => {
+                  const validation =
+                    (state.revision
+                      ? readNativeLocalValidation(
                           store,
-                          nativeValidationKey(configuration.id, id),
-                        ),
-                      }
-                    : {}),
-                }))
+                          nativeValidationKey(
+                            configuration.id,
+                            `${id}/review/${state.revision}`,
+                          ),
+                        )
+                      : null) ??
+                    readNativeLocalValidation(
+                      store,
+                      nativeValidationKey(configuration.id, id),
+                    );
+                  return {
+                    key: taskKey(catalog.tasks[0]!),
+                    stage: state.stage,
+                    status: state.status,
+                    ...(state.reason !== undefined
+                      ? { reason: state.reason }
+                      : {}),
+                    implementationRecorded: Boolean(state.artifacts.implement),
+                    ...(state.pullRequest
+                      ? {
+                          pullRequest: state.pullRequest,
+                          changeRequestEvidence: state.changeRequestEvidence,
+                        }
+                      : {}),
+                    ...(state.publicationOnly
+                      ? { publicationOnly: true as const }
+                      : {}),
+                    ...(validation
+                      ? {
+                          localValidation: validation,
+                        }
+                      : {}),
+                  };
+                })
               : [],
           };
         });

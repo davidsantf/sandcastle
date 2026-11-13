@@ -976,6 +976,24 @@ it("keeps investigation-only work behind its real scope gate and posts deduplica
   expect(f.comments).toHaveLength(count);
   expect(f.comments.at(-1)?.body).toContain(event.revision);
 });
+it("labels host acceptance findings without claiming a separate review occurred", async () => {
+  const f = await fixture();
+  await f.workflow().ready(f.planned, signal());
+  const event = {
+    stage: "planning" as const,
+    attempt: 2,
+    revision: "a".repeat(40),
+    findings: ["Host local validation failed: actual regression"],
+    findingsSource: "host-validation" as const,
+  };
+  await f.workflow().reviewEvent(f.planned, event, signal());
+  expect(f.comments.at(-1)?.body).toContain("## Host acceptance findings");
+  expect(f.comments.at(-1)?.body).toContain("Validated commit:");
+  expect(f.comments.at(-1)?.body).not.toContain("Reviewed commit:");
+  const count = f.comments.length;
+  await f.workflow().reviewEvent(f.planned, event, signal());
+  expect(f.comments).toHaveLength(count);
+});
 it("rejects stale configuration/source/plan, altered plan comments, and pre-existing or removed approval", async () => {
   const f = await fixture();
   const publication = {

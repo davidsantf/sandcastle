@@ -344,7 +344,7 @@ boundaries with mocked network effects, installed Git's credential/destination
 configuration, and injected lifecycle proof fixtures; they are not live remote
 writes or independent backend attestation. Existing stopped live issues remain
 stopped until their actual authorization/accounting requirements are met. The
-publication-only option is not enabled for stopped live issue306/config26.
+publication-only option is not activated by installing this capability.
 
 Optional strict `runtime.reviewLoop: {"maxIterations":10}` accepts integers1-100;
 omitting it uses10 for workflow sources. One iteration is one implementation
@@ -354,6 +354,24 @@ persist across restart and source/configuration revision changes, and cannot res
 an exhausted run implicitly. Remaining findings at10 block an11th implementation
 and emit one limit-reached status comment. Existing per-call credits, deadlines,
 concurrency, validation and unknown-outcome guards are unchanged.
+
+An explicit `runtime.reviewLoop` also repairs known failed host acceptance with
+nonzero evaluated scope and actionable diagnostics. The host retains bounded
+failure-output tails, requests a subordinate repair plan when issue-cycle
+accounting is configured, applies only the approved scope, and reruns the actual
+registered checks. Separate read-only review starts only after passing acceptance.
+Unknown, missing or zero-scope checks and repeated normalized acceptance failures
+stop without another repair. The final summary follows the repaired revision,
+not the initial failing receipt.
+
+For pre-upgrade completed implementations held on failed acceptance, the stock
+worker can resume phase assessment under the existing lease and scope/concurrency
+fences. It requires the exact reserved request, recorded implementation outcome,
+completed trusted-local launch and unchanged approval/configuration/source/head,
+with no previous review-loop reservation. It reserves reassessment durably before
+effects and never reruns the initial implementation or fabricates its receipt.
+Interrupted reassessment remains unknown; clean local review still holds for
+independent critical/final proof and separately authorized publication.
 
 Host-only `runtime.planningOverrides` can select an exact source/item
 `investigationOnly:true` template with literal files and pinned base. This does

@@ -151,6 +151,12 @@ fixed within the approved scope; `runtime.reviewLoop.maxIterations` defaults to
 restart/source refresh. Unknown outcomes and missing independent proof block,
 never mark finished. See [label workflow](docs/agents/orchestration-workspace.md#github-label-workflow).
 
+With an explicit `runtime.reviewLoop`, known failed, nonzero host acceptance
+also enters the bounded scoped repair loop before separate read-only review.
+An older completed implementation held on failed acceptance can resume assessment
+from its exact journal/request/launch evidence without replaying implementation.
+Unknown outcomes, repeated failures and missing independent final proof still stop.
+
 Optional revisioned `runtime.issueLimits` adds cumulative **per-issue** AI-credit
 accounting and a ten-cycle plan/implement/review limit across proposal and
 configuration changes. The allowance is ten percent of verified account evidence,

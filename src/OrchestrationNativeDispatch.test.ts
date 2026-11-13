@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { run } from "./run.js";
 import {
   OrchestrationWorkspaceStore,
@@ -15,6 +16,7 @@ import { createWorkspaceNativeTick } from "./OrchestrationWorkspaceHost.js";
 import type { WorkspaceNativeLifecycleHost } from "./OrchestrationNativePublication.js";
 import { createWorkspaceNativeDispatcher } from "./OrchestrationNativeDispatch.js";
 import * as nativePublisher from "./OrchestrationNativePublisher.js";
+import * as nativeReview from "./OrchestrationNativeReview.js";
 import { createConfiguredDevsquadProposalPlanner } from "./OrchestrationNativeHost.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
 import { noSandbox } from "./sandboxes/no-sandbox.js";
@@ -26,6 +28,7 @@ import {
 import { runLocalOrchestrationPass } from "./LocalOrchestrationService.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
 import {
+  digest,
   publicationReadinessKey,
   parseOrchestrationCatalog,
   type OrchestrationWorkerRequest,
@@ -1051,6 +1054,182 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
       f.store.read(nativeReviewKey(config.id, "assigned/api/1")).value,
     ).toMatchObject({ state: "exhausted", attempts: 10 });
   });
+  it.each(["new", "pre-upgrade-recorded"] as const)(
+    "repairs actual failed acceptance then separately reviews on the public native path: %s",
+    async (mode) => {
+      const f = await fixture("github", "execute", true, controls);
+      const check = {
+        projectId: "api",
+        label: "regression",
+        executable: process.execPath,
+        args: [
+          "-e",
+          "const fs=require('node:fs');const ok=fs.readFileSync('src/value.txt','utf8')==='repaired\\n';if(!ok)console.error('FAIL historical reservation reconciliation at '+process.cwd());console.log(JSON.stringify({schemaVersion:1,state:ok?'passed':'failed',evaluatedScope:2}));process.exitCode=ok?0:1;",
+        ],
+        timeoutMs: 3000,
+      };
+      const configuration = updateWorkspaceConfiguration(
+        f.store,
+        f.configuration.revision,
+        (current) => ({
+          ...current,
+          taskTemplates: current.taskTemplates.map((task) => ({
+            ...task,
+            acceptance: [
+              {
+                label: check.label,
+                command: JSON.stringify([check.executable, ...check.args]),
+              },
+            ],
+          })),
+          runtime: {
+            ...current.runtime,
+            localValidation: [check],
+            reviewLoop: { maxIterations: 10 },
+          },
+        }),
+      );
+      const observed = f.queue.ingest(f.item, configuration.revision);
+      const planned = await f.queue.plan(
+        observed.id,
+        async () => ({
+          ...artifacts,
+          acceptance: [
+            {
+              criterion: "Actual host regression",
+              verification: `Run configured host check: ${configuration.taskTemplates[0]!.acceptance[0]!.command}`,
+            },
+          ],
+        }),
+        signal(),
+      );
+      f.queue.review({
+        proposalId: planned.id,
+        proposalDigest: planned.digest!,
+        sourceRevision: planned.sourceRevision,
+        configurationRevision: configuration.revision,
+        decision: "approve",
+      });
+      const implement = vi.mocked(run).getMockImplementation()!;
+      const phases: string[] = [];
+      vi.mocked(run).mockImplementation(async (options) => {
+        const request: OrchestrationWorkerRequest = JSON.parse(
+          String(options.prompt)
+            .split("Host request (JSON data):\n")[1]!
+            .split("\n\nReturn exactly")[0]!,
+        );
+        phases.push(request.stage);
+        if (request.stage === "implement") return implement(options);
+        if (request.stage === "fix") {
+          expect(request.failures.join("\n")).toContain(
+            "FAIL historical reservation reconciliation",
+          );
+          expect(request.failures.join("\n")).toContain(
+            "<validation-snapshot>",
+          );
+          fs.writeFileSync(
+            path.join(f.repositoryRoot, "src", "value.txt"),
+            "repaired\n",
+          );
+          git(f.repositoryRoot, "add", "src/value.txt");
+          git(
+            f.repositoryRoot,
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "fixture scoped acceptance repair",
+          );
+        } else {
+          expect(request.stage).toBe("review");
+          expect(JSON.parse(request.artifacts.verify!).validation.state).toBe(
+            "passed",
+          );
+        }
+        return {
+          branch: request.task.branch,
+          iterations: [],
+          stdout: "",
+          commits: [],
+          output: {
+            kind: "completed",
+            artifact:
+              "Fixture transport evidence, not live inference or independent final proof.",
+            contracts: {},
+            findings: [],
+          },
+        };
+      });
+      if (mode === "pre-upgrade-recorded") {
+        // Model the old release's acceptance hold without a review reservation.
+        const oldRelease = vi
+          .spyOn(nativeReview, "runNativeReviewLoop")
+          .mockImplementationOnce(async (options) => ({
+            state: "failed",
+            revision: options.revision,
+            attempts: 1,
+            findings: [],
+            evidence: "Pre-upgrade local validation hold",
+          }));
+        try {
+          await f.pass(configuration);
+        } finally {
+          oldRelease.mockRestore();
+        }
+        expect(phases).toEqual(["implement"]);
+        const key = `local-execution/${digest([
+          configuration.id,
+          f.requests[0]!.invocation,
+        ])}`;
+        const completedLaunch = f.store.read(key);
+        const launch = z
+          .object({ outcome: z.literal("completed") })
+          .passthrough()
+          .parse(completedLaunch.value);
+        expect(
+          f.store.compareAndSwap(
+            key,
+            completedLaunch.version,
+            { ...launch, outcome: "unknown" },
+            { kind: "fixture-unknown-launch", at: new Date().toISOString() },
+          ),
+        ).toBe(true);
+        await f.pass(configuration);
+        expect(phases).toEqual(["implement"]);
+        expect(
+          f.store.compareAndSwap(
+            key,
+            f.store.read(key).version,
+            completedLaunch.value,
+            {
+              kind: "fixture-restore-completed-launch",
+              at: new Date().toISOString(),
+            },
+          ),
+        ).toBe(true);
+      }
+      const result = await f.pass(configuration);
+      expect(phases).toEqual(["implement", "fix", "review"]);
+      expect(result.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+        status: "needs-input",
+        implementationRecorded: true,
+        localValidation: { state: "passed", evaluatedScope: 2 },
+      });
+      expect(result.result!.lifecycles[0]!.tasks[0]!.reason).toContain(
+        "Mandatory independent",
+      );
+      await f.pass(configuration);
+      expect(phases).toEqual(["implement", "fix", "review"]);
+      expect(
+        nativeReview.readNativeReviewRecord(
+          f.store,
+          nativeReview.nativeReviewKey(configuration.id, "assigned/api/1"),
+        ),
+      ).toMatchObject({ state: "clean", attempts: 2, backendAttested: false });
+    },
+  );
   it("runs a real separate reviewer invocation after actual validation on the public native path without manufacturing critical proof", async () => {
     const f = await fixture("github", "execute", true, controls);
     const check = {

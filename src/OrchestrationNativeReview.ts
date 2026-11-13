@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
   digest,
+  normalizeOrchestrationFailure,
   workerReceiptSchema,
   type OrchestrationWorkerReceipt,
   type OrchestrationWorkerRequest,
@@ -29,6 +30,7 @@ export interface NativeReviewStage {
   revision: string;
   attempt: number;
   findings: string[];
+  findingsSource?: "host-validation" | "review";
   reason?: string;
 }
 
@@ -46,6 +48,7 @@ export interface NativeReviewLoopOptions {
   /** Includes the already performed initial implementation; defaults to ten. */
   maxIterations?: number;
   planRepairs?: boolean;
+  repairValidation?: boolean;
   timeoutMs: number;
   signal: AbortSignal;
   execute: (
@@ -87,6 +90,7 @@ const recordSchema = z.strictObject({
   deadline: z.number().int().positive(),
   state: z.enum(["running", "clean", "failed", "unknown", "exhausted"]),
   findings: z.array(z.string()),
+  findingsSource: z.enum(["host-validation", "review"]).optional(),
   evidence: z.string(),
   history: z
     .array(
@@ -238,6 +242,9 @@ export async function runNativeReviewLoop(
       revision: record.revision,
       attempt: record.attempts,
       findings: [...record.findings],
+      ...(record.findingsSource
+        ? { findingsSource: record.findingsSource }
+        : {}),
       ...(reason ? { reason } : {}),
     };
     const eventDigest = digest(event);
@@ -283,13 +290,21 @@ export async function runNativeReviewLoop(
     await exactRevision(revision);
     const validation = await wait(options.validate(revision, signal));
     await exactRevision(revision);
+    const checks = z
+      .array(z.object({ state: z.enum(["passed", "failed"]) }))
+      .nonempty()
+      .safeParse(validation?.checks);
     if (
       !validation ||
-      validation.state !== "passed" ||
+      (validation.state !== "passed" &&
+        !(options.repairValidation && validation.state === "failed")) ||
       !Number.isInteger(validation.evaluatedScope) ||
       validation.evaluatedScope <= 0 ||
-      !Array.isArray(validation.checks) ||
-      validation.checks.length === 0
+      !checks.success ||
+      (validation.state === "failed" &&
+        !checks.data.some((check) => check.state === "failed")) ||
+      (validation.state === "passed" &&
+        checks.data.some((check) => check.state !== "passed"))
     )
       throw new Error(
         "Native review requires positive host local validation with evaluated scope",
@@ -439,33 +454,55 @@ export async function runNativeReviewLoop(
     write();
     let validation = await validationFor(record.revision);
     while (true) {
-      const reviewed = await invoke("review", validation);
-      if (reviewed.receipt.kind !== "completed")
-        return await block(
-          reviewed.receipt.kind,
-          reviewed.receipt.kind === "failed"
-            ? `${reviewed.receipt.signature}: ${reviewed.receipt.evidence}`
-            : reviewed.receipt.reason,
-        );
-      record.findings = [...reviewed.receipt.findings];
-      record.evidence = reviewed.receipt.artifact;
-      write();
-      await notify("reviewing");
-      await exactRevision(record.revision);
-      if (
-        Object.keys(reviewed.receipt.amendments ?? {}).length ||
-        record.findings.some((finding) =>
-          finding.trimStart().startsWith("APPROVAL_REQUIRED:"),
+      if (validation.state === "failed") {
+        const finding = `Host local validation failed: ${validation.diagnostic ?? ""}`;
+        if (
+          !validation.diagnostic?.trim() ||
+          (record.history.some((entry) => entry.stage === "fix") &&
+            record.findings.some(
+              (previous) =>
+                normalizeOrchestrationFailure(previous) ===
+                normalizeOrchestrationFailure(finding),
+            ))
         )
-      )
-        return await block(
-          "failed",
-          "Approved plan/scope expansion requires new user approval",
-        );
-      if (!record.findings.length) {
-        record.state = "clean";
+          return await block(
+            "failed",
+            "Missing diagnostic or repeated host validation failure; no further repair",
+          );
+        record.findings = [finding];
+        record.findingsSource = "host-validation";
+        record.evidence = finding;
         write();
-        return result();
+      } else {
+        const reviewed = await invoke("review", validation);
+        if (reviewed.receipt.kind !== "completed")
+          return await block(
+            reviewed.receipt.kind,
+            reviewed.receipt.kind === "failed"
+              ? `${reviewed.receipt.signature}: ${reviewed.receipt.evidence}`
+              : reviewed.receipt.reason,
+          );
+        record.findings = [...reviewed.receipt.findings];
+        record.findingsSource = "review";
+        record.evidence = reviewed.receipt.artifact;
+        write();
+        await notify("reviewing");
+        await exactRevision(record.revision);
+        if (
+          Object.keys(reviewed.receipt.amendments ?? {}).length ||
+          record.findings.some((finding) =>
+            finding.trimStart().startsWith("APPROVAL_REQUIRED:"),
+          )
+        )
+          return await block(
+            "failed",
+            "Approved plan/scope expansion requires new user approval",
+          );
+        if (!record.findings.length) {
+          record.state = "clean";
+          write();
+          return result();
+        }
       }
       if (record.attempts >= record.maxIterations)
         return await block(

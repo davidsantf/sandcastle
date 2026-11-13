@@ -115,6 +115,89 @@ const host = (overrides: Partial<MultiProjectHost> = {}): MultiProjectHost => ({
   ...overrides,
 });
 
+it.each(["hold", "interrupted", "invalid-proof"] as const)(
+  "reassesses completed local work under the lease without replaying or advancing: %s",
+  async (mode) => {
+    const source = catalog();
+    const c = { ...source, tasks: [source.tasks[2]!] };
+    const file = path.join(temp(), "phase-resume.sqlite");
+    let journal = open(file);
+    let revision = sha;
+    const execute = vi.fn(host().execute);
+    const heldHost = host({
+      execute,
+      resolveRevision: async () => revision,
+      assessPhase: async (request, _receipt, current) => ({
+        state: request.stage === "implement" ? "blocked" : "passed",
+        revision: current,
+        evaluatedScope: 1,
+        checks: [
+          {
+            name: "actual-validation",
+            state: request.stage === "implement" ? "failed" : "passed",
+          },
+        ],
+        evidence: "Known local acceptance failure",
+      }),
+    });
+    await runMultiProjectOrchestrationPass({
+      catalog: c,
+      journal,
+      host: heldHost,
+    });
+    const calls = execute.mock.calls.length;
+    expect(journal.states(c.id)[0]).toMatchObject({
+      stage: "implement",
+      status: "needs-input",
+    });
+    journals.splice(journals.indexOf(journal), 1);
+    journal.close();
+    journal = open(file);
+    const resumePhase = vi.fn<NonNullable<MultiProjectHost["resumePhase"]>>(
+      async (state, _signal, reserve) => {
+        expect(state.stage).toBe("implement");
+        reserve();
+        expect(journal.states(c.id)[0]!.status).toBe("running");
+        if (mode === "interrupted") throw new Error("Unresolved reassessment");
+        revision = sha2;
+        return {
+          state: mode === "invalid-proof" ? "passed" : "needs-human",
+          revision: sha2,
+          supersedesRevision: sha,
+          evaluatedScope: 1,
+          checks: [{ name: "actual-validation", state: "passed" }],
+          evidence:
+            "Separate local review complete; independent final proof still required",
+        };
+      },
+    );
+    const result = await runMultiProjectOrchestrationPass({
+      catalog: c,
+      journal,
+      host: { ...heldHost, resumePhase },
+    });
+    expect(execute).toHaveBeenCalledTimes(calls);
+    expect(result.tasks[0]).toMatchObject({
+      stage: "implement",
+      status: mode === "hold" ? "needs-input" : "unknown",
+      revision: mode === "hold" ? sha2 : sha,
+    });
+    expect(
+      journal
+        .events(c.id)
+        .some((event) => event.kind === "phase-reassessment-recorded"),
+    ).toBe(true);
+    if (mode !== "hold") {
+      await runMultiProjectOrchestrationPass({
+        catalog: c,
+        journal,
+        host: { ...heldHost, resumePhase },
+      });
+      expect(resumePhase).toHaveBeenCalledOnce();
+    }
+  },
+);
+
 it("continues only a host-proven successor while preserving unknown reservations across restart", async () => {
   const c = catalog();
   const original = {

@@ -794,6 +794,7 @@ export function createGithubWorkflow(options: {
         revision: string;
         attempt: number;
         findings: string[];
+        findingsSource?: "host-validation" | "review";
         reason?: string;
         validation?: {
           evaluatedScope: number;
@@ -808,8 +809,8 @@ export function createGithubWorkflow(options: {
           proposal,
           `review:${event.revision}:${event.attempt}`,
           [
-            `## Review findings — iteration ${event.attempt}`,
-            `Reviewed commit: \`${event.revision}\`; approved plan: \`${proposal.digest}\`.`,
+            `## ${event.findingsSource === "host-validation" ? "Host acceptance" : "Review"} findings — iteration ${event.attempt}`,
+            `${event.findingsSource === "host-validation" ? "Validated" : "Reviewed"} commit: \`${event.revision}\`; approved plan: \`${proposal.digest}\`.`,
             event.validation
               ? `Local validation: ${event.validation.evaluatedScope} evaluated checks; ${event.validation.checks.map((check) => `${check.name}: ${check.state}`).join(", ")}. This is not independent proof.`
               : "Local validation evidence is retained in the canonical journal; no independent proof is inferred.",

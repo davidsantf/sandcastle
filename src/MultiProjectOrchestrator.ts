@@ -51,6 +51,12 @@ export interface OrchestrationPolicyEvidence {
 }
 
 export interface MultiProjectHost {
+  /** Reassess known completed local work, never replay its worker or advance a critical phase. */
+  resumePhase?(
+    state: Readonly<OrchestrationTaskState>,
+    signal: AbortSignal,
+    reserve: () => void,
+  ): Promise<OrchestrationPolicyEvidence | null>;
   /** Closed partial effects may unblock only the exact host-verified successor, never replay the old invocation. */
   continueReservation?(
     reservation: ReturnType<MultiProjectJournal["allReservations"]>[number],
@@ -902,13 +908,13 @@ export async function runMultiProjectOrchestrationPass(options: {
                 return;
               }
             }
-            if (!acceptPolicy(state, request, policy, current)) return;
             if (current !== revision)
               state = update(
                 state,
                 { revision: current },
                 "phase-assessment-revision-recorded",
               );
+            if (!acceptPolicy(state, request, policy, current)) return;
           }
           if (state.stage === "review") {
             const revision = await host.resolveRevision(
@@ -1151,6 +1157,123 @@ export async function runMultiProjectOrchestrationPass(options: {
       );
     }
     journal.recover(catalog.id, lease);
+    const resumeRecordedPhases = async () => {
+      if (!host.resumePhase) return;
+      for (const original of journal.states(catalog.id)) {
+        if (original.status !== "needs-input") continue;
+        const task = catalog.tasks.find(
+          (task) => taskKey(task) === original.key,
+        )!;
+        const otherReservations = [];
+        for (const reservation of journal.allReservations()) {
+          if (
+            reservation.run === catalog.id &&
+            reservation.key === original.key
+          )
+            continue;
+          if (
+            await host.continueReservation?.(
+              reservation,
+              task,
+              controller.signal,
+            )
+          )
+            continue;
+          otherReservations.push(reservation);
+        }
+        if (
+          otherReservations.length >= catalog.maxConcurrency ||
+          otherReservations.some(
+            (reservation) =>
+              reservation.projectRoot.toLowerCase() ===
+                roots.get(task.projectId)!.toLowerCase() &&
+              scopeOverlap(reservation.scopes, task.scopes),
+          )
+        )
+          continue;
+        let reserved: OrchestrationTaskState | undefined;
+        let outcome: OrchestrationPolicyEvidence | null;
+        try {
+          outcome = await bounded(
+            (signal) =>
+              host.resumePhase!(structuredClone(original), signal, () => {
+                if (reserved)
+                  throw new Error("Phase reassessment already reserved");
+                reserved = update(
+                  original,
+                  {
+                    status: "running",
+                    reason:
+                      "Host phase reassessment reserved; no worker replay",
+                  },
+                  "phase-reassessment-reserved",
+                );
+              }),
+            catalog.invocationTimeoutMs,
+            controller.signal,
+          );
+        } catch {
+          outcome = {
+            state: "unknown",
+            revision: original.revision ?? "",
+            evaluatedScope: 0,
+            checks: [],
+            evidence: "Host phase reassessment interrupted; no worker replay",
+          };
+        }
+        if (!reserved) {
+          if (outcome)
+            stop(
+              original,
+              "Phase reassessment lacked a durable reservation",
+              true,
+            );
+          continue;
+        }
+        if (!outcome) {
+          stop(reserved, "Reserved phase reassessment has no outcome", true);
+          continue;
+        }
+        const resolved = await host.resolveRevision(
+          projects.get(task.projectId)!,
+          task,
+          controller.signal,
+          original.baseRevision,
+        );
+        const valid =
+          outcome.state !== "passed" &&
+          validRevision(outcome.revision) &&
+          outcome.revision === resolved &&
+          (outcome.revision === original.revision ||
+            outcome.supersedesRevision === original.revision) &&
+          !!outcome.evidence.trim();
+        const key = `phase-reassessment:${digest([original.key, original.invocation])}`;
+        const prior = journal.readHostRecord(key);
+        if (
+          !journal.compareAndSwapHostRecord(
+            catalog.id,
+            lease,
+            key,
+            prior.version,
+            { original, outcome },
+            { kind: "phase-reassessment-outcome" },
+          )
+        )
+          throw new Error("Phase reassessment evidence conflict");
+        update(
+          reserved,
+          {
+            status:
+              !valid || outcome.state === "unknown" ? "unknown" : "needs-input",
+            revision: valid ? outcome.revision : original.revision,
+            reason: valid
+              ? outcome.evidence
+              : "Phase reassessment lacks exact revision-bound hold evidence",
+          },
+          "phase-reassessment-recorded",
+        );
+      }
+    };
     if (host.beforeTasks) {
       let preparation: OrchestrationPolicyEvidence;
       try {
@@ -1208,6 +1331,8 @@ export async function runMultiProjectOrchestrationPass(options: {
         throw new Error("Run preparation evidence changed concurrently");
       followUps.push(preparation);
     }
+    if (followUps.every((outcome) => outcome.state === "passed"))
+      await resumeRecordedPhases();
     for (
       let round = 0;
       round < catalog.maxRounds && !controller.signal.aborted;
