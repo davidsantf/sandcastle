@@ -212,7 +212,12 @@ The stock workspace CLI includes a host-owned GitHub/ADO branch/PR publisher.
 Scoped `publish-pr` permission, an identity-bound account and explicit
 `runtime.changeRequests` target/draft policy are required. The host publishes the
 branch and linked PR **before** remote PR checks, not after `finished`; unresolved
-publication is never replayed automatically. The standalone CLI still lacks
+publication is never replayed automatically. An explicit per-source revisioned
+`publicationReadiness: "trusted-local-reviewed"` policy permits the stock host to
+register a PR after fresh human approval, actual validation and separate clean
+review, then hold for independent proof and remote checks. It is disabled by
+default and never represents backend attestation or `finished`.
+The standalone CLI still lacks
 independent execution/critic proof and completion integrations; having a publisher
 does not bypass them or gain push permission from plan approval.
 See [native publication handoff](docs/agents/orchestration-workspace.md#native-publication-handoff).

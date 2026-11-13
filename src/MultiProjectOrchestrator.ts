@@ -8,6 +8,8 @@ import {
   normalizeOrchestrationFailure,
   parseOrchestrationCatalog,
   parseWorkerReceipt,
+  publicationReadinessSchema,
+  publicationReadinessKey,
   taskKey,
   type OrchestrationCatalog,
   type OrchestrationCheck,
@@ -17,6 +19,7 @@ import {
   type OrchestrationTaskState,
   type OrchestrationWorkerRequest,
   type OrchestrationWorkerReceipt,
+  type OrchestrationPublicationReadiness,
 } from "./MultiProjectProtocol.js";
 import {
   MultiProjectJournal,
@@ -48,6 +51,12 @@ export interface OrchestrationPolicyEvidence {
 }
 
 export interface MultiProjectHost {
+  /** Explicit opt-in permits publication before a needs-human phase hold, not advancement. */
+  publicationReadiness?(
+    request: OrchestrationWorkerRequest,
+    revision: string,
+    signal: AbortSignal,
+  ): Promise<OrchestrationPublicationReadiness | null>;
   bindRun?(context: OrchestrationHostRunContext): MultiProjectHost;
   beforeTasks?(signal: AbortSignal): Promise<OrchestrationPolicyEvidence>;
   observeSourceItem?(
@@ -520,6 +529,29 @@ export async function runMultiProjectOrchestrationPass(options: {
             }
           }
           if (state.stage === "verify") {
+            if (state.publicationOnly) {
+              const retained = journal.readHostRecord(
+                publicationReadinessKey(catalog.id, state.key),
+              ).value as { readiness?: unknown } | null;
+              const proof = publicationReadinessSchema.safeParse(
+                retained?.readiness,
+              );
+              if (!proof.success || proof.data.revision !== state.revision) {
+                stop(
+                  state,
+                  "Publication-only readiness binding unavailable",
+                  true,
+                );
+                return;
+              }
+              if (task.pullRequest) {
+                stop(
+                  state,
+                  "Trusted-local linked PR registered; independent phase/final proof and required remote checks remain mandatory. Publication is not finished.",
+                );
+                return;
+              }
+            }
             if (task.sourceItem && !task.pullRequest) {
               if (!host.registerChangeRequest) {
                 stop(
@@ -799,6 +831,70 @@ export async function runMultiProjectOrchestrationPass(options: {
                 true,
               );
               return;
+            }
+            if (
+              policy.state === "needs-human" &&
+              policy.revision === current &&
+              (state.stage === "implement" || state.stage === "fix") &&
+              task.sourceItem &&
+              !task.pullRequest &&
+              host.publicationReadiness
+            ) {
+              const readiness = await host.publicationReadiness(
+                request,
+                current,
+                signal,
+              );
+              if (readiness !== null) {
+                const proof = publicationReadinessSchema.safeParse(readiness);
+                if (
+                  !proof.success ||
+                  proof.data.revision !== current ||
+                  proof.data.requestDigest !== digest(request) ||
+                  (await host.resolveRevision(
+                    project,
+                    task,
+                    signal,
+                    state.baseRevision,
+                  )) !== current ||
+                  !(await prerequisitesCurrent(task, request, signal))
+                ) {
+                  stop(
+                    state,
+                    "Publication-only readiness is stale or invalid",
+                    true,
+                  );
+                  return;
+                }
+                if (
+                  !journal.compareAndSwapHostRecord(
+                    catalog.id,
+                    lease,
+                    publicationReadinessKey(catalog.id, state.key),
+                    0,
+                    { readiness: proof.data, phasePolicy: policy },
+                    { kind: "trusted-local-publication-ready" },
+                  )
+                ) {
+                  stop(
+                    state,
+                    "Publication-only readiness already reserved; reconciliation required",
+                    true,
+                  );
+                  return;
+                }
+                update(
+                  state,
+                  {
+                    revision: current,
+                    stage: "verify",
+                    status: "pending",
+                    publicationOnly: true,
+                  },
+                  "publication-only-ready-independent-policy-held",
+                );
+                return;
+              }
             }
             if (!acceptPolicy(state, request, policy, current)) return;
             if (current !== revision)

@@ -228,6 +228,7 @@ export interface WorkspaceConfiguration {
       sourceId: string;
       targetBranch: string;
       draft: boolean;
+      publicationReadiness?: "trusted-local-reviewed";
     }[];
     localValidation?: z.infer<typeof workspaceLocalValidationSchema>[];
     proposalPolicy?: {
@@ -288,6 +289,7 @@ export const workspaceConfigurationSchema = z.strictObject({
           sourceId: identifier,
           targetBranch: z.string().min(1).max(200),
           draft: z.boolean(),
+          publicationReadiness: z.literal("trusted-local-reviewed").optional(),
         }),
       )
       .min(1)

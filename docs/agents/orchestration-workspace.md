@@ -240,13 +240,47 @@ In addition to existing plan, source, model/account, issue-budget and scope gate
   have one matching task template. A retained implementation base commit is not
   inferred to be a PR destination; duplicate sources, commit destinations and
   omitted draft choices are rejected.
-- Supply `WorkspaceNativeLifecycleHost`: trusted `authorize`, `assessPhase`,
+- For the unchanged strict path, supply `WorkspaceNativeLifecycleHost`: trusted `authorize`, `assessPhase`,
   `afterTask`, `validate` and `observe` implementations. Optional
   `publisher(target)` overrides the built-in adapter.
   The existing Cowork change-request publisher contract remains: `authorize`
   decides the exact operation, `create` publishes the branch and linked PR,
   and `attest` independently confirms the actual account/repository, head,
   target, linked source and revision. A model-generated receipt is not evidence.
+
+The stock CLI also supports an explicitly opt-in **publication-only** policy.
+Set `publicationReadiness: "trusted-local-reviewed"` on the exact source's
+`runtime.changeRequests` entry through normal revisioned configuration. Omission
+keeps the strict behavior; merely installing the capability does not enable it.
+Changing this policy invalidates old configuration/plan approval bindings.
+
+This mode requires trusted-local execution, a fresh human-approved proposal,
+passing host-run nonzero acceptance and a clean **separate** read-only CLI
+review on the exact current head. Review repairs are revalidated. It uses the
+stock concrete GitHub/ADO publisher without injecting a lifecycle host.
+All existing budget, account, grant, source/configuration, branch/target,
+reservation, ownership and per-effect fences still apply. It cannot override
+a supplied lifecycle host's independent policy decision.
+
+Publication readiness is a separate durable record: `trust: "trusted-local"`,
+`backendAttested: false`, exact request/revision, approval/validation/review
+digests, and the unchanged `needs-human` independent phase policy. It is **not**
+a manufactured passing phase-critic or backend attestation. The core permits
+only PR registration, records the linked PR on the task, then holds it
+`needs-input`. Independent phase/final proof and required remote checks remain
+mandatory; remote CI has not been declared green or even observed by this mode.
+It does not autonomously resume the strict lifecycle after publication.
+
+```mermaid
+flowchart LR
+  A[Fresh human approval] --> B[Scoped implementation]
+  B --> C[Host validation]
+  C --> D[Separate clean review]
+  D --> E{Explicit publication policy}
+  E -->|Absent| F[Independent phase proof required]
+  E -->|Trusted local opt-in| G[Fenced branch and linked PR]
+  G --> H[Hold for independent proof and remote checks]
+```
 
 Missing publication prerequisites name the project, hub, account, head, target,
 draft choice and precise missing grant/integration in the durable needs-input
@@ -255,10 +289,12 @@ critical approval or final completion proof.
 
 Before publication, the native host rechecks current approval/source/config,
 the exact clean review binding, revision-bound passing nonzero validation and
-the actual Git head. A scoped review repair must be revalidated and independently
-assessed on its new head. The host explicitly records `supersedesRevision` for
-that repair; the core independently resolves the new head, requires current
-nonvacuous policy proof and preserves the original implementation checkpoint.
+the actual Git head. On the strict lifecycle path, a scoped review repair must
+be revalidated and independently assessed on its new head. The host explicitly
+records `supersedesRevision` for that repair; the core independently resolves the
+new head, requires current nonvacuous policy proof and preserves the original
+implementation checkpoint. Publication-only readiness instead requires the
+revalidated head and separate clean review, retaining the independent-policy hold.
 Ordinary critics still cannot silently change source, and verification/review
 stages cannot use this amendment path.
 
@@ -300,13 +336,15 @@ replayed. Publication proof never authorizes merges, uploads or completion.
 
 The stock native CLI still has **no real independent execution attestor/critic
 or final lifecycle integration**. Missing independent proof is separate from
-publisher availability: adding JSON target policy alone does not activate
-publication. Regressions exercise the real adapter's Git/HTTP/authentication
+publisher availability: adding target/draft policy alone does not activate
+publication. The additional trusted-local publication-only opt-in is a deliberate
+user policy choice, not authorization inferred from plan approval.
+Regressions exercise the real adapter's Git/HTTP/authentication
 boundaries with mocked network effects, installed Git's credential/destination
 configuration, and injected lifecycle proof fixtures; they are not live remote
 writes or independent backend attestation. Existing stopped live issues remain
-stopped until their actual authorization, accounting and independent evidence
-requirements are met.
+stopped until their actual authorization/accounting requirements are met. The
+publication-only option is not enabled for stopped live issue306/config26.
 
 Optional strict `runtime.reviewLoop: {"maxIterations":10}` accepts integers1-100;
 omitting it uses10 for workflow sources. One iteration is one implementation

@@ -25,7 +25,10 @@ import {
 } from "./OrchestrationDiscovery.js";
 import { runLocalOrchestrationPass } from "./LocalOrchestrationService.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
-import { type OrchestrationWorkerRequest } from "./MultiProjectProtocol.js";
+import {
+  publicationReadinessKey,
+  type OrchestrationWorkerRequest,
+} from "./MultiProjectProtocol.js";
 import { readOrchestrationOperationSummary } from "./OrchestrationOperations.js";
 import {
   parseWorkspaceConfiguration,
@@ -397,6 +400,8 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
     provider: "github" | "ado",
     missing?: "grant" | "account" | "target",
     repair = false,
+    publicationOnly = false,
+    failure?: "validation" | "review",
   ) {
     const f = await fixture(provider, "execute", true, controls);
     const implementation = vi.mocked(run).getMockImplementation()!;
@@ -426,6 +431,8 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
         );
       } else {
         expect(request.stage).toBe("review");
+        if (failure === "review")
+          throw new Error("Fixture reviewer transport interrupted");
         reviewed++;
       }
       return {
@@ -451,7 +458,7 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
       executable: process.execPath,
       args: [
         "-e",
-        'console.log(JSON.stringify({schemaVersion:1,state:"passed",evaluatedScope:2}))',
+        `console.log(JSON.stringify({schemaVersion:1,state:"${failure === "validation" ? "failed" : "passed"}",evaluatedScope:2}));process.exit(${failure === "validation" ? 1 : 0})`,
       ],
       timeoutMs: 3000,
     };
@@ -503,7 +510,17 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
             ? {}
             : {
                 changeRequests: [
-                  { sourceId: "assigned", targetBranch: "main", draft: true },
+                  {
+                    sourceId: "assigned",
+                    targetBranch: "main",
+                    draft: true,
+                    ...(publicationOnly
+                      ? {
+                          publicationReadiness:
+                            "trusted-local-reviewed" as const,
+                        }
+                      : {}),
+                  },
                 ],
               }),
         },
@@ -605,6 +622,230 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
     };
     return { ...f, configuration, calls, publisher, lifecycleHost };
   }
+  it.each([
+    ["github", false],
+    ["ado", false],
+    ["github", true],
+  ] as const)(
+    "publishes reviewed %s changes with explicit publication-only policy (repair %s), without independent proof or lifecycle injection",
+    async (provider, repair) => {
+      const f = await publicationFixture(provider, undefined, repair, true);
+      const selected = vi
+        .spyOn(nativePublisher, "createNativeChangeRequestPublisher")
+        .mockReturnValue(f.publisher);
+      try {
+        const ready = await f.pass(f.configuration);
+        expect(ready.result!.lifecycles[0]!.tasks[0]!.reason).toBeUndefined();
+        expect(ready.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+          stage: "verify",
+          status: "pending",
+          publicationOnly: true,
+        });
+        expect(f.lifecycleHost.assessPhase).not.toHaveBeenCalled();
+        await f.pass(f.configuration);
+        const held = await f.pass(f.configuration);
+        expect(held.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+          stage: "verify",
+          status: "needs-input",
+          publicationOnly: true,
+          pullRequest: 91,
+          reason: expect.stringContaining("Publication is not finished"),
+        });
+        expect(f.publisher.create).toHaveBeenCalledOnce();
+        expect(f.lifecycleHost.validate).not.toHaveBeenCalled();
+        expect(f.lifecycleHost.observe).not.toHaveBeenCalled();
+        const journal = new MultiProjectJournal(f.filename);
+        try {
+          const records = journal.readHostRecord(
+            publicationReadinessKey(
+              ready.result!.lifecycles[0]!.runId,
+              held.result!.lifecycles[0]!.tasks[0]!.key,
+            ),
+          ).value;
+          expect(records).toMatchObject({
+            readiness: { trust: "trusted-local", backendAttested: false },
+            phasePolicy: { state: "needs-human" },
+          });
+        } finally {
+          journal.close();
+        }
+        await f.pass(f.configuration);
+        expect(f.publisher.create).toHaveBeenCalledOnce();
+        expect(vi.mocked(run)).toHaveBeenCalledTimes(repair ? 4 : 2);
+      } finally {
+        selected.mockRestore();
+      }
+    },
+  );
+  it("does not override a supplied independent lifecycle host with trusted-local publication readiness", async () => {
+    const f = await publicationFixture("github", undefined, false, true);
+    vi.mocked(f.lifecycleHost.assessPhase).mockImplementation(
+      async (_request, _receipt, revision) => ({
+        state: "needs-human",
+        revision,
+        evaluatedScope: 1,
+        checks: [{ name: "independent-critic", state: "unknown" }],
+        evidence: "Independent backend requires a real human decision",
+      }),
+    );
+    const held = await f.pass(f.configuration, f.lifecycleHost);
+    expect(held.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+      stage: "implement",
+      status: "needs-input",
+      reason: expect.stringContaining("real human decision"),
+    });
+    expect(f.lifecycleHost.assessPhase).toHaveBeenCalledOnce();
+    expect(f.lifecycleHost.publisher).not.toHaveBeenCalled();
+    expect(f.publisher.create).not.toHaveBeenCalled();
+  });
+  it.each([undefined, "grant", "account", "target"] as const)(
+    "keeps the stock path closed without publication-only opt-in or exact %s grant",
+    async (missing) => {
+      const f = await publicationFixture(
+        "github",
+        missing,
+        false,
+        missing !== undefined,
+      );
+      const selected = vi
+        .spyOn(nativePublisher, "createNativeChangeRequestPublisher")
+        .mockReturnValue(f.publisher);
+      try {
+        const held = await f.pass(f.configuration);
+        expect(held.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+          status: "needs-input",
+        });
+        await f.pass(f.configuration);
+        expect(selected).not.toHaveBeenCalled();
+        expect(f.publisher.create).not.toHaveBeenCalled();
+      } finally {
+        selected.mockRestore();
+      }
+    },
+  );
+  it.each(["validation", "review"] as const)(
+    "does not grant publication-only readiness after failed or unknown %s evidence",
+    async (failure) => {
+      const f = await publicationFixture(
+        "github",
+        undefined,
+        false,
+        true,
+        failure,
+      );
+      const selected = vi
+        .spyOn(nativePublisher, "createNativeChangeRequestPublisher")
+        .mockReturnValue(f.publisher);
+      try {
+        const held = await f.pass(f.configuration);
+        expect(held.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+          status: failure === "review" ? "unknown" : "needs-input",
+        });
+        await f.pass(f.configuration);
+        expect(selected).not.toHaveBeenCalled();
+      } finally {
+        selected.mockRestore();
+      }
+    },
+  );
+  it.each([false, true])(
+    "selects publication-only policy %s through compiled public stock host and concrete publisher without a lifecycle hook",
+    async (enabled) => {
+      const f = await publicationFixture("github", undefined, false, enabled);
+      const prepared = await f.pass(f.configuration);
+      expect(prepared.result!.lifecycles[0]!.tasks[0]).toMatchObject(
+        enabled
+          ? { publicationOnly: true, stage: "verify" }
+          : { status: "needs-input" },
+      );
+      const childScript = `
+        import cp from "node:child_process";
+        import { syncBuiltinESMExports } from "node:module";
+        const actual = cp.execFile;
+        const effects = [];
+        let pushed = false, pr;
+        cp.execFile = (command, args, options, callback) => {
+          if (command === "copilot") return callback(null, args[0] === "--version"
+            ? "GitHub Copilot CLI 1.0.106." : ${JSON.stringify(controlledHelp)});
+          if (command === "gh") return callback(null, args[0] === "auth"
+            ? "fixture-not-a-real-token" : JSON.stringify({login:"fixture-account"}));
+          if (command === "git" && args.includes("push")) {
+            effects.push("push"); pushed = true; return callback(null, "");
+          }
+          return actual(command, args, options, callback);
+        };
+        syncBuiltinESMExports();
+        const root = ${JSON.stringify(f.repositoryRoot)};
+        const branch = ${JSON.stringify(git(f.repositoryRoot, "branch", "--show-current"))};
+        const sha = ${JSON.stringify(git(f.repositoryRoot, "rev-parse", "HEAD"))};
+        globalThis.fetch = async (input, options) => {
+          const url = String(input);
+          let body, status = 200;
+          if (options?.method === "POST" && url.endsWith("/pulls")) {
+            effects.push("create-pr");
+            const posted = JSON.parse(options.body);
+            pr = {
+              number:91, html_url:"https://github.com/fixture/api/pull/91",
+              state:"open", merged:false, draft:true, body:posted.body,
+              user:{login:"fixture-account"},
+              head:{ref:branch,sha,repo:{full_name:"fixture/api"}},
+              base:{ref:"main",repo:{full_name:"fixture/api"}}
+            }; body = pr;
+          } else if (url.includes("/git/ref/heads/")) {
+            status = pushed ? 200 : 404;
+            body = {ref:"refs/heads/"+branch,object:{sha}};
+          } else if (url.includes("/pulls?")) body = [];
+          else if (url.endsWith("/pulls/91")) body = pr;
+          else if (url.includes("/issues/1/timeline?")) body = [{
+            event:"cross-referenced",
+            source:{issue:{html_url:pr.html_url,pull_request:{html_url:pr.html_url}}}
+          }];
+          else throw new Error("Unmocked network forbidden: "+url);
+          return new Response(JSON.stringify(body), {status});
+        };
+        const stock = await import(${JSON.stringify(pathToFileURL(path.resolve("dist", "index.js")).href)});
+        const store = new stock.OrchestrationWorkspaceStore(${JSON.stringify(f.filename)});
+        const configuration = ${JSON.stringify(f.configuration)};
+        const raw = ${JSON.stringify(f.raw)};
+        const tick = stock.createWorkspaceNativeTick({
+          transport: () => async (request) => ({
+            status:200,
+            body:request.url.includes("/issues/1") ? raw
+              : request.url.includes("/issues?") ? [raw] : {full_name:"fixture/api"},
+          }),
+          invoke: async () => { throw new Error("No further inference authorized in compiled fixture"); },
+        });
+        let result;
+        try {
+          for (let index=0; index<2; index++)
+            await stock.runLocalOrchestrationPass({
+              configuration, store,
+              tick: async context => { result = await tick({...context,journalPath:${JSON.stringify(f.filename)}}); },
+            });
+          console.log(JSON.stringify({effects,result}));
+        } finally {store.close();}
+      `;
+      const output = execFileSync(
+        process.execPath,
+        ["--input-type=module", "-e", childScript],
+        { encoding: "utf8", stdio: "pipe", timeout: 60000 },
+      );
+      const observed = JSON.parse(output.trim());
+      expect(observed.effects).toEqual(enabled ? ["push", "create-pr"] : []);
+      expect(observed.result.lifecycles[0].tasks[0]).toMatchObject(
+        enabled
+          ? {
+              publicationOnly: true,
+              pullRequest: 91,
+              status: "needs-input",
+              reason: expect.stringContaining("Publication is not finished"),
+            }
+          : { status: "needs-input" },
+      );
+      expect(vi.mocked(run)).toHaveBeenCalledTimes(enabled ? 2 : 1);
+    },
+    90000,
+  );
   it.each(["github", "ado"] as const)(
     "publishes the %s branch and linked PR before remote checks, never equating registration with finished",
     async (provider) => {
