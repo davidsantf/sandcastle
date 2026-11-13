@@ -47,6 +47,7 @@ import {
 import { runLocalOrchestrationPass } from "./LocalOrchestrationService.js";
 import { retryOrchestrationDiscovery } from "./OrchestrationNativeHost.js";
 import { reconcileUnstartedWorkspacePlanning } from "./OrchestrationPlanningRecovery.js";
+import { reconcileIssueAccounting } from "./OrchestrationIssueHistory.js";
 
 const database = Options.text("database").pipe(
   Options.withDescription(
@@ -131,6 +132,14 @@ const reconcilePlanning = Command.make(
         planningSettlement: result.planningSettlement,
       };
     }),
+);
+const reconcileUsage = Command.make(
+  "reconcile-issue-usage",
+  { database, file },
+  (args) =>
+    withWorkspace(args.database, (store) =>
+      reconcileIssueAccounting(store, readJson(args.file)),
+    ),
 );
 const migrate = Command.make("migrate", { database }, (args) =>
   withWorkspace(args.database, migrateWorkspaceConfiguration),
@@ -523,6 +532,7 @@ export const orchestrationWorkspaceCommand = Command.make("workspace").pipe(
     proposal,
     review,
     reconcilePlanning,
+    reconcileUsage,
     ...createWorkspaceServiceCommands(runWorkspaceNativeTick),
   ]),
 );

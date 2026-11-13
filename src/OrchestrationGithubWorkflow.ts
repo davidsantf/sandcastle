@@ -789,7 +789,7 @@ export function createGithubWorkflow(options: {
     async reviewEvent(
       proposal: OrchestrationProposal,
       event: {
-        stage: "reviewing" | "implementing" | "blocked";
+        stage: "planning" | "reviewing" | "implementing" | "blocked";
         revision: string;
         attempt: number;
         findings: string[];

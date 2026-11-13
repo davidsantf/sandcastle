@@ -25,7 +25,7 @@ export interface NativeReviewResult {
 }
 
 export interface NativeReviewStage {
-  stage: "reviewing" | "implementing" | "blocked";
+  stage: "planning" | "reviewing" | "implementing" | "blocked";
   revision: string;
   attempt: number;
   findings: string[];
@@ -45,6 +45,7 @@ export interface NativeReviewLoopOptions {
   revision: string;
   /** Includes the already performed initial implementation; defaults to ten. */
   maxIterations?: number;
+  planRepairs?: boolean;
   timeoutMs: number;
   signal: AbortSignal;
   execute: (
@@ -90,7 +91,7 @@ const recordSchema = z.strictObject({
   history: z
     .array(
       z.strictObject({
-        stage: z.enum(["review", "fix"]),
+        stage: z.enum(["plan", "review", "fix"]),
         attempt: z.number().int().min(1).max(100),
         revision: commit,
         bindingDigest: hash,
@@ -103,7 +104,7 @@ const recordSchema = z.strictObject({
         validationDigest: hash.optional(),
       }),
     )
-    .max(199),
+    .max(298),
   notifications: z.array(hash).max(301),
   blockedNotified: z.boolean(),
 });
@@ -288,10 +289,15 @@ export async function runNativeReviewLoop(
     return structuredClone(validation);
   };
   const invoke = async (
-    stage: "review" | "fix",
+    stage: "plan" | "review" | "fix",
     validation: NativeReviewValidation,
   ) => {
     await exactRevision(record.revision);
+    const previous = record.history.at(-1);
+    const repairPlan =
+      previous?.stage === "plan" && previous.receipt?.kind === "completed"
+        ? previous.receipt.artifact
+        : undefined;
     const request: OrchestrationWorkerRequest = {
       ...structuredClone(original),
       stage,
@@ -301,7 +307,11 @@ export async function runNativeReviewLoop(
           ? {
               brief: `${original.task.brief}\n\nReview instruction: Prefix any finding requiring changes to the approved plan or task scopes with APPROVAL_REQUIRED:. Do not change approved artifacts or widen scopes.`,
             }
-          : {}),
+          : stage === "plan"
+            ? {
+                brief: `${original.task.brief}\n\nPrepare a concrete repair plan for the retained reviewer findings within the unchanged approved plan and literal file scopes. Do not edit files. Any approval or scope expansion must be returned as an amendment; it cannot authorize implementation. Your artifact is a subordinate repair plan, not a replacement for the user-approved plan.`,
+              }
+            : {}),
       },
       revision: record.revision,
       invocation: `native-${stage}-${randomUUID()}`,
@@ -326,8 +336,14 @@ export async function runNativeReviewLoop(
         }),
       },
       failures:
-        stage === "fix"
-          ? [...original.failures, ...record.findings]
+        stage === "fix" || stage === "plan"
+          ? [
+              ...original.failures,
+              ...record.findings,
+              ...(stage === "fix" && repairPlan
+                ? [`Scoped repair plan: ${repairPlan}`]
+                : []),
+            ]
           : [...original.failures],
     };
     const entry: NativeReviewRecord["history"][number] = {
@@ -344,7 +360,13 @@ export async function runNativeReviewLoop(
     record.history.push(entry);
     record.state = "running";
     write();
-    await notify(stage === "review" ? "reviewing" : "implementing");
+    await notify(
+      stage === "review"
+        ? "reviewing"
+        : stage === "plan"
+          ? "planning"
+          : "implementing",
+    );
     await exactRevision(record.revision);
     write();
     const receipt = workerReceiptSchema.parse(
@@ -360,7 +382,7 @@ export async function runNativeReviewLoop(
     entry.resultingRevision = actual;
     // Retain the completed receipt before comments or any next invocation.
     write();
-    if (stage === "review" && actual !== record.revision)
+    if (stage !== "fix" && actual !== record.revision)
       throw new Error(
         "Native review commit changed; editing reviewer rejected",
       );
@@ -443,6 +465,26 @@ export async function runNativeReviewLoop(
           `Iteration limit reached (${record.maxIterations}); remaining findings require human input. ${record.evidence}`,
         );
       record.attempts++;
+      if (options.planRepairs) {
+        const planned = await invoke("plan", validation);
+        if (planned.receipt.kind !== "completed")
+          return await block(
+            planned.receipt.kind,
+            planned.receipt.kind === "failed"
+              ? `${planned.receipt.signature}: ${planned.receipt.evidence}`
+              : planned.receipt.reason,
+          );
+        if (
+          Object.keys(planned.receipt.amendments ?? {}).length ||
+          planned.receipt.findings.some((finding) =>
+            finding.trimStart().startsWith("APPROVAL_REQUIRED:"),
+          )
+        )
+          return await block(
+            "failed",
+            "Approved plan/scope expansion requires new user approval",
+          );
+      }
       const fixed = await invoke("fix", validation);
       if (fixed.receipt.kind !== "completed")
         return await block(

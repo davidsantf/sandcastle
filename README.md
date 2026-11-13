@@ -151,6 +151,16 @@ fixed within the approved scope; `runtime.reviewLoop.maxIterations` defaults to
 restart/source refresh. Unknown outcomes and missing independent proof block,
 never mark finished. See [label workflow](docs/agents/orchestration-workspace.md#github-label-workflow).
 
+Optional revisioned `runtime.issueLimits` adds cumulative **per-issue** AI-credit
+accounting and a ten-cycle plan/implement/review limit across proposal and
+configuration changes. The allowance is ten percent of verified account evidence,
+not an inferred Enterprise seat contribution or legacy premium-request count.
+Complete native billing is required, including audited historical launches.
+Copilot's minimum is 30 credits and its response-level cap can overshoot:
+without explicit user acceptance of that limitation, inference is blocked.
+This does not make the CLI a hard financial ceiling or settle unknown execution.
+See [issue accounting](docs/agents/orchestration-workspace.md#cumulative-issue-credits-and-cycles).
+
 Optional revisioned `runtime.localValidation` registers exact shell-free host
 check argv against the implementation's pinned detached Git snapshot. Each
 check must match trusted template acceptance and return a nonzero structured

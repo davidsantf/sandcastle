@@ -9,7 +9,9 @@ import {
 import { copilot, type AgentProvider } from "./AgentProvider.js";
 import type { SandboxProvider } from "./SandboxProvider.js";
 import { run, type RunResult } from "./run.js";
-import { Output } from "./Output.js";
+import { Output, StructuredOutputError } from "./Output.js";
+import { createCopilotUsageCollector } from "./OrchestrationCopilotUsage.js";
+import type { IssueUsage } from "./OrchestrationIssueLimits.js";
 import {
   parseWorkerReceipt,
   digest,
@@ -78,6 +80,9 @@ export function createSandcastleOrchestrationWorker(options: {
   sandbox: (request: OrchestrationWorkerRequest) => SandboxProvider;
   invoke?: typeof run;
   executionControls?: CopilotExecutionControls;
+  observeUsage?: (usage: IssueUsage) => Promise<void>;
+  requireUsage?: boolean;
+  model?: string;
   attestExecution?: (
     request: OrchestrationWorkerRequest,
     result: RunResult,
@@ -90,26 +95,71 @@ export function createSandcastleOrchestrationWorker(options: {
   ): Promise<OrchestrationWorkerReceipt> => {
     if (request.stage === "verify")
       throw new Error("verification belongs to the host");
-    const result = await (options.invoke ?? run)({
-      agent: options.agent,
-      sandbox: options.sandbox(request),
-      cwd: request.project.repositoryRoot,
-      branchStrategy: {
-        type: "branch",
-        branch: request.task.branch,
-        baseBranch: request.task.baseBranch,
-      },
-      prompt: buildMultiProjectWorkerPrompt(request, options.executionControls),
-      maxIterations: 1,
-      idleTimeoutSeconds: 300,
-      completionTimeoutSeconds: 30,
-      name: `orchestration-${request.task.projectId}-${request.task.id}-${request.stage}`,
-      output: Output.object({
-        tag: "orchestration-receipt",
-        schema: workerReceiptSchema,
-      }),
-      signal,
-    });
+    const collector = options.observeUsage
+      ? createCopilotUsageCollector(request, options.model ?? "")
+      : undefined;
+    let result: RunResult & { output?: unknown };
+    try {
+      result = await (options.invoke ?? run)({
+        agent: options.agent,
+        sandbox: options.sandbox(request),
+        cwd: request.project.repositoryRoot,
+        branchStrategy: {
+          type: "branch",
+          branch: request.task.branch,
+          baseBranch: request.task.baseBranch,
+        },
+        prompt: buildMultiProjectWorkerPrompt(
+          request,
+          options.executionControls,
+        ),
+        maxIterations: 1,
+        idleTimeoutSeconds: 300,
+        completionTimeoutSeconds: 30,
+        name: `orchestration-${request.task.projectId}-${request.task.id}-${request.stage}`,
+        ...(collector
+          ? {
+              logging: {
+                type: "file" as const,
+                path: path.join(
+                  request.project.repositoryRoot,
+                  ".sandcastle",
+                  "logs",
+                  `invocation-${digest(request.invocation)}.log`,
+                ),
+                onAgentStreamEvent: collector.capture,
+              },
+            }
+          : {}),
+        output: Output.object({
+          tag: "orchestration-receipt",
+          schema: workerReceiptSchema,
+        }),
+        signal,
+      });
+    } catch (error) {
+      const usage = await collector?.finish(
+        error instanceof StructuredOutputError
+          ? { sessionId: error.sessionId }
+          : undefined,
+      );
+      if (usage) await options.observeUsage!(usage);
+      if (
+        usage?.diagnostic?.startsWith("Copilot session credit limit exhausted")
+      )
+        throw new Error(
+          `${usage.diagnostic}; worker stopped before a completed receipt`,
+        );
+      throw error;
+    }
+    if (collector) {
+      const usage = await collector.finish(result.iterations.at(-1));
+      await options.observeUsage!(usage);
+      if (usage.state !== "complete" && options.requireUsage !== false)
+        return { kind: "unknown", reason: usage.diagnostic! };
+      if (usage.state === "complete" && usage.diagnostic)
+        return { kind: "unknown", reason: usage.diagnostic };
+    }
     if (result.branch !== request.task.branch)
       return {
         kind: "unknown",
@@ -172,6 +222,8 @@ export interface OrchestrationLocalExecutionEvidence {
   requestedModel: { readonly id: string; readonly family: string };
   outcome: "reserved" | "admitted" | "completed" | "failed" | "unknown";
   executionControlsDigest?: string;
+  usage?: IssueUsage;
+  diagnostic?: string;
 }
 
 export function createDevsquadOrchestrationWorker(options: {
@@ -197,6 +249,10 @@ export function createDevsquadOrchestrationWorker(options: {
   ) => Promise<void>;
   invoke?: typeof run;
   executionControls?: CopilotExecutionControls;
+  issueBudget?: {
+    reserve(request: OrchestrationWorkerRequest): number;
+    settle(request: OrchestrationWorkerRequest, usage: IssueUsage): void;
+  };
 }) {
   const executionControls = options.executionControls
     ? copilotExecutionControlsSchema.parse(options.executionControls)
@@ -260,6 +316,38 @@ export function createDevsquadOrchestrationWorker(options: {
       };
     if (signal.aborted)
       return { kind: "unknown", reason: "DevSquad dispatch canceled" };
+    let launchControls = executionControls;
+    if (options.issueBudget) {
+      if (options.executionTrust !== "trusted-local")
+        return {
+          kind: "failed",
+          signature: "issue-credit-accounting-unavailable",
+          evidence:
+            "Issue credit limits require the supported native Copilot usage collector; no inference was launched",
+        };
+      if (!executionControls)
+        return {
+          kind: "failed",
+          signature: "issue-credit-controls-unavailable",
+          evidence:
+            "Issue credit limits require bounded Copilot execution controls",
+        };
+      try {
+        launchControls = {
+          ...executionControls,
+          maxAiCredits: options.issueBudget.reserve(request),
+        };
+      } catch (error) {
+        return {
+          kind: "failed",
+          signature: "issue-limits-blocked",
+          evidence:
+            error instanceof Error
+              ? error.message
+              : "Issue limits could not be established",
+        };
+      }
+    }
     if (options.executionTrust === "trusted-local") {
       if (!options.recordLocalExecution)
         return {
@@ -292,12 +380,13 @@ export function createDevsquadOrchestrationWorker(options: {
           : {}),
         requestedModel: { ...capability.model },
         outcome: "reserved",
-        ...(executionControls
-          ? { executionControlsDigest: digest(executionControls) }
+        ...(launchControls
+          ? { executionControlsDigest: digest(launchControls) }
           : {}),
       };
       await options.recordLocalExecution(structuredClone(evidence));
       let receipt: OrchestrationWorkerReceipt;
+      let usage: IssueUsage | undefined;
       try {
         if (
           signal.aborted ||
@@ -316,13 +405,19 @@ export function createDevsquadOrchestrationWorker(options: {
             agent: copilot(capability.model.id, {
               agent: capability.agentName,
               pluginDirectory: capability.pluginDirectory,
-              executionControls,
+              executionControls: launchControls,
               fileScopes: captured.task.scopes,
               readOnly: ["specify", "plan", "decompose", "review"].includes(
                 captured.stage,
               ),
             }),
-            executionControls,
+            executionControls: launchControls,
+            model: capability.model.id,
+            requireUsage: !!options.issueBudget,
+            observeUsage: async (observed: IssueUsage) => {
+              usage = observed;
+              options.issueBudget?.settle(captured, observed);
+            },
             sandbox: options.sandbox,
             invoke: options.invoke,
           })(captured, signal);
@@ -335,16 +430,25 @@ export function createDevsquadOrchestrationWorker(options: {
               reason: "Trusted-local execution binding changed",
             };
         }
-      } catch {
+      } catch (error) {
         receipt = {
           kind: "unknown",
-          reason: "Trusted-local invocation outcome is unknown",
+          reason:
+            error instanceof StructuredOutputError ||
+            (error instanceof Error &&
+              error.message.startsWith(
+                "Copilot session credit limit exhausted",
+              ))
+              ? error.message
+              : "Trusted-local invocation outcome is unknown; inspect retained execution evidence",
         };
       }
       try {
         await options.recordLocalExecution({
           ...evidence,
           outcome: receipt.kind,
+          ...(usage ? { usage } : {}),
+          ...(receipt.kind === "unknown" ? { diagnostic: receipt.reason } : {}),
         });
       } catch {
         return {

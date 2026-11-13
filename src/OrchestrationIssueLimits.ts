@@ -1,0 +1,265 @@
+import { z } from "zod";
+import {
+  digest,
+  type OrchestrationProject,
+  type OrchestrationWorkerRequest,
+} from "./MultiProjectProtocol.js";
+import type { OrchestrationIntakeStore } from "./OrchestrationProposal.js";
+
+const nanoCredits = z.number().int().nonnegative().safe();
+export const issueLimitsPolicySchema = z.strictObject({
+  account: z.string().trim().min(1).max(200),
+  monthlyAllowance: z
+    .strictObject({
+      credits: z.number().int().positive().max(9_000_000),
+      evidence: z.string().trim().min(1).max(2000),
+      verifiedAt: z.iso.datetime(),
+    })
+    .optional(),
+  acceptResponseOvershoot: z.boolean(),
+  maxCycles: z.literal(10),
+});
+export type IssueLimitsPolicy = z.infer<typeof issueLimitsPolicySchema>;
+
+export const issueUsageSchema = z
+  .strictObject({
+    state: z.enum(["complete", "unknown"]),
+    sessionId: z.string().uuid().optional(),
+    sessionDigest: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
+    totalNanoAiu: nanoCredits.optional(),
+    diagnostic: z.string().max(2000).optional(),
+  })
+  .refine(
+    (usage) =>
+      usage.state !== "complete" ||
+      (usage.totalNanoAiu !== undefined &&
+        !!usage.sessionId &&
+        !!usage.sessionDigest),
+    "Complete credit usage requires exact session evidence",
+  );
+export type IssueUsage = z.infer<typeof issueUsageSchema>;
+
+export const issueLimitsRecordSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  issue: z.string().min(1),
+  account: z.string().min(1),
+  allowanceDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  limitNanoAiu: nanoCredits,
+  historicalUsageKnown: z.boolean(),
+  historicalNanoAiu: nanoCredits,
+  historicalCycles: z.number().int().min(0).max(10),
+  historicalLast: z
+    .strictObject({
+      branch: z.string().min(1),
+      stage: z.string().min(1),
+    })
+    .optional(),
+  cycles: z
+    .array(
+      z.strictObject({
+        branch: z.string().min(1),
+        invocation: z.string().min(1),
+      }),
+    )
+    .max(10),
+  invocations: z
+    .array(
+      z.strictObject({
+        invocation: z.string().min(1),
+        requestDigest: z.string().regex(/^[a-f0-9]{64}$/),
+        stage: z.string().min(1),
+        branch: z.string().min(1),
+        cycle: z.number().int().min(1).max(10),
+        allowanceCredits: z.number().int().min(30),
+        state: z.enum(["reserved", "settled"]),
+        usage: issueUsageSchema.optional(),
+      }),
+    )
+    .max(1000),
+});
+export type IssueLimitsRecord = z.infer<typeof issueLimitsRecordSchema>;
+export const issueLimitsKey = (namespace: string, issue: string) =>
+  `native-issue-limits/${digest([namespace, issue])}`;
+
+/** Issue identity is the provider destination, never a proposal/configuration/source alias. */
+export function nativeIssueIdentity(
+  hub: OrchestrationProject["hub"],
+  itemId: string,
+) {
+  return JSON.stringify(
+    hub.kind === "github"
+      ? ["github.com", hub.repository.toLowerCase(), itemId]
+      : [
+          "azure-devops",
+          hub.organization.toLowerCase(),
+          hub.project.toLowerCase(),
+          itemId,
+        ],
+  );
+}
+
+export function createIssueLimits(options: {
+  store: OrchestrationIntakeStore;
+  namespace: string;
+  issue: string;
+  policy: IssueLimitsPolicy;
+  /** Existing execution requires audited historical usage, never an assumed zero. */
+  historicalWork: boolean;
+}) {
+  const policy = issueLimitsPolicySchema.parse(options.policy);
+  const key = issueLimitsKey(options.namespace, options.issue);
+  const load = () => {
+    const stored = options.store.read(key);
+    return {
+      version: stored.version,
+      record:
+        stored.value == null
+          ? undefined
+          : issueLimitsRecordSchema.parse(stored.value),
+    };
+  };
+  const write = (version: number, record: IssueLimitsRecord, kind: string) => {
+    issueLimitsRecordSchema.parse(record);
+    if (
+      !options.store.compareAndSwap(key, version, structuredClone(record), {
+        kind,
+        at: new Date().toISOString(),
+      })
+    )
+      throw new Error("Per-issue limits ownership/reservation conflict");
+  };
+  const spent = (record: IssueLimitsRecord) => {
+    if (!record.historicalUsageKnown)
+      throw new Error(
+        "Historical issue AI-credit usage and cycle count are unknown; audited accounting is required",
+      );
+    let total = record.historicalNanoAiu;
+    for (const invocation of record.invocations) {
+      if (
+        invocation.state !== "settled" ||
+        invocation.usage?.state !== "complete" ||
+        invocation.usage.totalNanoAiu === undefined
+      )
+        throw new Error(
+          "Issue invocation usage is unknown or still reserved; no further inference",
+        );
+      total += invocation.usage.totalNanoAiu;
+      nanoCredits.parse(total);
+    }
+    return total;
+  };
+  return {
+    key,
+    status: () => load().record,
+    reserve(request: OrchestrationWorkerRequest): number {
+      if (!policy.monthlyAllowance)
+        throw new Error(
+          "Verified monthly account AI-credit allowance is required",
+        );
+      if (Date.parse(policy.monthlyAllowance.verifiedAt) > Date.now())
+        throw new Error("Monthly allowance evidence is from the future");
+      if (!policy.acceptResponseOvershoot)
+        throw new Error(
+          "Copilot enforces a response-level soft cap, not a hard credit ceiling; explicit user acceptance is required",
+        );
+      const { version, record: previous } = load();
+      const record: IssueLimitsRecord = previous ?? {
+        schemaVersion: 1,
+        issue: options.issue,
+        account: policy.account,
+        allowanceDigest: digest(policy.monthlyAllowance),
+        limitNanoAiu: policy.monthlyAllowance.credits * 100_000_000,
+        historicalUsageKnown: !options.historicalWork,
+        historicalNanoAiu: 0,
+        historicalCycles: 0,
+        cycles: [],
+        invocations: [],
+      };
+      if (!previous) write(version, record, "issue-limits-created");
+      if (
+        record.issue !== options.issue ||
+        record.account !== policy.account ||
+        record.allowanceDigest !== digest(policy.monthlyAllowance)
+      )
+        throw new Error(
+          "Per-issue allowance/account changed; retained spending and cycles cannot reset",
+        );
+      if (
+        record.invocations.some(
+          (entry) => entry.invocation === request.invocation,
+        )
+      )
+        throw new Error("Issue invocation was already reserved; no replay");
+      const remaining = Math.floor((record.limitNanoAiu - spent(record)) / 1e9);
+      if (remaining < 30)
+        throw new Error(
+          "Issue credit budget exhausted or below Copilot's 30-credit minimum",
+        );
+      const last = record.invocations.at(-1) ?? record.historicalLast;
+      if (request.stage === "fix" && last?.stage === "review")
+        throw new Error(
+          "A fresh scoped repair plan is required before another implementation cycle",
+        );
+      const startsCycle =
+        !last ||
+        last.branch !== request.task.branch ||
+        (["specify", "plan"].includes(request.stage) &&
+          last?.stage === "review");
+      if (startsCycle) {
+        if (record.historicalCycles + record.cycles.length >= policy.maxCycles)
+          throw new Error(
+            "Issue plan/implement/review cycle limit reached (10)",
+          );
+        record.cycles.push({
+          branch: request.task.branch,
+          invocation: request.invocation,
+        });
+      }
+      record.invocations.push({
+        invocation: request.invocation,
+        requestDigest: digest(request),
+        stage: request.stage,
+        branch: request.task.branch,
+        cycle: record.historicalCycles + record.cycles.length,
+        allowanceCredits: remaining,
+        state: "reserved",
+      });
+      write(
+        previous ? version : version + 1,
+        record,
+        "issue-inference-reserved",
+      );
+      return remaining;
+    },
+    settle(request: OrchestrationWorkerRequest, observation: IssueUsage) {
+      const usage = issueUsageSchema.parse(observation);
+      const { version, record } = load();
+      const entry = record?.invocations.find(
+        (entry) => entry.invocation === request.invocation,
+      );
+      if (!record || !entry || entry.requestDigest !== digest(request))
+        throw new Error("Issue usage lacks the exact reserved request");
+      if (entry.state === "settled") {
+        if (digest(entry.usage) !== digest(usage))
+          throw new Error("Issue usage evidence changed");
+        return;
+      }
+      if (
+        usage.sessionId &&
+        record.invocations.some(
+          (other) =>
+            other !== entry && other.usage?.sessionId === usage.sessionId,
+        )
+      )
+        throw new Error(
+          "Issue session usage was already charged to another invocation",
+        );
+      entry.state = "settled";
+      entry.usage = usage;
+      write(version, record, "issue-usage-recorded");
+    },
+  };
+}

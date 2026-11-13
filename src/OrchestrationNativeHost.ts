@@ -48,6 +48,10 @@ import {
   type OrchestrationProposalArtifacts,
 } from "./OrchestrationProposal.js";
 import { retainedGithubWorkflowAdmission } from "./OrchestrationWorkflowContract.js";
+import {
+  createIssueLimits,
+  nativeIssueIdentity,
+} from "./OrchestrationIssueLimits.js";
 
 export type OrchestrationIntakeAction = WorkspaceAction;
 export type OrchestrationNativeConfiguration = Pick<
@@ -581,6 +585,7 @@ export function createDevsquadProposalPlanner(options: {
   execute: (
     request: OrchestrationWorkerRequest,
     signal: AbortSignal,
+    item: OrchestrationDiscoveredItem,
   ) => Promise<OrchestrationWorkerReceipt>;
   task: (
     item: OrchestrationDiscoveredItem,
@@ -623,14 +628,14 @@ export function createDevsquadProposalPlanner(options: {
         contracts: {},
         failures: [],
       };
-      const receipt = await options.execute(request, signal);
+      const receipt = await options.execute(request, signal, item);
       if (receipt.kind === "failed")
         throw new OrchestrationProposalBlockedError(
-          `DevSquad ${purpose} failed; inspect retained executor evidence`,
+          `DevSquad ${purpose} failed: ${receipt.signature}: ${receipt.evidence}`,
         );
       if (receipt.kind !== "completed")
         throw new Error(
-          `DevSquad ${purpose} did not produce an authorized completed receipt`,
+          `DevSquad ${purpose} did not produce an authorized completed receipt: ${receipt.reason}`,
         );
       return receipt.amendments?.[stage] ?? receipt.artifact;
     };
@@ -981,6 +986,7 @@ export function createOrchestrationLocalExecutionRecorder(options: {
       configurationRevision: options.configurationRevision,
     };
     const current = options.store.read(key);
+    const { usage: _usage, diagnostic: _diagnostic, ...binding } = record;
     const reserving = evidence.outcome === "reserved";
     const admitting = evidence.outcome === "admitted";
     const previousOutcome = current.version === 1 ? "reserved" : "admitted";
@@ -992,7 +998,7 @@ export function createOrchestrationLocalExecutionRecorder(options: {
             : current.version !== 2 &&
               !(current.version === 1 && evidence.outcome === "unknown")) ||
           digest(current.value) !==
-            digest({ ...record, outcome: previousOutcome })
+            digest({ ...binding, outcome: previousOutcome })
     )
       throw new Error(
         "Trusted-local launch already reserved or evidence binding changed",
@@ -1016,6 +1022,7 @@ export function createOrchestrationLocalExecutionRecorder(options: {
 /** Data-only setup for the existing executor; never invents task or backend authority. */
 export function createConfiguredDevsquadProposalPlanner(options: {
   configuration: WorkspaceConfiguration;
+  store?: OrchestrationIntakeStore;
   workflowAdmission?: (item: OrchestrationDiscoveredItem) => boolean;
   evaluateFocus: OrchestrationIntakeFocusEvaluator;
   tasks?: OrchestrationTask[];
@@ -1043,17 +1050,54 @@ export function createConfiguredDevsquadProposalPlanner(options: {
       "Proposal templates cannot contain unresolved task dependencies; register dependencies through the canonical lifecycle",
     );
   const setup = createOrchestrationNativeSetup(configuration.runtime);
-  const worker = createDevsquadOrchestrationWorker({
-    sandbox: (request) => {
-      if (!options.sandbox) throw new Error("No execution backend registered");
-      return options.sandbox(request);
-    },
-    ...setup,
-    recordLocalExecution: options.recordLocalExecution,
-    invoke: options.invoke,
-  });
+  const worker = (item: OrchestrationDiscoveredItem) =>
+    createDevsquadOrchestrationWorker({
+      sandbox: (request) => {
+        if (!options.sandbox)
+          throw new Error("No execution backend registered");
+        return options.sandbox(request);
+      },
+      ...setup,
+      recordLocalExecution: options.recordLocalExecution,
+      invoke: options.invoke,
+      ...(configuration.runtime.issueLimits && options.store
+        ? {
+            issueBudget: createIssueLimits({
+              store: options.store,
+              namespace: configuration.id,
+              issue: nativeIssueIdentity(
+                configuration.projects.find(
+                  (project) => project.id === item.projectId,
+                )!.hub,
+                item.id,
+              ),
+              policy: configuration.runtime.issueLimits,
+              historicalWork: createOrchestrationProposalQueue({
+                store: options.store,
+                namespace: configuration.id,
+              })
+                .list()
+                .some(
+                  (entry) =>
+                    (entry.item.projectId === item.projectId ||
+                      entry.item.url.toLowerCase() ===
+                        item.url.toLowerCase()) &&
+                    entry.item.id === item.id &&
+                    entry.proposal.configurationRevision <
+                      configuration.revision,
+                ),
+            }),
+          }
+        : {}),
+    });
   const planner = createDevsquadProposalPlanner({
-    execute: worker,
+    execute: (request, signal, item) => {
+      if (configuration.runtime.issueLimits && !options.store)
+        throw new Error(
+          "Per-issue limits require the canonical workspace store",
+        );
+      return worker(item)(request, signal);
+    },
     task: (item) => {
       const template =
         configuration.runtime.planningOverrides?.find(

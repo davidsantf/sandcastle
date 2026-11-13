@@ -1,0 +1,189 @@
+import { randomUUID } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import {
+  createIssueLimits,
+  nativeIssueIdentity,
+  type IssueLimitsPolicy,
+} from "./OrchestrationIssueLimits.js";
+import { intakeTestStore } from "./OrchestrationProposal.test.js";
+import {
+  digest,
+  type OrchestrationWorkerRequest,
+} from "./MultiProjectProtocol.js";
+
+const policy: IssueLimitsPolicy = {
+  account: "approved-account",
+  monthlyAllowance: {
+    credits: 1_000_000,
+    evidence: "Account UI: monthly AI credits",
+    verifiedAt: "2026-01-01T00:00:00Z",
+  },
+  acceptResponseOvershoot: true,
+  maxCycles: 10,
+};
+const request = (
+  stage: OrchestrationWorkerRequest["stage"] = "plan",
+  branch = "issue/306",
+): OrchestrationWorkerRequest => ({
+  stage,
+  invocation: randomUUID(),
+  intent: digest(randomUUID()),
+  project: { id: "project", repositoryRoot: process.cwd() },
+  task: {
+    id: "task",
+    projectId: "project",
+    title: "title",
+    brief: "brief",
+    branch,
+    baseBranch: "main",
+    scopes: ["src"],
+    labels: [],
+    dependsOn: [],
+    requiresContracts: [],
+    providesContracts: [],
+    acceptance: [],
+  },
+  artifacts: {},
+  contracts: {},
+  failures: [],
+});
+const usage = (credits: number) => ({
+  state: "complete" as const,
+  sessionId: randomUUID(),
+  sessionDigest: digest(randomUUID()),
+  totalNanoAiu: Math.round(credits * 1e9),
+});
+const setup = (
+  overrides: Partial<Parameters<typeof createIssueLimits>[0]> = {},
+) => {
+  const options = {
+    store: intakeTestStore(),
+    namespace: "workspace",
+    issue: "provider/repository/306",
+    policy,
+    historicalWork: false,
+    ...overrides,
+  };
+  return { options, limits: createIssueLimits(options) };
+};
+
+describe("durable cumulative issue limits", () => {
+  it("uses ten percent of verified allowance, retains exact overshoot and spending across reconstruction", () => {
+    const { options, limits } = setup();
+    const plan = request();
+    expect(limits.reserve(plan)).toBe(100_000);
+    limits.settle(plan, usage(30.20648));
+    const implement = request("implement");
+    const resumed = createIssueLimits(options);
+    expect(resumed.reserve(implement)).toBe(99_969);
+    resumed.settle(implement, usage(99_950));
+    expect(() => resumed.reserve(request("review"))).toThrow(
+      "30-credit minimum",
+    );
+    expect(resumed.status()!.cycles).toHaveLength(1);
+  });
+  it.each([
+    [{ monthlyAllowance: undefined }, "Verified monthly"],
+    [{ acceptResponseOvershoot: false }, "soft cap"],
+  ] as const)(
+    "requires allowance evidence and the user's soft-cap decision",
+    (patch, message) => {
+      const { limits } = setup({ policy: { ...policy, ...patch } });
+      expect(() => limits.reserve(request())).toThrow(message);
+      expect(limits.status()).toBeUndefined();
+    },
+  );
+  it("blocks on missing history, unknown usage, concurrent launch and replay rather than assuming zero", () => {
+    const { limits: legacy } = setup({ historicalWork: true });
+    expect(() => legacy.reserve(request())).toThrow("Historical");
+    const { limits } = setup();
+    const first = request();
+    limits.reserve(first);
+    expect(() => limits.reserve(request())).toThrow("still reserved");
+    limits.settle(first, { state: "unknown", diagnostic: "Partial billing" });
+    expect(() => limits.reserve(request())).toThrow("usage is unknown");
+    expect(() => limits.reserve(first)).toThrow("no replay");
+  });
+  it("never resets the ten full-cycle budget on a different proposal branch or reconstructed host", () => {
+    const { options } = setup();
+    for (let cycle = 0; cycle < 10; cycle++) {
+      for (const stage of ["plan", "implement", "review"] as const) {
+        const limits = createIssueLimits(options);
+        const next = request(stage, `proposal-${cycle}`);
+        limits.reserve(next);
+        limits.settle(next, usage(1));
+      }
+    }
+    const limits = createIssueLimits(options);
+    expect(limits.status()!.cycles).toHaveLength(10);
+    expect(() => limits.reserve(request("plan", "another-config"))).toThrow(
+      "cycle limit",
+    );
+  });
+  it("counts a new repair plan after review as a new cycle on the same branch", () => {
+    const { limits } = setup();
+    for (const stage of [
+      "plan",
+      "implement",
+      "review",
+      "plan",
+      "fix",
+      "review",
+    ] as const) {
+      const next = request(stage);
+      limits.reserve(next);
+      limits.settle(next, usage(1));
+    }
+    expect(limits.status()!.cycles).toHaveLength(2);
+  });
+  it("deduplicates settled evidence and rejects changed or cross-invocation evidence", () => {
+    const { limits } = setup();
+    const first = request();
+    limits.reserve(first);
+    const evidence = usage(10);
+    limits.settle(first, evidence);
+    limits.settle(first, evidence);
+    expect(() =>
+      limits.settle(first, { ...evidence, totalNanoAiu: 0 }),
+    ).toThrow("changed");
+    const second = request("implement");
+    limits.reserve(second);
+    expect(() => limits.settle(second, evidence)).toThrow("already charged");
+  });
+  it("keeps repository issue identities independent of source aliases", () => {
+    expect(
+      nativeIssueIdentity({ kind: "github", repository: "Org/Repo" }, "306"),
+    ).toBe(
+      nativeIssueIdentity({ kind: "github", repository: "org/repo" }, "306"),
+    );
+    expect(
+      nativeIssueIdentity(
+        { kind: "ado", organization: "org", project: "p", repository: "r" },
+        "306",
+      ),
+    ).not.toBe(
+      nativeIssueIdentity({ kind: "github", repository: "org/repo" }, "306"),
+    );
+    expect(
+      nativeIssueIdentity(
+        {
+          kind: "ado",
+          organization: "Org",
+          project: "Project",
+          repository: "first",
+        },
+        "306",
+      ),
+    ).toBe(
+      nativeIssueIdentity(
+        {
+          kind: "ado",
+          organization: "org",
+          project: "project",
+          repository: "second",
+        },
+        "306",
+      ),
+    );
+  });
+});

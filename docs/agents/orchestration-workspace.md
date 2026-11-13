@@ -445,7 +445,7 @@ Replace the example MCP names with **every configured/plugin MCP name to disable
 in your installation**. Names are identifiers, not credentials or URLs; builtin
 MCPs are disabled separately. The host does not silently infer or rewrite global
 MCP configuration. Only the `local-files` profile and its documented fields are
-accepted. Credit limits are integers 30-10000; continuation limits 0-100; process
+accepted. Credit limits are integers 30-9000000; continuation limits 0-100; process
 deadlines 1000-3600000 milliseconds. Duplicate MCP names, unknown controls and
 nonliteral/root/escaping task scopes are rejected. Roots or scopes that cannot
 be represented as literal native tool approvals are refused before launch.
@@ -487,6 +487,77 @@ Acceptance and independent review remain separate host gates. Out-of-scope
 changes or uncertain commits retain an unknown outcome rather than success.
 
 See [actual default Windows launch and fixture boundaries](orchestration-intake.md#shipped-default-launch-validation-with-explicit-controls).
+
+### Cumulative issue credits and cycles
+
+Optional trusted, revisioned `runtime.issueLimits` applies to the native Copilot
+planning, implementation, repair-planning and separate-review invocations:
+
+```json
+{
+  "account": "configured-copilot-account",
+  "monthlyAllowance": {
+    "credits": 1000000,
+    "evidence": "Verified account UI monthly AI-credit allowance",
+    "verifiedAt": "2026-01-01T00:00:00Z"
+  },
+  "acceptResponseOvershoot": false,
+  "maxCycles": 10
+}
+```
+
+This example deliberately **blocks inference**. Set the acceptance field to true
+only after the user explicitly accepts the CLI's response-level overshoot. Its
+minimum session limit is 30 credits; no documented maximum per-response cost is
+assumed. Missing allowance, unaccepted overshoot, unknown or incomplete billing,
+an outstanding reservation, or less than 30 remaining credits stops the next
+launch. The host never rounds a small remainder up, substitutes premium requests,
+or invents an allowance from an Enterprise/Business contribution to a shared pool.
+Verify the account and its actual allowance through a supported account surface;
+the model name alone does not establish an account's identity or entitlement.
+
+The issue allowance is ten percent of the verified monthly number. A new
+process receives the remaining whole-credit balance, not another fixed
+30-credit allowance. Actual spending, including overshoot, is retained in integer
+nano-AIU. A complete, exact native CLI session is required; absent receipts do not
+erase charges. Credit-limit diagnostics survive receipt-extraction failures.
+Unaccounted external execution backends cannot opt into this native policy.
+
+The durable identity uses the GitHub repository/issue or ADO project/work item;
+an ADO repository change does not create another allowance. Configuration,
+proposal and source aliases do not reset recorded usage or cycles. Changing the
+account or allowance evidence requires review rather than silently replacing
+the ledger. The original signed-off plan still governs: an in-scope review fix
+gets a subordinate repair plan, while requested scope/artifact amendments stop
+for fresh approval. A new proposal branch or repair plan following review starts
+another cycle; the limit is ten aggregate plan/implement/review cycles, not ten
+for every worker. Restart and reconfiguration retain the counter.
+
+For pre-existing work, stop and settle service ownership before using:
+
+```powershell
+sandcastle orchestrate workspace reconcile-issue-usage --database C:\work\orchestration.sqlite --file C:\work\issue-usage-evidence.json
+```
+
+The evidence JSON contains `projectId`, `itemId`, `configurationRevision` and
+`launches`. Each launch supplies the exact `key`, `version` and canonical JSON
+`digest`; a native model session also supplies `sessionId` and the raw session
+file's SHA256 `sessionDigest`. The bounded audit requires every issue launch
+exactly once, its original proposal/configuration binding, exact worktree/model/
+branch/session bindings, complete terminal accounting and admitted launch times.
+Only existing exact prelaunch-worktree, PLAN command-too-long or pre-model catalog
+settlements establish zero usage without a native session; their unchanged logs
+are rechecked. A settled read-only invalid receipt is **not** zero-cost evidence.
+Historical repair/review requires a separate full-cycle audit and is refused by
+this initial verifier. Historical native planning branches consume cycle slots,
+including abandoned planning attempts; continuing an already audited
+implementation does not itself start an extra cycle.
+
+The immutable accounting proof neither changes the original invocation outcome
+nor releases execution holds, supplies a receipt, replays a worker, approves a
+plan or proves completion. Post-edit execution recovery and independent
+completion remain separate evidence gates. Do not copy/reset the canonical
+database to evade a hold or recover an allowance.
 
 ## Polling and local control
 

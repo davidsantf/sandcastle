@@ -51,6 +51,10 @@ import {
   nativeReviewKey,
   runNativeReviewLoop,
 } from "./OrchestrationNativeReview.js";
+import {
+  createIssueLimits,
+  nativeIssueIdentity,
+} from "./OrchestrationIssueLimits.js";
 
 export type WorkspaceNativeTickContext =
   LocalOrchestrationTickContext<WorkspaceConfiguration> & {
@@ -287,6 +291,27 @@ export function createWorkspaceNativeDispatcher(options: {
       },
       sandbox: () => noSandbox(),
       invoke: options.invoke,
+      ...(configuration.runtime.issueLimits
+        ? {
+            issueBudget: createIssueLimits({
+              store,
+              namespace: configuration.id,
+              issue: nativeIssueIdentity(project.hub, proposal.source.id),
+              policy: configuration.runtime.issueLimits,
+              historicalWork: queue
+                .list()
+                .some(
+                  (entry) =>
+                    (entry.item.projectId === project.id ||
+                      entry.item.url.toLowerCase() ===
+                        proposal.source.url.toLowerCase()) &&
+                    entry.item.id === proposal.source.id &&
+                    entry.proposal.configurationRevision <
+                      configuration.revision,
+                ),
+            }),
+          }
+        : {}),
       recordLocalExecution: createOrchestrationLocalExecutionRecorder({
         store,
         namespace: configuration.id,
@@ -438,6 +463,7 @@ export function createWorkspaceNativeDispatcher(options: {
             revision,
             maxIterations:
               configuration.runtime.reviewLoop?.maxIterations ?? 10,
+            planRepairs: !!configuration.runtime.issueLimits,
             timeoutMs: configuration.focus.budgets.maxRuntimeMs,
             signal: abort,
             execute,

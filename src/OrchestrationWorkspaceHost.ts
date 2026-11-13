@@ -180,6 +180,7 @@ export function configuredWorkspacePlanner(
   const discovery = readyDiscoverySources(configuration);
   const projectIds = new Set(discovery.map((source) => source.projectId));
   return createConfiguredDevsquadProposalPlanner({
+    store,
     configuration: {
       ...configuration,
       discovery,

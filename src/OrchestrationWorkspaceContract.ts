@@ -2,6 +2,10 @@ import path from "node:path";
 import { z } from "zod";
 import { githubAccountAuthenticationSchema } from "./OrchestrationGithubAccount.js";
 import {
+  issueLimitsPolicySchema,
+  type IssueLimitsPolicy,
+} from "./OrchestrationIssueLimits.js";
+import {
   assertCopilotFileScopes,
   copilotExecutionControlsSchema,
 } from "./CopilotExecutionControls.js";
@@ -219,6 +223,7 @@ export interface WorkspaceConfiguration {
     command: string;
     executionTrust?: "independent-backend" | "trusted-local";
     executionControls?: import("./CopilotExecutionControls.js").CopilotExecutionControls;
+    issueLimits?: IssueLimitsPolicy;
     localValidation?: z.infer<typeof workspaceLocalValidationSchema>[];
     proposalPolicy?: {
       kind: "bounded-local";
@@ -271,6 +276,7 @@ export const workspaceConfigurationSchema = z.strictObject({
       .refine((value) => !/[\u0000-\u001f]/.test(value), "invalid executable"),
     executionTrust: z.enum(["independent-backend", "trusted-local"]).optional(),
     executionControls: copilotExecutionControlsSchema.optional(),
+    issueLimits: issueLimitsPolicySchema.optional(),
     localValidation: z
       .array(workspaceLocalValidationSchema)
       .min(1)

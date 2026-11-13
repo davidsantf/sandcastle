@@ -123,6 +123,67 @@ function fixture() {
 }
 
 describe("bounded native named reviewer/fix loop", () => {
+  it("plans a scoped repair before the next implementation and separate review without replacing approval", async () => {
+    const f = fixture();
+    f.options.planRepairs = true;
+    let reviews = 0;
+    f.execute.mockImplementation(async (input) => {
+      expect(input.artifacts.plan).toBe(f.options.request.artifacts.plan);
+      if (input.stage === "review")
+        return completed(
+          ++reviews === 1 ? ["Handle the actual edge case"] : [],
+        );
+      if (input.stage === "plan") {
+        expect(input.failures).toContain("Handle the actual edge case");
+        return {
+          ...completed(),
+          artifact: "Add the missing guard and its focused regression",
+        };
+      }
+      expect(input.stage).toBe("fix");
+      expect(input.failures).toContain(
+        "Scoped repair plan: Add the missing guard and its focused regression",
+      );
+      f.setRevision(revision(2));
+      return completed();
+    });
+    expect(await runNativeReviewLoop(f.options)).toMatchObject({
+      state: "clean",
+      attempts: 2,
+    });
+    expect(f.execute.mock.calls.map(([input]) => input.stage)).toEqual([
+      "review",
+      "plan",
+      "fix",
+      "review",
+    ]);
+    expect(f.record().history.map((entry) => entry.stage)).toEqual([
+      "review",
+      "plan",
+      "fix",
+      "review",
+    ]);
+  });
+  it("never implements a repair plan that widens the approved plan", async () => {
+    const f = fixture();
+    f.options.planRepairs = true;
+    f.execute.mockImplementation(async (input) =>
+      input.stage === "review"
+        ? completed(["Actual problem"])
+        : {
+            ...completed(),
+            amendments: { plan: "Widen authorization" },
+          },
+    );
+    expect(await runNativeReviewLoop(f.options)).toMatchObject({
+      state: "failed",
+      evidence: "Approved plan/scope expansion requires new user approval",
+    });
+    expect(f.execute.mock.calls.map(([input]) => input.stage)).toEqual([
+      "review",
+      "plan",
+    ]);
+  });
   it("reserves a separate exact review invocation only after positive host validation", async () => {
     const f = fixture();
     f.execute.mockImplementation(async (input, signal) => {
