@@ -11,6 +11,13 @@ import {
 import { createOrchestrationNativeTick } from "./OrchestrationNativeHost.js";
 import { OrchestrationDiscoveryError } from "./OrchestrationDiscovery.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
+import {
+  issueLimitsKey,
+  issueLimitsRecordSchema,
+  nativeIssueIdentity,
+  summarizeIssueLimits,
+} from "./OrchestrationIssueLimits.js";
+import { orchestrationServiceDigest } from "./OrchestrationOperations.js";
 
 const cli = path.resolve("dist", "main.js");
 const invoke = (database: string, command: string, ...args: string[]) => {
@@ -50,6 +57,110 @@ const invoke = (database: string, command: string, ...args: string[]) => {
 };
 
 describe("compiled workspace CLI", () => {
+  it("applies an explicit cycle-only configuration and issue-only historical baseline without erasing history", () => {
+    const directory = fs.mkdtempSync(
+      path.join(os.tmpdir(), "workspace-cycle-only-"),
+    );
+    const database = path.join(directory, "state.sqlite");
+    const file = path.join(directory, "evidence.json");
+    const store = new OrchestrationWorkspaceStore(database);
+    try {
+      const current = initializeWorkspace(store);
+      const project = {
+        id: "fixture",
+        repositoryRoot: process.cwd(),
+        mode: "individual",
+        hub: { kind: "github", repository: "fixture/project" },
+      };
+      fs.writeFileSync(
+        file,
+        JSON.stringify({
+          ...current,
+          projects: [project],
+          runtime: {
+            ...current.runtime,
+            issueLimits: {
+              account: "fixture",
+              creditEnforcement: "none",
+              acceptResponseOvershoot: false,
+              maxCycles: 10,
+            },
+            executionControls: {
+              profile: "local-files",
+              maxAutopilotContinues: 0,
+              timeoutMs: 2000,
+              disabledMcpServers: [],
+            },
+          },
+        }),
+      );
+      const configuration = invoke(
+        database,
+        "configure",
+        "--revision",
+        "1",
+        "--file",
+        file,
+      );
+      expect(configuration.revision).toBe(2);
+      const issue = nativeIssueIdentity(
+        { kind: "github", repository: "fixture/project" },
+        "306",
+      );
+      const key = issueLimitsKey(current.id, issue);
+      const record = {
+        schemaVersion: 1,
+        issue,
+        account: "fixture",
+        creditEnforcement: "none",
+        historicalUsageKnown: true,
+        historicalNanoAiu: 130168916000,
+        historicalCycles: 6,
+        cycles: [],
+        invocations: [],
+      };
+      const event = { kind: "fixture-history", at: new Date().toISOString() };
+      store.compareAndSwap(key, 0, record, event);
+      store.compareAndSwap(
+        `service-owner/${orchestrationServiceDigest(current.id)}`,
+        0,
+        { state: "released" },
+        event,
+      );
+      fs.writeFileSync(
+        file,
+        JSON.stringify({
+          projectId: "fixture",
+          itemId: "306",
+          configurationRevision: 2,
+          recordVersion: 1,
+          recordDigest: orchestrationServiceDigest(record),
+          excludedCycles: 6,
+          reason: "Explicit fixture-only historical baseline authorization",
+        }),
+      );
+      const reset = invoke(
+        database,
+        "reset-historical-issue-cycles",
+        "--file",
+        file,
+      );
+      expect(reset.historicalCycles).toBe(6);
+      expect(store.read(key).value).toEqual(reset);
+      expect(
+        summarizeIssueLimits(
+          issueLimitsRecordSchema.parse(store.read(key).value),
+        ).cyclesUsed,
+      ).toBe(0);
+      expect(
+        invoke(database, "reset-historical-issue-cycles", "--file", file),
+      ).toEqual(reset);
+    } finally {
+      store.close();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("atomically replaces a scoped template and matching validation without resetting retained evidence", () => {
     const directory = fs.mkdtempSync(
       path.join(os.tmpdir(), "workspace-configure-"),

@@ -10,8 +10,13 @@ import {
 import {
   createIssueLimits,
   nativeIssueIdentity,
+  issueLimitsKey,
+  summarizeIssueLimits,
 } from "./OrchestrationIssueLimits.js";
-import { reconcileIssueAccounting } from "./OrchestrationIssueHistory.js";
+import {
+  reconcileIssueAccounting,
+  resetHistoricalIssueCycles,
+} from "./OrchestrationIssueHistory.js";
 import { createOrchestrationProposalTask } from "./OrchestrationNativeHost.js";
 import { orchestrationServiceDigest } from "./OrchestrationOperations.js";
 import { createOrchestrationProposalQueue } from "./OrchestrationProposal.js";
@@ -36,11 +41,13 @@ const event = (seconds: number) => ({
   at: `2026-01-01T00:00:${seconds.toString().padStart(2, "0")}.000Z`,
 });
 
-function fixture() {
+function fixture(durable = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "issue-history-"));
   folders.push(root);
   vi.spyOn(os, "homedir").mockReturnValue(root);
-  const store = new OrchestrationWorkspaceStore(":memory:");
+  const store = new OrchestrationWorkspaceStore(
+    durable ? path.join(root, "history.sqlite") : ":memory:",
+  );
   stores.push(store);
   initializeWorkspace(store, "fixture");
   const configuration = updateWorkspaceConfiguration(store, 1, (current) => ({
@@ -185,6 +192,183 @@ it("audits exact historical spending without replaying or rewriting the original
   expect(reconcileIssueAccounting(store, evidence)).toEqual(record);
   expect(store.read(key)).toEqual(original);
 });
+
+it("audits cycle-only history without requiring a fictitious account allowance", () => {
+  const f = fixture();
+  const next = updateWorkspaceConfiguration(
+    f.store,
+    f.configuration.revision,
+    (current) => ({
+      ...current,
+      runtime: {
+        ...current.runtime,
+        issueLimits: {
+          account: "approved-account",
+          maxCycles: 10,
+          creditEnforcement: "none",
+          acceptResponseOvershoot: false,
+        },
+      },
+    }),
+  );
+  const record = reconcileIssueAccounting(f.store, {
+    ...f.evidence,
+    configurationRevision: next.revision,
+  });
+  expect(record.historicalNanoAiu).toBe(30_206_480_000);
+  expect(record.creditEnforcement).toBe("none");
+  expect(record.limitNanoAiu).toBeUndefined();
+  expect(record.allowanceDigest).toBeUndefined();
+});
+
+const baselineFixture = () => {
+  const f = fixture(true);
+  const record = reconcileIssueAccounting(f.store, f.evidence);
+  const issue = nativeIssueIdentity(
+    f.configuration.projects[0]!.hub,
+    f.evidence.itemId,
+  );
+  const key = issueLimitsKey(f.configuration.id, issue);
+  const input = {
+    projectId: f.evidence.projectId,
+    itemId: f.evidence.itemId,
+    configurationRevision: f.configuration.revision,
+    recordVersion: f.store.read(key).version,
+    recordDigest: digest(record),
+    excludedCycles: record.historicalCycles,
+    reason: "Explicit trusted operator authorization for this issue only",
+  };
+  return { ...f, record, issue, key, input };
+};
+it("appends an idempotent issue-only historical baseline and enforces ten new cycles after reconstruction", () => {
+  const f = baselineFixture();
+  const original = f.store.read(f.key);
+  const originalUnknown = f.store.read(f.evidence.launches[0]!.key);
+  const otherKey = issueLimitsKey(f.configuration.id, "unrelated");
+  const otherBefore = f.store.read(otherKey);
+  const reset = resetHistoricalIssueCycles(f.store, f.input);
+  expect(reset).toMatchObject({
+    historicalCycles: f.record.historicalCycles,
+    historicalNanoAiu: f.record.historicalNanoAiu,
+    cycleBaseline: {
+      excludedHistoricalCycles: 1,
+      originalRecordDigest: digest(original.value),
+    },
+  });
+  expect(summarizeIssueLimits(reset).cyclesUsed).toBe(0);
+  f.store.close();
+  stores.splice(stores.indexOf(f.store), 1);
+  f.store = new OrchestrationWorkspaceStore(
+    path.join(f.root, "history.sqlite"),
+  );
+  stores.push(f.store);
+  expect(resetHistoricalIssueCycles(f.store, f.input)).toEqual(reset);
+  expect(() =>
+    resetHistoricalIssueCycles(f.store, {
+      ...f.input,
+      reason: "Different reset",
+    }),
+  ).toThrow("Exact unused");
+  expect(f.store.read(otherKey)).toEqual(otherBefore);
+  expect(f.store.read(f.evidence.launches[0]!.key)).toEqual(originalUnknown);
+  expect(() => reconcileIssueAccounting(f.store, f.evidence)).toThrow(
+    "explicit cycle baseline",
+  );
+  for (let index = 0; index < 10; index++) {
+    const limits = createIssueLimits({
+      store: f.store,
+      namespace: f.configuration.id,
+      issue: f.issue,
+      policy: {
+        account: "approved-account",
+        creditEnforcement: "none",
+        acceptResponseOvershoot: false,
+        maxCycles: 10,
+      },
+      historicalWork: true,
+    });
+    const request: OrchestrationWorkerRequest = {
+      invocation: randomUUID(),
+      intent: digest(index),
+      stage: "plan",
+      project: f.configuration.projects[0]!,
+      task: {
+        ...f.configuration.taskTemplates[0]!,
+        id: f.launch.taskId,
+        branch: `new-${index}`,
+      },
+      artifacts: {},
+      contracts: {},
+      failures: [],
+    };
+    expect(limits.reserve(request)).toBeUndefined();
+    limits.settle(request, {
+      state: "complete",
+      sessionId: randomUUID(),
+      sessionDigest: digest(index),
+      totalNanoAiu: 1,
+    });
+    if (index === 9)
+      expect(() =>
+        limits.reserve({
+          ...request,
+          invocation: randomUUID(),
+          task: { ...request.task, branch: "eleventh" },
+        }),
+      ).toThrow("cycle limit");
+  }
+  const final = createIssueLimits({
+    store: f.store,
+    namespace: f.configuration.id,
+    issue: f.issue,
+    policy: f.configuration.runtime.issueLimits!,
+    historicalWork: true,
+  }).status()!;
+  expect(summarizeIssueLimits(final)).toMatchObject({
+    cyclesUsed: 10,
+    knownSpentNanoAiu: f.record.historicalNanoAiu + 10,
+  });
+});
+it.each(["stale", "active", "concurrent-owner", "new-cycle"] as const)(
+  "refuses historical reset with %s evidence/ownership",
+  (kind) => {
+    const f = baselineFixture();
+    if (kind === "stale") f.input.recordDigest = "0".repeat(64);
+    if (kind === "active")
+      f.store.compareAndSwap(
+        f.ownerKey,
+        f.store.read(f.ownerKey).version,
+        { state: "active" },
+        event(22),
+      );
+    if (kind === "new-cycle") {
+      const current = f.store.read(f.key);
+      f.store.compareAndSwap(
+        f.key,
+        current.version,
+        { ...f.record, cycles: [{ branch: "new", invocation: "new" }] },
+        event(22),
+      );
+      f.input.recordVersion++;
+      f.input.recordDigest = digest(f.store.read(f.key).value);
+    }
+    if (kind === "concurrent-owner") {
+      const original = f.store.withGuard.bind(f.store);
+      vi.spyOn(f.store, "withGuard").mockImplementationOnce((guard) => {
+        const guarded = original(guard);
+        f.store.compareAndSwap(
+          f.ownerKey,
+          f.store.read(f.ownerKey).version,
+          { state: "active" },
+          event(22),
+        );
+        return guarded;
+      });
+    }
+    expect(() => resetHistoricalIssueCycles(f.store, f.input)).toThrow();
+    expect(f.store.read(f.key).value).not.toHaveProperty("cycleBaseline");
+  },
+);
 
 it("does not charge a second cycle for review continuing an already charged historical implementation", () => {
   const { store, configuration, launch, evidence } = fixture();

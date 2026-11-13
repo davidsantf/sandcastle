@@ -253,7 +253,7 @@ export function createDevsquadOrchestrationWorker(options: {
     reserve(
       request: OrchestrationWorkerRequest,
       sessionCreditLimit?: number,
-    ): number;
+    ): number | undefined;
     settle(request: OrchestrationWorkerRequest, usage: IssueUsage): void;
   };
 }) {
@@ -336,15 +336,18 @@ export function createDevsquadOrchestrationWorker(options: {
             "Issue credit limits require bounded Copilot execution controls",
         };
       try {
+        const reserved = options.issueBudget.reserve(
+          request,
+          executionControls.maxAiCredits,
+        );
         launchControls = {
           ...executionControls,
-          maxAiCredits: Math.min(
-            executionControls.maxAiCredits,
-            options.issueBudget.reserve(
-              request,
-              executionControls.maxAiCredits,
-            ),
-          ),
+          maxAiCredits:
+            reserved === undefined
+              ? executionControls.maxAiCredits
+              : executionControls.maxAiCredits === undefined
+                ? reserved
+                : Math.min(executionControls.maxAiCredits, reserved),
         };
       } catch (error) {
         return {

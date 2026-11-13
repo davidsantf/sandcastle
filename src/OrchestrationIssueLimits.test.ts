@@ -4,6 +4,7 @@ import {
   createIssueLimits,
   nativeIssueIdentity,
   summarizeIssueLimits,
+  issueLimitsKey,
   type IssueLimitsPolicy,
 } from "./OrchestrationIssueLimits.js";
 import { intakeTestStore } from "./OrchestrationProposal.test.js";
@@ -69,6 +70,81 @@ const setup = (
 };
 
 describe("durable cumulative issue limits", () => {
+  const cycleOnly: IssueLimitsPolicy = {
+    account: policy.account,
+    creditEnforcement: "none",
+    acceptResponseOvershoot: false,
+    maxCycles: 10,
+  };
+  it("removes financial enforcement without resetting six audited cycles or charged history", () => {
+    const store = intakeTestStore();
+    const { options, limits: old } = setup({ store });
+    const seed = request();
+    old.reserve(seed);
+    const retained = {
+      ...old.status()!,
+      historicalUsageKnown: true,
+      historicalNanoAiu: 130_168_916_000,
+      historicalCycles: 6,
+      historicalLast: { branch: "old-proposal", stage: "implement" },
+      cycles: [],
+      invocations: [],
+    };
+    const key = issueLimitsKey(options.namespace, options.issue);
+    const version = store.read(key).version;
+    store.compareAndSwap(key, version, retained, {
+      kind: "audited-history",
+      at: new Date().toISOString(),
+    });
+    const nextOptions = { ...options, policy: cycleOnly, historicalWork: true };
+    for (let cycle = 7; cycle <= 10; cycle++) {
+      for (const stage of ["plan", "implement", "review"] as const) {
+        const limits = createIssueLimits(nextOptions);
+        const next = request(stage, `cycle-${cycle}`);
+        expect(limits.reserve(next)).toBeUndefined();
+        expect(
+          limits.status()!.invocations.at(-1)!.allowanceCredits,
+        ).toBeUndefined();
+        limits.settle(next, usage(100_001));
+      }
+    }
+    const limits = createIssueLimits(nextOptions);
+    expect(() => limits.reserve(request("plan", "eleventh"))).toThrow(
+      "cycle limit",
+    );
+    expect(limits.status()!).toMatchObject({
+      historicalNanoAiu: retained.historicalNanoAiu,
+      historicalCycles: 6,
+      allowanceDigest: retained.allowanceDigest,
+      limitNanoAiu: retained.limitNanoAiu,
+      creditEnforcement: "none",
+    });
+    expect(summarizeIssueLimits(limits.status()!)).toMatchObject({
+      spentNanoAiu: 130_168_916_000 + 12 * 100_001 * 1e9,
+      remainingNanoAiu: undefined,
+      cyclesUsed: 10,
+    });
+  });
+  it("keeps atomic ownership, unknown billing and no-replay guards without a financial cap", () => {
+    const { options, limits } = setup({ policy: cycleOnly });
+    const first = request();
+    expect(limits.reserve(first)).toBeUndefined();
+    expect(limits.status()!.limitNanoAiu).toBeUndefined();
+    const resumed = createIssueLimits(options);
+    expect(() => resumed.reserve(request())).toThrow("still reserved");
+    resumed.settle(first, {
+      state: "unknown",
+      diagnostic: "Unsettled native session",
+    });
+    expect(() => createIssueLimits(options).reserve(request())).toThrow(
+      "usage is unknown",
+    );
+    expect(() => resumed.reserve(first)).toThrow("no replay");
+  });
+  it("preserves a separately configured session ceiling in cycle-only policy", () => {
+    const { limits } = setup({ policy: cycleOnly });
+    expect(limits.reserve(request(), 30)).toBe(30);
+  });
   it("reports known spending as a subtotal, not an available balance, while history or a reservation is unresolved", () => {
     const historical = setup({ historicalWork: true }).limits;
     expect(() => historical.reserve(request())).toThrow("Historical");

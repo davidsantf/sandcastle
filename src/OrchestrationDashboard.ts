@@ -167,10 +167,12 @@ export async function readDashboardWorkspace(
       const spending = limits ? summarizeIssueLimits(limits) : undefined;
       const limitsMatchPolicy =
         limits &&
-        config.runtime.issueLimits?.monthlyAllowance &&
+        config.runtime.issueLimits &&
         limits.account === config.runtime.issueLimits.account &&
-        limits.allowanceDigest ===
-          digest(config.runtime.issueLimits.monthlyAllowance);
+        (config.runtime.issueLimits.creditEnforcement === "none" ||
+          (config.runtime.issueLimits.monthlyAllowance &&
+            limits.allowanceDigest ===
+              digest(config.runtime.issueLimits.monthlyAllowance)));
       const prior = priorProposalExecutionHold(
         proposal,
         entries.map((entry) => entry.proposal),
@@ -226,16 +228,28 @@ export async function readDashboardWorkspace(
         workflowSync: clean(relevantWorkflow.sync),
         issueLimits: config.runtime.issueLimits
           ? {
-              enforceability: "response-level soft cap",
+              enforceability:
+                config.runtime.issueLimits.creditEnforcement === "none"
+                  ? "no credit ceiling"
+                  : "response-level soft cap",
               overshootAccepted:
                 config.runtime.issueLimits.acceptResponseOvershoot,
+              creditEnforcement:
+                config.runtime.issueLimits.creditEnforcement ??
+                "monthly-allowance",
               maxCycles: config.runtime.issueLimits.maxCycles,
-              limitCredits: limits ? limits.limitNanoAiu / 1e9 : undefined,
+              limitCredits:
+                config.runtime.issueLimits.creditEnforcement !== "none" &&
+                limits?.limitNanoAiu !== undefined
+                  ? limits.limitNanoAiu / 1e9
+                  : undefined,
               knownSpentCredits: spending
                 ? spending.knownSpentNanoAiu / 1e9
                 : undefined,
               remainingCredits:
-                !limitsMatchPolicy || spending?.remainingNanoAiu === undefined
+                config.runtime.issueLimits.creditEnforcement === "none" ||
+                !limitsMatchPolicy ||
+                spending?.remainingNanoAiu === undefined
                   ? undefined
                   : spending.remainingNanoAiu / 1e9,
               cyclesUsed: spending?.cyclesUsed,

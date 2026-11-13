@@ -632,6 +632,43 @@ See [actual default Windows launch and fixture boundaries](orchestration-intake.
 
 ### Cumulative issue credits and cycles
 
+To explicitly select **cycle-only** control through revisioned configuration:
+
+```json
+{
+  "account": "configured-copilot-account",
+  "creditEnforcement": "none",
+  "acceptResponseOvershoot": false,
+  "maxCycles": 10
+}
+```
+
+Also omit `runtime.executionControls.maxAiCredits` to remove a separately selected
+session ceiling. The host then omits `--max-ai-credits`, requires no allowance,
+and does not consult the overshoot opt-in. Spending is financially uncapped.
+Native usage and exact settlement remain mandatory; outstanding/unknown billing
+still holds new inference and atomic reservations still exclude concurrent work.
+Six audited historical cycles leave four, not ten fresh cycles. Switching policy
+does not reset historical charges, old invocation outcomes or cycle counts.
+Retained old allowance metadata is audit history, not an active limit. Configured
+caps remain enforced for workflows not selecting `creditEnforcement: "none"`;
+omitting this selector preserves the existing monthly-allowance behavior.
+Identity, file/tool scopes, deadlines, fresh approval, review, publication and
+independent completion requirements are unchanged.
+
+An explicit operator-authorized historical-cycle reset is available only while
+the service is stopped/released with no reserved operations, new cycles or new
+invocations. Run `workspace reset-historical-issue-cycles --database <db> --file
+<evidence.json>`. Evidence binds `projectId`, `itemId`, current
+`configurationRevision`, exact issue ledger `recordVersion`/`recordDigest`,
+`excludedCycles` (the complete audited historical count), and a substantive
+authorization `reason`. It appends a one-time `cycleBaseline` to that issue's
+record; original historical charges/count/launch events remain unchanged.
+Identical retries are idempotent; stale/concurrent changes or a second different
+reset are refused. This never resets another issue or automatically renews an
+exhausted cycle budget. With six explicitly excluded historical cycles, the next
+test gets ten new cycles, not sixteen counted ones.
+
 Optional trusted, revisioned `runtime.issueLimits` applies to the native Copilot
 planning, implementation, repair-planning and separate-review invocations:
 

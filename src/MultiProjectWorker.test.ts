@@ -85,6 +85,36 @@ afterEach(() => {
 });
 
 describe("explicit installed DevSquad execution", () => {
+  it("launches cycle-only accounting without a fabricated credit ceiling and settles uncertain usage", async () => {
+    const budget = { reserve: vi.fn(() => undefined), settle: vi.fn() };
+    const execute = createDevsquadOrchestrationWorker({
+      sandbox: () => sandbox,
+      resolveCapability: async () => capability(),
+      authorizeCapability: async () => true,
+      attestExecution: async () => false,
+      executionTrust: "trusted-local",
+      recordLocalExecution: async () => {},
+      issueBudget: budget,
+      executionControls: {
+        profile: "local-files",
+        maxAutopilotContinues: 0,
+        timeoutMs: 2000,
+        disabledMcpServers: [],
+      },
+    });
+    vi.mocked(run).mockResolvedValue(result);
+    await execute(request(), signal());
+    const command = vi.mocked(run).mock.calls[0]![0].agent.buildPrintCommand({
+      prompt: "fixture",
+      dangerouslySkipPermissions: false,
+    });
+    expect(command.process!.args).not.toContain("--max-ai-credits");
+    expect(budget.reserve).toHaveBeenCalledWith(request(), undefined);
+    expect(budget.settle).toHaveBeenCalledWith(
+      request(),
+      expect.objectContaining({ state: "unknown" }),
+    );
+  });
   const capability = (
     stage: DevsquadPhaseCapability["stage"] = "implement",
   ): DevsquadPhaseCapability => ({

@@ -108,9 +108,10 @@ export function verifyInterruptedCreditStop(
       event.type === "session.warning" &&
       event.data.warningType === "session_limits",
   );
-  const expectedCreditWarning = binding.controls
-    ? `Session limit reached (${((usage.totalNanoAiu ?? 0) / 1e9).toFixed(2)}/${binding.controls.maxAiCredits} AI credits used). Future model calls will stop unless the session limit is increased or removed.`
-    : undefined;
+  const expectedCreditWarning =
+    binding.controls?.maxAiCredits !== undefined
+      ? `Session limit reached (${((usage.totalNanoAiu ?? 0) / 1e9).toFixed(2)}/${binding.controls.maxAiCredits} AI credits used). Future model calls will stop unless the session limit is increased or removed.`
+      : undefined;
   const filename = /^process-(\d{13})-([1-9]\d*)\.log$/.exec(
     binding.processLogFilename,
   );
@@ -164,6 +165,7 @@ export function verifyInterruptedCreditStop(
     !usage.diagnostic ||
     !usage.totalNanoAiu ||
     !binding.controls ||
+    binding.controls.maxAiCredits === undefined ||
     usage.totalNanoAiu < binding.controls.maxAiCredits * 1e9 ||
     creditWarnings.length !== 1 ||
     creditWarnings[0]!.data.message !== expectedCreditWarning ||

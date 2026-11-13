@@ -1163,9 +1163,9 @@ export const copilot = (
         if (options?.pluginDirectory)
           args.push("--plugin-dir", options.pluginDirectory);
         if (options?.effort) args.push("--reasoning-effort", options.effort);
+        if (controls.maxAiCredits !== undefined)
+          args.push("--max-ai-credits", String(controls.maxAiCredits));
         args.push(
-          "--max-ai-credits",
-          String(controls.maxAiCredits),
           "--max-autopilot-continues",
           String(controls.maxAutopilotContinues),
           "--available-tools",

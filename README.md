@@ -165,6 +165,14 @@ cause or silently opting into overshoot.
 This does not make the CLI a hard financial ceiling or settle unknown execution.
 See [issue accounting](docs/agents/orchestration-workspace.md#cumulative-issue-credits-and-cycles).
 
+For explicitly authorized cycle-only control, set
+`runtime.issueLimits.creditEnforcement: "none"` and omit
+`runtime.executionControls.maxAiCredits`. No orchestration credit ceiling or
+`--max-ai-credits` flag is then applied; usage telemetry, exclusive reservations,
+unknown-billing holds and the ten total cycles (including audited history) remain.
+Other configured financial limits are unchanged. This is uncapped spending,
+not hard-cap enforcement or implicit acceptance of overshoot.
+
 For an interrupted local-files implementation with proven closed credit-stop
 evidence, `workspace retain-interrupted-implementation` can preserve its exact
 scoped edits in an evidence-bound local commit without changing the unknown

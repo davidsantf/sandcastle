@@ -171,6 +171,27 @@ it("shows cumulative issue limits without inventing spending, a remaining balanc
       cyclesUsed: 6,
       diagnostic: expect.stringContaining("does not match"),
     });
+    updateWorkspaceConfiguration(f.store, f.config.revision + 1, (config) => ({
+      ...config,
+      runtime: {
+        ...config.runtime,
+        issueLimits: {
+          account: policy.account,
+          creditEnforcement: "none",
+          acceptResponseOvershoot: false,
+          maxCycles: 10,
+        },
+      },
+    }));
+    expect(await read()).toMatchObject({
+      creditEnforcement: "none",
+      enforceability: "no credit ceiling",
+      limitCredits: undefined,
+      remainingCredits: undefined,
+      knownSpentCredits: 130.168916,
+      cyclesUsed: 6,
+      diagnostic: "",
+    });
   } finally {
     f.store.close();
   }

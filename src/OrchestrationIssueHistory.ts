@@ -65,11 +65,12 @@ export function reconcileIssueAccounting(
   const policy = configuration.runtime.issueLimits;
   if (
     !project ||
-    !policy?.monthlyAllowance ||
+    !policy ||
+    (policy.creditEnforcement !== "none" && !policy.monthlyAllowance) ||
     configuration.revision !== evidence.configurationRevision
   )
     throw new Error(
-      "Current revisioned project and verified issue allowance are required",
+      "Current revisioned project and issue policy (with verified allowance when capped) are required",
     );
   const ownerKey = `service-owner/${orchestrationServiceDigest(configuration.id)}`;
   const owner = store.read(ownerKey);
@@ -392,6 +393,10 @@ export function reconcileIssueAccounting(
     retained.value === null
       ? undefined
       : issueLimitsRecordSchema.parse(retained.value);
+  if (existing?.cycleBaseline)
+    throw new Error(
+      "Cannot replace audited history after an explicit cycle baseline",
+    );
   if (existing?.invocations.length)
     throw new Error(
       "Cannot replace history after new issue inference has been reserved",
@@ -400,8 +405,20 @@ export function reconcileIssueAccounting(
     schemaVersion: 1,
     issue,
     account: policy.account,
-    allowanceDigest: digest(policy.monthlyAllowance),
-    limitNanoAiu: policy.monthlyAllowance.credits * 100_000_000,
+    ...(policy.creditEnforcement === "none"
+      ? {
+          creditEnforcement: "none",
+          ...(existing?.allowanceDigest === undefined
+            ? {}
+            : { allowanceDigest: existing.allowanceDigest }),
+          ...(existing?.limitNanoAiu === undefined
+            ? {}
+            : { limitNanoAiu: existing.limitNanoAiu }),
+        }
+      : {
+          allowanceDigest: digest(policy.monthlyAllowance),
+          limitNanoAiu: policy.monthlyAllowance!.credits * 100_000_000,
+        }),
     historicalUsageKnown: true,
     historicalNanoAiu: totalNanoAiu,
     historicalCycles: cycles.size,
@@ -447,4 +464,97 @@ export function reconcileIssueAccounting(
   )
     throw new Error("Issue history reservation changed");
   return record;
+}
+
+/** Explicit stopped-service maintenance; original history and billing are never erased. */
+export function resetHistoricalIssueCycles(
+  store: OrchestrationWorkspaceStore,
+  input: unknown,
+) {
+  const evidence = z
+    .strictObject({
+      projectId: z.string().min(1),
+      itemId: z.string().regex(/^[1-9]\d*$/),
+      configurationRevision: z.number().int().positive(),
+      recordVersion: z.number().int().positive(),
+      recordDigest: hash,
+      excludedCycles: z.number().int().min(1).max(10),
+      reason: z.string().trim().min(1).max(2000),
+    })
+    .parse(input);
+  const configurationRecord = store.read("workspace:configuration");
+  const configuration = readWorkspaceConfiguration(store);
+  const project = configuration.projects.find(
+    (entry) => entry.id === evidence.projectId,
+  );
+  if (
+    !project ||
+    !configuration.runtime.issueLimits ||
+    evidence.configurationRevision !== configuration.revision
+  )
+    throw new Error(
+      "Current revisioned project and issue policy required for cycle baseline",
+    );
+  const ownerKey = `service-owner/${orchestrationServiceDigest(configuration.id)}`;
+  const owner = store.read(ownerKey);
+  if (
+    !owner.value ||
+    typeof owner.value !== "object" ||
+    !("state" in owner.value) ||
+    owner.value.state !== "released" ||
+    readOrchestrationOperationSummary(store, configuration.id).reserved !== 0
+  )
+    throw new Error(
+      "Stop and settle the service before changing the cycle baseline",
+    );
+  const issue = nativeIssueIdentity(project.hub, evidence.itemId);
+  const key = issueLimitsKey(configuration.id, issue);
+  const current = store.read(key);
+  const record = issueLimitsRecordSchema.parse(current.value);
+  if (record.cycleBaseline?.inputDigest === digest(evidence)) return record;
+  if (
+    record.issue !== issue ||
+    record.cycleBaseline ||
+    current.version !== evidence.recordVersion ||
+    digest(record) !== evidence.recordDigest ||
+    !record.historicalUsageKnown ||
+    record.historicalCycles !== evidence.excludedCycles ||
+    record.cycles.length ||
+    record.invocations.length ||
+    record.account !== configuration.runtime.issueLimits.account
+  )
+    throw new Error(
+      "Exact unused audited historical cycles required; no active/new cycles can be reset",
+    );
+  const at = new Date().toISOString();
+  const next = issueLimitsRecordSchema.parse({
+    ...record,
+    cycleBaseline: {
+      excludedHistoricalCycles: evidence.excludedCycles,
+      configurationRevision: configuration.revision,
+      inputDigest: digest(evidence),
+      originalRecordDigest: digest(record),
+      reason: evidence.reason,
+      at,
+    },
+  });
+  const guarded = store
+    .withGuard({
+      key: "workspace:configuration",
+      version: configurationRecord.version,
+      valueDigest: orchestrationServiceDigest(configurationRecord.value),
+    })
+    .withGuard({
+      key: ownerKey,
+      version: owner.version,
+      valueDigest: orchestrationServiceDigest(owner.value),
+    });
+  if (
+    !guarded.compareAndSwap(key, current.version, next, {
+      kind: "issue-historical-cycle-baseline-reset",
+      at,
+    })
+  )
+    throw new Error("Issue cycle baseline ownership conflict");
+  return next;
 }

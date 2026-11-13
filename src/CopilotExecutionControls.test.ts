@@ -29,6 +29,24 @@ const folder = () => {
   return value;
 };
 describe("host-owned native execution controls", () => {
+  it("omits an unselected financial ceiling without dropping file-only or process controls", () => {
+    const { maxAiCredits: _removed, ...uncapped } = controls;
+    const agent = copilot("auto", {
+      executionControls: uncapped,
+      fileScopes: ["src/value.txt"],
+      readOnly: true,
+    });
+    const command = agent.buildPrintCommand({
+      prompt: "read only",
+      dangerouslySkipPermissions: true,
+    });
+    expect(command.process!.args).not.toContain("--max-ai-credits");
+    expect(command.command).not.toContain("undefined");
+    expect(command.process!.args).toContain("--no-ask-user");
+    expect(command.process!.args).toContain("apply_patch");
+    expect(command.process!.timeoutMs).toBe(2000);
+    expect(command.process!.scopedFiles).toEqual(["src/value.txt"]);
+  });
   it("generates exact shell-free argv and overrides broad inherited auto-approval", () => {
     const agent = copilot("auto", {
       agent: "devsquad:devsquad.implement",

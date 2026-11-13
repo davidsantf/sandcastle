@@ -10,6 +10,7 @@ import type { OrchestrationIntakeStore } from "./OrchestrationProposal.js";
 const nanoCredits = z.number().int().nonnegative().safe();
 export const issueLimitsPolicySchema = z.strictObject({
   account: z.string().trim().min(1).max(200),
+  creditEnforcement: z.enum(["monthly-allowance", "none"]).optional(),
   monthlyAllowance: z
     .strictObject({
       credits: z.number().int().positive().max(9_000_000),
@@ -43,44 +44,69 @@ export const issueUsageSchema = z
   );
 export type IssueUsage = z.infer<typeof issueUsageSchema>;
 
-export const issueLimitsRecordSchema = z.strictObject({
-  schemaVersion: z.literal(1),
-  issue: z.string().min(1),
-  account: z.string().min(1),
-  allowanceDigest: z.string().regex(/^[a-f0-9]{64}$/),
-  limitNanoAiu: nanoCredits,
-  historicalUsageKnown: z.boolean(),
-  historicalNanoAiu: nanoCredits,
-  historicalCycles: z.number().int().min(0).max(10),
-  historicalLast: z
-    .strictObject({
-      branch: z.string().min(1),
-      stage: z.string().min(1),
-    })
-    .optional(),
-  cycles: z
-    .array(
-      z.strictObject({
+export const issueLimitsRecordSchema = z
+  .strictObject({
+    schemaVersion: z.literal(1),
+    issue: z.string().min(1),
+    account: z.string().min(1),
+    creditEnforcement: z.enum(["monthly-allowance", "none"]).optional(),
+    allowanceDigest: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
+    limitNanoAiu: nanoCredits.optional(),
+    historicalUsageKnown: z.boolean(),
+    historicalNanoAiu: nanoCredits,
+    historicalCycles: z.number().int().min(0).max(10),
+    cycleBaseline: z
+      .strictObject({
+        excludedHistoricalCycles: z.number().int().min(1).max(10),
+        configurationRevision: z.number().int().positive(),
+        inputDigest: z.string().regex(/^[a-f0-9]{64}$/),
+        originalRecordDigest: z.string().regex(/^[a-f0-9]{64}$/),
+        reason: z.string().trim().min(1).max(2000),
+        at: z.iso.datetime(),
+      })
+      .optional(),
+    historicalLast: z
+      .strictObject({
         branch: z.string().min(1),
-        invocation: z.string().min(1),
-      }),
-    )
-    .max(10),
-  invocations: z
-    .array(
-      z.strictObject({
-        invocation: z.string().min(1),
-        requestDigest: z.string().regex(/^[a-f0-9]{64}$/),
         stage: z.string().min(1),
-        branch: z.string().min(1),
-        cycle: z.number().int().min(1).max(10),
-        allowanceCredits: z.number().int().min(30),
-        state: z.enum(["reserved", "settled"]),
-        usage: issueUsageSchema.optional(),
-      }),
-    )
-    .max(1000),
-});
+      })
+      .optional(),
+    cycles: z
+      .array(
+        z.strictObject({
+          branch: z.string().min(1),
+          invocation: z.string().min(1),
+        }),
+      )
+      .max(10),
+    invocations: z
+      .array(
+        z.strictObject({
+          invocation: z.string().min(1),
+          requestDigest: z.string().regex(/^[a-f0-9]{64}$/),
+          stage: z.string().min(1),
+          branch: z.string().min(1),
+          cycle: z.number().int().min(1).max(10),
+          allowanceCredits: z.number().int().min(30).optional(),
+          state: z.enum(["reserved", "settled"]),
+          usage: issueUsageSchema.optional(),
+        }),
+      )
+      .max(1000),
+  })
+  .refine(
+    (record) =>
+      (!record.cycleBaseline ||
+        record.cycleBaseline.excludedHistoricalCycles <=
+          record.historicalCycles) &&
+      (record.creditEnforcement === "none" ||
+        (record.allowanceDigest !== undefined &&
+          record.limitNanoAiu !== undefined)),
+    "Credit-enforced records require the exact verified allowance and limit",
+  );
 export type IssueLimitsRecord = z.infer<typeof issueLimitsRecordSchema>;
 export const issueLimitsKey = (namespace: string, issue: string) =>
   `native-issue-limits/${digest([namespace, issue])}`;
@@ -108,11 +134,16 @@ export function summarizeIssueLimits(record: IssueLimitsRecord) {
   return {
     knownSpentNanoAiu,
     spentNanoAiu: diagnostic ? undefined : knownSpentNanoAiu,
-    remainingNanoAiu: diagnostic
-      ? undefined
-      : Math.max(0, record.limitNanoAiu - knownSpentNanoAiu),
+    remainingNanoAiu:
+      diagnostic || record.creditEnforcement === "none"
+        ? undefined
+        : record.limitNanoAiu === undefined
+          ? undefined
+          : Math.max(0, record.limitNanoAiu - knownSpentNanoAiu),
     cyclesUsed: record.historicalUsageKnown
-      ? record.historicalCycles + record.cycles.length
+      ? record.historicalCycles -
+        (record.cycleBaseline?.excludedHistoricalCycles ?? 0) +
+        record.cycles.length
       : undefined,
     diagnostic,
   };
@@ -176,14 +207,18 @@ export function createIssueLimits(options: {
     reserve(
       request: OrchestrationWorkerRequest,
       sessionCreditLimit?: number,
-    ): number {
-      if (!policy.monthlyAllowance)
+    ): number | undefined {
+      const capped = policy.creditEnforcement !== "none";
+      if (capped && !policy.monthlyAllowance)
         throw new Error(
           "Verified monthly account AI-credit allowance is required",
         );
-      if (Date.parse(policy.monthlyAllowance.verifiedAt) > Date.now())
+      if (
+        capped &&
+        Date.parse(policy.monthlyAllowance!.verifiedAt) > Date.now()
+      )
         throw new Error("Monthly allowance evidence is from the future");
-      if (!policy.acceptResponseOvershoot)
+      if (capped && !policy.acceptResponseOvershoot)
         throw new Error(
           "The native Copilot print runtime has only a response-level soft cap and no verified bound on all in-flight billed work; it cannot enforce the requested hard cumulative credit ceiling. No inference was launched",
         );
@@ -198,8 +233,12 @@ export function createIssueLimits(options: {
         schemaVersion: 1,
         issue: options.issue,
         account: policy.account,
-        allowanceDigest: digest(policy.monthlyAllowance),
-        limitNanoAiu: policy.monthlyAllowance.credits * 100_000_000,
+        ...(capped
+          ? {
+              allowanceDigest: digest(policy.monthlyAllowance),
+              limitNanoAiu: policy.monthlyAllowance!.credits * 100_000_000,
+            }
+          : { creditEnforcement: "none" as const }),
         historicalUsageKnown: !options.historicalWork,
         historicalNanoAiu: 0,
         historicalCycles: 0,
@@ -210,7 +249,10 @@ export function createIssueLimits(options: {
       if (
         record.issue !== options.issue ||
         record.account !== policy.account ||
-        record.allowanceDigest !== digest(policy.monthlyAllowance)
+        (capped &&
+          (record.allowanceDigest !== digest(policy.monthlyAllowance) ||
+            record.limitNanoAiu !==
+              policy.monthlyAllowance!.credits * 100_000_000))
       )
         throw new Error(
           "Per-issue allowance/account changed; retained spending and cycles cannot reset",
@@ -221,12 +263,18 @@ export function createIssueLimits(options: {
         )
       )
         throw new Error("Issue invocation was already reserved; no replay");
-      const remaining = Math.floor((record.limitNanoAiu - spent(record)) / 1e9);
-      if (remaining < 30)
+      const total = spent(record);
+      const remaining = capped
+        ? Math.floor((record.limitNanoAiu! - total) / 1e9)
+        : undefined;
+      if (remaining !== undefined && remaining < 30)
         throw new Error(
           "Issue credit budget exhausted or below Copilot's 30-credit minimum",
         );
-      const allowanceCredits = Math.min(requested ?? remaining, remaining);
+      const allowanceCredits =
+        remaining === undefined
+          ? requested
+          : Math.min(requested ?? remaining, remaining);
       const last = record.invocations.at(-1) ?? record.historicalLast;
       if (request.stage === "fix" && last?.stage === "review")
         throw new Error(
@@ -234,11 +282,12 @@ export function createIssueLimits(options: {
         );
       const startsCycle =
         !last ||
+        (!!record.cycleBaseline && record.cycles.length === 0) ||
         last.branch !== request.task.branch ||
         (["specify", "plan"].includes(request.stage) &&
           last?.stage === "review");
       if (startsCycle) {
-        if (record.historicalCycles + record.cycles.length >= policy.maxCycles)
+        if (summarizeIssueLimits(record).cyclesUsed! >= policy.maxCycles)
           throw new Error(
             "Issue plan/implement/review cycle limit reached (10)",
           );
@@ -252,10 +301,12 @@ export function createIssueLimits(options: {
         requestDigest: digest(request),
         stage: request.stage,
         branch: request.task.branch,
-        cycle: record.historicalCycles + record.cycles.length,
-        allowanceCredits,
+        cycle: summarizeIssueLimits(record).cyclesUsed!,
+        ...(allowanceCredits === undefined ? {} : { allowanceCredits }),
         state: "reserved",
       });
+      record.creditEnforcement =
+        policy.creditEnforcement ?? "monthly-allowance";
       write(
         previous ? version : version + 1,
         record,
