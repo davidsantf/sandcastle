@@ -163,38 +163,47 @@ describe("user-local service lifecycle", () => {
     expect(Object.isFrozen(captured!.configuration.focus.budgets)).toBe(true);
   });
 
-  it("aborts at deadlines but retains ownership until uncooperative callbacks settle", async () => {
-    const configuration = localServiceConfiguration();
-    configuration.focus.budgets.maxRuntimeMs = 30;
-    const store = memoryServiceStore();
-    let release!: () => void;
-    let signal: AbortSignal | undefined;
-    const blocked = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const handle = await startLocalOrchestrationService({
-      configuration,
-      store,
-      tick: async (context) => {
-        signal = context.signal;
-        await blocked;
-      },
-    });
-    handles.push(handle);
-    await waitForServiceCondition(() => signal?.aborted === true);
-    await expect(
-      runLocalOrchestrationPass({
+  it.each(["deadline", "stop"])(
+    "%s aborts admission and native settlement but retains ownership until callbacks settle",
+    async (boundary) => {
+      const configuration = localServiceConfiguration();
+      configuration.focus.budgets.maxRuntimeMs =
+        boundary === "deadline" ? 30 : 10000;
+      const store = memoryServiceStore();
+      let release!: () => void;
+      let signal: AbortSignal | undefined;
+      let settlementSignal: AbortSignal | undefined;
+      const blocked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const handle = await startLocalOrchestrationService({
         configuration,
         store,
-        tick: async () => undefined,
-      }),
-    ).rejects.toThrow("service-already-owned");
-    const stopping = handle.stop();
-    expect(handle.status().state).toBe("stopping");
-    release();
-    await stopping;
-    expect(handle.status().state).toBe("stopped");
-  });
+        tick: async (context) => {
+          signal = context.signal;
+          settlementSignal = context.settlementSignal;
+          await blocked;
+        },
+      });
+      handles.push(handle);
+      await waitForServiceCondition(() => signal !== undefined);
+      if (boundary === "stop") void handle.stop();
+      await waitForServiceCondition(() => signal?.aborted === true);
+      expect(settlementSignal?.aborted).toBe(true);
+      await expect(
+        runLocalOrchestrationPass({
+          configuration,
+          store,
+          tick: async () => undefined,
+        }),
+      ).rejects.toThrow("service-already-owned");
+      const stopping = handle.stop();
+      expect(handle.status().state).toBe("stopping");
+      release();
+      await stopping;
+      expect(handle.status().state).toBe("stopped");
+    },
+  );
 
   it("waits for admitted fire-and-forget operations before releasing ownership", async () => {
     const configuration = localServiceConfiguration();

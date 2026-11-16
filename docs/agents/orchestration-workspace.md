@@ -90,6 +90,18 @@ match, and uncertain resolutions are reread. Unknown evidence stops. A worker
 pass deadline interrupts observation; only a verified running process is a live
 watch, not its saved journal.
 
+Pause fences new native admission while an already-admitted model phase drains
+under its original owner/configuration and exact phase reservation. Its usage
+and terminal receipt can settle without the superseded pause-control guard.
+The controller then returns paused before another phase, push or observation.
+Stop, deadline and narrowed focus still cancel native settlement. Ordinary
+operation cancellation semantics are unchanged.
+
+Separate reviewers receive the current fix receipt and revision-bound parent,
+scope and full literal-scoped diffs against the exact target and retained local
+head. These are host observations, not backend attestations; passing acceptance
+alone never substitutes for review of merge provenance.
+
 `workspace pr-followup --database <db> --file <operation.json>` exposes the same
 trusted host primitives for a **stopped/released** service. Do not start a second
 watcher beside the worker:

@@ -235,7 +235,19 @@ export async function runWorkspacePrWorker(
 ) {
   if (!context.journalPath)
     throw new Error("Worker PR loop requires canonical durable workspace");
-  const { configuration: config, store, signal } = context;
+  const { configuration: config, store } = context;
+  const signal = context.settlementSignal ?? context.signal;
+  const controlGuard = store
+    .guards?.()
+    .find((guard) => guard.key.startsWith("service-control/"));
+  const controlChanged = () => {
+    if (!controlGuard) return false;
+    const current = store.read(controlGuard.key);
+    return (
+      current.version !== controlGuard.version ||
+      digest(current.value) !== controlGuard.valueDigest
+    );
+  };
   const { proposal, task, catalog } = readNativeDispatchBinding(
     store,
     config.id,
@@ -353,6 +365,12 @@ export async function runWorkspacePrWorker(
   try {
     for (;;) {
       signal.throwIfAborted();
+      if (controlChanged())
+        return {
+          state: "paused" as const,
+          diagnostic:
+            "Service control changed; admitted phase settled, no new work admitted",
+        };
       if (watch.state === "blocked")
         return { state: watch.state, diagnostic: watch.diagnostic };
       if (
@@ -519,16 +537,24 @@ export async function runWorkspacePrWorker(
       const result = await (options.observe ?? observeNativePr)({
         url: `https://github.com/${source.hub.repository}/pull/${pullRequest}`,
         account: authentication.account,
-        signal,
+        signal: context.signal,
         environment: options.observe
           ? {}
-          : await createGithubAccountEnvironment(authentication)(signal),
+          : await createGithubAccountEnvironment(authentication)(
+              context.signal,
+            ),
         acknowledgment: watch.pendingAcknowledgment,
         spawned(pid) {
           watch = { ...watch, childPid: pid, observerHostname: os.hostname() };
           write();
         },
       });
+      if (controlChanged())
+        return {
+          state: "paused" as const,
+          diagnostic:
+            "Observation ended after control change; retained native journal/acknowledgment is authoritative",
+        };
       if (watch.operationId) {
         const completed = prFollowupRecordSchema.parse(
           store.read(prFollowupKey(config.id, proposalId, watch.operationId))
@@ -572,6 +598,18 @@ export async function runWorkspacePrWorker(
         };
     }
   } catch (error) {
+    if (
+      controlChanged() &&
+      context.signal.aborted &&
+      watch.state === "observing" &&
+      watch.childPid &&
+      processGone(watch.childPid)
+    )
+      return {
+        state: "paused" as const,
+        diagnostic:
+          "Paused native observer exited; retained journal is resumable",
+      };
     if (
       signal.aborted &&
       watch.state === "observing" &&

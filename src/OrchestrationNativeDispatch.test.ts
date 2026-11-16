@@ -37,7 +37,11 @@ import {
   createOrchestrationDiscoveryAdapter,
   type OrchestrationDiscoveredItem,
 } from "./OrchestrationDiscovery.js";
-import { runLocalOrchestrationPass } from "./LocalOrchestrationService.js";
+import {
+  runLocalOrchestrationPass,
+  startLocalOrchestrationService,
+  type LocalOrchestrationServiceHandle,
+} from "./LocalOrchestrationService.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
 import {
   digest,
@@ -676,6 +680,7 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
     "worker-ready",
     "worker-preparation",
     "worker-preparation-admitted",
+    "worker-pause",
   ] as const)(
     "admits actual published lifecycle feedback without a second cycle or ambiguous replay: %s (injected transport)",
     async (mode) => {
@@ -856,6 +861,16 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
             }),
           }));
           let observations = 0;
+          let pausedHandle: LocalOrchestrationServiceHandle | undefined;
+          if (mode === "worker-pause") {
+            const previousInvoke = vi.mocked(run).getMockImplementation()!;
+            vi.mocked(run).mockImplementation(async (options) => {
+              const result = await previousInvoke(options);
+              expect(pausedHandle).toBeDefined();
+              pausedHandle!.pause();
+              return result;
+            });
+          }
           if (mode === "worker-conflict") {
             const previousInvoke = vi.mocked(run).getMockImplementation()!;
             vi.mocked(run).mockImplementation(async (options) => {
@@ -864,6 +879,29 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
                   .split("Host request (JSON data):\n")[1]!
                   .split("\n\nReturn exactly")[0]!,
               );
+              if (request.stage === "review") {
+                const evidence = JSON.parse(
+                  request.artifacts.implement!,
+                ).provenance;
+                expect(evidence).toMatchObject({
+                  revision: request.revision,
+                  targetRevision: target,
+                  remoteHead: head,
+                  retainedLocalHead: head,
+                  parents: [head, target],
+                  backendAttested: false,
+                  changedPaths: ["src/value.txt"],
+                });
+                expect(evidence.diffAgainstTarget).toContain(
+                  "+fixture scoped conflict resolution",
+                );
+                expect(evidence.diffAgainstRetainedHead).toContain(
+                  "+fixture scoped conflict resolution",
+                );
+                expect(evidence.diffAgainstTarget).not.toContain(
+                  "target-only.txt",
+                );
+              }
               if (request.stage !== "fix") return previousInvoke(options);
               const tree = path.join(
                 f.repositoryRoot,
@@ -975,6 +1013,54 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
             },
           });
           let outcome: Awaited<ReturnType<typeof tick>> | undefined;
+          if (mode === "worker-pause") {
+            let finished!: () => void;
+            let failed!: (error: unknown) => void;
+            const settled = new Promise<void>((resolve, reject) => {
+              finished = resolve;
+              failed = reject;
+            });
+            pausedHandle = await startLocalOrchestrationService({
+              configuration: config,
+              store: f.store,
+              tick: async (context) => {
+                try {
+                  outcome = await tick({ ...context, journalPath: f.filename });
+                  finished();
+                } catch (error) {
+                  failed(error);
+                  throw error;
+                }
+              },
+            });
+            try {
+              await settled;
+              await new Promise<void>((resolve) => setImmediate(resolve));
+              expect(outcome).toMatchObject({
+                postPublication: { state: "paused" },
+              });
+              expect(pausedHandle.status()).toMatchObject({
+                state: "paused",
+                passes: 1,
+              });
+              expect(pausedHandle.status().lastFailure).toBeNull();
+              const charged = issueLimitsRecordSchema.parse(
+                f.store.read(limitsKey).value,
+              );
+              expect(
+                charged.invocations.map((x) => [x.stage, x.state]),
+              ).toEqual([["plan", "settled"]]);
+              const launch = f.store.read(
+                `local-execution/${digest([config.id, charged.invocations[0]!.invocation])}`,
+              );
+              expect(launch.value).toMatchObject({ outcome: "completed" });
+              expect(pushes).toBe(0);
+              expect(observations).toBe(1);
+            } finally {
+              await pausedHandle.stop();
+            }
+            return;
+          }
           if (mode.startsWith("worker-preparation")) {
             failFixtureTargetFetch = true;
             await expect(

@@ -37,6 +37,7 @@ import { runNativeLocalValidation } from "./OrchestrationNativeValidation.js";
 import { createGithubAccountEnvironment } from "./OrchestrationGithubAccount.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
 import type { run } from "./run.js";
+import type { WorkspaceStore } from "./OrchestrationWorkspaceContract.js";
 
 const execute = (command: string, args: string[], options: ExecFileOptions) =>
   new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
@@ -257,6 +258,7 @@ export async function runWorkspacePrFollowup(
     )
       throw new Error("Completed durable PR registration required");
     const authentication = source.authentication;
+    const issuePolicy = config.runtime.issueLimits;
     const ownerKey = `service-owner/${orchestrationServiceDigest(config.id)}`;
     const guards = [ownerKey, "workspace:configuration"].map((key) => {
       const snapshot = store.read(key);
@@ -365,11 +367,14 @@ export async function runWorkspacePrFollowup(
         );
       return pr;
     };
-    const write = (value: z.infer<typeof recordSchema>) => {
+    const write = (
+      value: z.infer<typeof recordSchema>,
+      target: WorkspaceStore = guarded,
+    ) => {
       recordSchema.parse(value);
-      const held = guarded.read(key);
+      const held = target.read(key);
       if (
-        !guarded.compareAndSwap(key, held.version, value, {
+        !target.compareAndSwap(key, held.version, value, {
           kind: `native-pr-followup-${value.state}`,
           at: new Date().toISOString(),
         })
@@ -380,7 +385,7 @@ export async function runWorkspacePrFollowup(
       store: guarded,
       namespace: config.id,
       issue: nativeIssueIdentity(project.hub, proposal.source.id),
-      policy: config.runtime.issueLimits,
+      policy: issuePolicy,
       historicalWork: true,
     });
     if (command.action === "begin") {
@@ -573,27 +578,53 @@ export async function runWorkspacePrFollowup(
       };
     }
     const setup = createOrchestrationNativeSetup(config.runtime);
+    let completionStore: WorkspaceStore | undefined;
     const makeWorker = (
       recordLocalChanges?: Parameters<
         typeof createDevsquadOrchestrationWorker
       >[0]["recordLocalChanges"],
-    ) =>
-      createDevsquadOrchestrationWorker({
+    ) => {
+      const reservedPhase = guarded.read(key);
+      // Pause fences new admission, not settlement of this exact admitted phase.
+      completionStore = root
+        .withGuard(guards[0]!)
+        .withGuard(guards[1]!)
+        .withGuard({
+          key,
+          version: reservedPhase.version,
+          valueDigest: digest(reservedPhase.value),
+        });
+      const settlementLimits = createIssueLimits({
+        store: completionStore,
+        namespace: config.id,
+        issue: nativeIssueIdentity(project.hub, proposal.source.id),
+        policy: issuePolicy,
+        historicalWork: true,
+      });
+      const recorder = (target: WorkspaceStore) =>
+        createOrchestrationLocalExecutionRecorder({
+          store: target,
+          namespace: config.id,
+          configurationRevision: config.revision,
+        });
+      const admission = recorder(guarded);
+      const settlement = recorder(completionStore);
+      return createDevsquadOrchestrationWorker({
         ...setup,
         sandbox: () => noSandbox(),
         invoke: options.invoke,
-        issueBudget: limits,
+        issueBudget: { ...limits, settle: settlementLimits.settle },
         recordLocalChanges,
-        recordLocalExecution: createOrchestrationLocalExecutionRecorder({
-          store: guarded,
-          namespace: config.id,
-          configurationRevision: config.revision,
-        }),
+        recordLocalExecution: (evidence) =>
+          ["reserved", "admitted"].includes(evidence.outcome)
+            ? admission(evidence)
+            : settlement(evidence),
         async authorizeCapability(...args) {
           await currentPr();
           return setup.authorizeCapability(...args);
         },
       });
+    };
     const phaseRequest = (
       stage: "plan" | "fix",
       revision: string,
@@ -838,12 +869,15 @@ export async function runWorkspacePrFollowup(
         stage === "fix"
           ? await git("rev-parse", `refs/heads/${task.branch}`)
           : localHead;
-      write({
-        ...reserved,
-        state: nextState,
-        revision,
-        ...(stage === "plan" ? { nativePlan: receipt } : { fix: receipt }),
-      });
+      write(
+        {
+          ...reserved,
+          state: nextState,
+          revision,
+          ...(stage === "plan" ? { nativePlan: receipt } : { fix: receipt }),
+        },
+        completionStore,
+      );
       return { key, state: nextState, revision, receipt, cycle: record.cycle };
     }
     if (command.action === "acknowledge") {
@@ -1013,7 +1047,48 @@ export async function runWorkspacePrFollowup(
         },
         revision,
         baseRevision: record.targetRevision,
-        artifacts: { ...state.artifacts, verify: JSON.stringify(validation) },
+        artifacts: {
+          ...state.artifacts,
+          implement: JSON.stringify({
+            retainedImplementation: state.artifacts.implement,
+            postPublicationFix: record.fix,
+            provenance: {
+              trust: "trusted-local",
+              backendAttested: false,
+              revision,
+              remoteHead: record.expectedHead,
+              retainedLocalHead: record.localHead ?? record.expectedHead,
+              targetRevision: record.targetRevision,
+              parents: (await git("show", "-s", "--format=%P", revision)).split(
+                " ",
+              ),
+              scopes: task.scopes,
+              changedPaths: files,
+              diffAgainstTarget: await git(
+                "--literal-pathspecs",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                `${record.targetRevision}...${revision}`,
+                "--",
+                ...task.scopes,
+              ),
+              diffAgainstRetainedHead: await git(
+                "--literal-pathspecs",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                record.localHead ?? record.expectedHead,
+                revision,
+                "--",
+                ...task.scopes,
+              ),
+            },
+          }),
+          verify: JSON.stringify(validation),
+        },
         contracts: {},
         failures: [],
       };
@@ -1032,7 +1107,10 @@ export async function runWorkspacePrFollowup(
             : "blocked";
       if ((await git("rev-parse", `refs/heads/${task.branch}`)) !== revision)
         throw new Error("Reviewer changed candidate");
-      write({ ...record, revision, validation, review, state: nextState });
+      write(
+        { ...record, revision, validation, review, state: nextState },
+        completionStore,
+      );
       return { key, state: nextState, validation, review, cycle: record.cycle };
     }
     if (record.state !== "reviewed" || record.revision !== revision)
