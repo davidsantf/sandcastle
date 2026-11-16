@@ -57,6 +57,7 @@ import type { CoworkOrchestrationFactoryOptions } from "./MultiProjectCoworkFact
 const controlledHelp =
   "--agent --model --plugin-dir --max-ai-credits --max-autopilot-continues --available-tools --allow-tool --deny-tool --disable-builtin-mcps --disable-mcp-server --no-custom-instructions --no-auto-update --no-ask-user --disallow-temp-dir --sync-session";
 let nativeHelp = controlledHelp;
+let failFixtureTargetFetch = false;
 
 vi.mock("./run.js", () => ({ run: vi.fn() }));
 vi.mock("node:child_process", async (original) => {
@@ -73,18 +74,29 @@ vi.mock("node:child_process", async (original) => {
         command === "git" &&
         args.includes("fetch") &&
         args.includes("https://github.com/fixture/api.git")
-      )
-        callback(null, "", "");
-      else actual.execFile(command, args, options, callback);
+      ) {
+        if (failFixtureTargetFetch) {
+          failFixtureTargetFetch = false;
+          callback(
+            Object.assign(new Error("Injected preparation failure"), {
+              code: 1,
+            }),
+            "",
+            "",
+          );
+        } else callback(null, "", "");
+      } else actual.execFile(command, args, options, callback);
     }),
   };
 });
 const fixtures: { directory: string; store: OrchestrationWorkspaceStore }[] =
   [];
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   vi.mocked(run).mockReset();
   nativeHelp = controlledHelp;
+  failFixtureTargetFetch = false;
   for (const f of fixtures.splice(0)) {
     f.store.close();
     fs.rmSync(f.directory, { recursive: true, force: true });
@@ -662,6 +674,8 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
     "worker-lost-push",
     "worker-conflict",
     "worker-ready",
+    "worker-preparation",
+    "worker-preparation-admitted",
   ] as const)(
     "admits actual published lifecycle feedback without a second cycle or ambiguous replay: %s (injected transport)",
     async (mode) => {
@@ -749,7 +763,16 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
             path.join(f.repositoryRoot, "target-only.txt"),
             "unchanged imported target content\n",
           );
-          git(f.repositoryRoot, "add", ".");
+          const nested = path.join(
+            f.repositoryRoot,
+            `target-${"x".repeat(160)}`,
+          );
+          fs.mkdirSync(nested);
+          fs.writeFileSync(
+            path.join(nested, "entry.txt"),
+            "long-path target content\n",
+          );
+          git(f.repositoryRoot, "-c", "core.longpaths=true", "add", ".");
           git(
             f.repositoryRoot,
             "-c",
@@ -785,7 +808,9 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
                 merged: false,
                 draft: mode !== "worker-ready",
                 mergeable:
-                  mode === "worker-conflict" && currentHead === head
+                  (mode === "worker-conflict" ||
+                    mode.startsWith("worker-preparation")) &&
+                  currentHead === head
                     ? false
                     : true,
                 head: {
@@ -798,6 +823,26 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
             : { state: "open", labels: [] },
         );
         if (mode.startsWith("worker")) {
+          if (mode === "worker-conflict") {
+            expect(
+              path.join(
+                f.repositoryRoot,
+                ".sandcastle",
+                "worktrees",
+                binding.task.branch.replaceAll("/", "-"),
+                `target-${"x".repeat(160)}`,
+                "entry.txt",
+              ).length,
+            ).toBeGreaterThan(260);
+            vi.stubEnv("GIT_CONFIG_COUNT", "1");
+            vi.stubEnv("GIT_CONFIG_KEY_0", "core.longpaths");
+            vi.stubEnv("GIT_CONFIG_VALUE_0", "false");
+          }
+          if (mode.startsWith("worker-preparation"))
+            vi.spyOn(
+              githubAccount,
+              "createGithubAccountEnvironment",
+            ).mockReturnValue(async () => ({}));
           vi.spyOn(
             nativeUsage,
             "createCopilotUsageCollector",
@@ -930,6 +975,88 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
             },
           });
           let outcome: Awaited<ReturnType<typeof tick>> | undefined;
+          if (mode.startsWith("worker-preparation")) {
+            failFixtureTargetFetch = true;
+            await expect(
+              runLocalOrchestrationPass({
+                configuration: config,
+                store: f.store,
+                tick: async (context) => {
+                  await tick({ ...context, journalPath: f.filename });
+                },
+              }),
+            ).resolves.toMatchObject({ state: "blocked", passes: 0 });
+            const cursor = f.store.read(
+              prWorkerKey(config.id, lifecycle.proposalId),
+            );
+            const operationId = z
+              .object({ operationId: z.string() })
+              .parse(cursor.value).operationId;
+            expect(
+              issueLimitsRecordSchema
+                .parse(f.store.read(limitsKey).value)
+                .invocations.map((v) => v.stage),
+            ).toEqual(["plan"]);
+            if (mode === "worker-preparation-admitted") {
+              const invocation = `pr-fix-${operationId}`;
+              const launchKey = `local-execution/${digest([config.id, invocation])}`;
+              expect(
+                f.store.compareAndSwap(
+                  launchKey,
+                  0,
+                  { outcome: "unknown" },
+                  {
+                    kind: "fixture-uncertain-admission",
+                    at: new Date().toISOString(),
+                  },
+                ),
+              ).toBe(true);
+              await expect(
+                runWorkspacePrFollowup(
+                  f.filename,
+                  {
+                    action: "rearm-preparation",
+                    proposalId: lifecycle.proposalId,
+                    operationId,
+                    reason:
+                      "An uncertain fix must never receive another execution window.",
+                  },
+                  { github },
+                ),
+              ).rejects.toThrow("could have been admitted");
+              expect(f.store.read(launchKey).version).toBe(1);
+              return;
+            }
+            await expect(
+              runWorkspacePrFollowup(
+                f.filename,
+                {
+                  action: "rearm-preparation",
+                  proposalId: lifecycle.proposalId,
+                  operationId,
+                  reason:
+                    "Fixture verified failed host fetch; no fix admission or local changes.",
+                },
+                { github },
+              ),
+            ).resolves.toMatchObject({
+              state: "planned",
+              recoveredUnadmittedPreparation: true,
+              cycle: 3,
+            });
+            await expect(
+              runWorkspacePrFollowup(
+                f.filename,
+                {
+                  action: "rearm-preparation",
+                  proposalId: lifecycle.proposalId,
+                  operationId,
+                  reason: "Must not replay a recovered reservation",
+                },
+                { github },
+              ),
+            ).rejects.toThrow("exact reserved fix");
+          }
           if (mode === "worker-lost-push") {
             await expect(
               runLocalOrchestrationPass({

@@ -66,8 +66,11 @@ export function capturedNativeThreadIds(handoff: Record<string, unknown>) {
   };
   walk(feedback.newComments);
   walk(feedback.editedComments);
-  if (typeof handoff.nativeText === "string")
-    for (const match of handoff.nativeText.matchAll(
+  walk(feedback.actionableThreads);
+  const text =
+    typeof handoff.text === "string" ? handoff.text : handoff.nativeText;
+  if (typeof text === "string")
+    for (const match of text.matchAll(
       /Thread(?: ID)?:\s*`?((?:PRRT|IC|PRR)_[A-Za-z0-9_-]+)/g,
     ))
       add(match[1]);

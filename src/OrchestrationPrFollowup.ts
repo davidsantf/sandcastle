@@ -49,6 +49,8 @@ const sha = z.string().regex(/^[a-f0-9]{40}([a-f0-9]{24})?$/);
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const id = z.string().uuid();
 const common = { proposalId: hash, operationId: id };
+const gitOptions =
+  process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
 const inputSchema = z.discriminatedUnion("action", [
   z.strictObject({
     ...common,
@@ -62,6 +64,11 @@ const inputSchema = z.discriminatedUnion("action", [
   z.strictObject({ ...common, action: z.literal("review"), revision: sha }),
   z.strictObject({ ...common, action: z.literal("plan") }),
   z.strictObject({ ...common, action: z.literal("fix") }),
+  z.strictObject({
+    ...common,
+    action: z.literal("rearm-preparation"),
+    reason: z.string().trim().min(1).max(2000),
+  }),
   z.strictObject({ ...common, action: z.literal("push"), revision: sha }),
   z.strictObject({
     ...common,
@@ -86,6 +93,10 @@ export const prFollowupRecordSchema = z.object({
   nativePlan: z.unknown().optional(),
   fix: z.unknown().optional(),
   phaseRequests: z.record(z.string(), z.unknown()).optional(),
+  preparationRecoveries: z.array(z.unknown()).max(1).optional(),
+  preparationFailure: z
+    .object({ step: z.string(), code: z.string() })
+    .optional(),
   state: z.enum([
     "reserved",
     "plan-reserved",
@@ -280,12 +291,16 @@ export async function runWorkspacePrFollowup(
     let expectedDraft: boolean | undefined;
     const git = async (...args: string[]) =>
       (
-        await execute("git", ["-C", project.repositoryRoot, ...args], {
-          signal,
-          timeout: 60000,
-          maxBuffer: 1024 * 1024,
-          windowsHide: true,
-        })
+        await execute(
+          "git",
+          [...gitOptions, "-C", project.repositoryRoot, ...args],
+          {
+            signal,
+            timeout: 60000,
+            maxBuffer: 1024 * 1024,
+            windowsHide: true,
+          },
+        )
       ).stdout.trim();
     const assertGuards = () => {
       signal.throwIfAborted();
@@ -453,6 +468,110 @@ export async function runWorkspacePrFollowup(
     expectedDraft = record.draft ?? rule.draft;
     if (record.configurationDigest !== digest(config))
       throw new Error("Follow-up policy changed");
+    if (command.action === "rearm-preparation") {
+      if (
+        options.context ||
+        record.state !== "fix-reserved" ||
+        record.preparationRecoveries?.length
+      )
+        throw new Error(
+          "One stopped-service preparation recovery requires the exact reserved fix",
+        );
+      const phase = z
+        .object({
+          request: z.object({ invocation: z.string() }),
+          deadline: z.number(),
+        })
+        .parse(record.phaseRequests?.fix);
+      const launchKey = `local-execution/${digest([config.id, phase.request.invocation])}`;
+      const launch = guarded.read(launchKey);
+      const accounting = guarded.read(limits.key);
+      if (
+        accounting.value === null ||
+        launch.version !== 0 ||
+        launch.value !== null ||
+        limits
+          .status()
+          ?.invocations.some(
+            (entry) => entry.invocation === phase.request.invocation,
+          )
+      )
+        throw new Error(
+          "Fix could have been admitted; preparation recovery refused",
+        );
+      if (
+        (await git("rev-parse", `refs/heads/${task.branch}`)) !==
+        (record.localHead ?? record.expectedHead)
+      )
+        throw new Error(
+          "Local repair head changed; preparation recovery refused",
+        );
+      const tree = path.join(
+        project.repositoryRoot,
+        ".sandcastle",
+        "worktrees",
+        task.branch.replaceAll("/", "-"),
+      );
+      if (existsSync(tree)) {
+        const status = await execute(
+          "git",
+          [...gitOptions, "-C", tree, "status", "--porcelain"],
+          { signal, windowsHide: true },
+        );
+        const mergePath = (
+          await execute(
+            "git",
+            [
+              ...gitOptions,
+              "-C",
+              tree,
+              "rev-parse",
+              "--git-path",
+              "MERGE_HEAD",
+            ],
+            { signal, windowsHide: true },
+          )
+        ).stdout.trim();
+        if (status.stdout.trim() || existsSync(path.resolve(tree, mergePath)))
+          throw new Error(
+            "Local preparation/implementation edits retained; automatic rearm refused",
+          );
+      }
+      for (const [guardKey, snapshot] of [
+        [launchKey, launch],
+        [limits.key, accounting],
+      ] as const)
+        guarded = guarded.withGuard({
+          key: guardKey,
+          version: snapshot.version,
+          valueDigest: digest(snapshot.value),
+        });
+      write({
+        ...record,
+        state: "planned",
+        preparationRecoveries: [
+          {
+            reason: command.reason,
+            at: new Date().toISOString(),
+            previousRecordDigest: digest(record),
+            previousRequest: record.phaseRequests?.fix,
+            completedPlanDigest: digest(record.nativePlan),
+            launch,
+            issueLedger: {
+              version: accounting.version,
+              digest: digest(accounting.value),
+            },
+            nextWindowMs: config.focus.budgets.maxRuntimeMs,
+          },
+        ],
+      });
+      return {
+        key,
+        state: "planned",
+        recoveredUnadmittedPreparation: true,
+        cycle: record.cycle,
+      };
+    }
     const setup = createOrchestrationNativeSetup(config.runtime);
     const makeWorker = (
       recordLocalChanges?: Parameters<
@@ -529,147 +648,182 @@ export async function runWorkspacePrFollowup(
       };
       write(reserved);
       let mergeCommit: Parameters<typeof makeWorker>[0];
-      let mergeNeeded = false;
-      if (stage === "fix" && record.conflict) {
-        const env =
-          await createGithubAccountEnvironment(authentication)(signal);
-        await execute(
-          "git",
-          [
-            "-C",
-            project.repositoryRoot,
-            "-c",
-            "credential.helper=",
-            "-c",
-            "credential.helper=!gh auth git-credential",
-            "fetch",
-            "--no-tags",
-            `https://github.com/${source.hub.repository}.git`,
-            record.targetRevision,
-          ],
-          { env, signal, windowsHide: true, maxBuffer: 1024 * 1024 },
-        );
-        try {
-          await git(
-            "merge-base",
-            "--is-ancestor",
-            record.targetRevision,
-            localHead,
-          );
-        } catch (error) {
-          if (error instanceof Error && "code" in error && error.code === 1)
-            mergeNeeded = true;
-          else throw error;
-        }
-      }
-      if (mergeNeeded) {
-        const tree = path.join(
-          project.repositoryRoot,
-          ".sandcastle",
-          "worktrees",
-          task.branch.replaceAll("/", "-"),
-        );
-        if (!existsSync(tree)) await git("worktree", "add", tree, task.branch);
-        const at = async (...args: string[]) =>
-          (
-            await execute("git", ["-C", tree, ...args], {
-              signal,
-              windowsHide: true,
-              maxBuffer: 1024 * 1024,
-            })
-          ).stdout.trim();
-        if (await at("status", "--porcelain"))
-          throw new Error(
-            "Unowned source edits prevent automatic target merge",
-          );
-        await currentPr();
-        try {
-          await at("merge", "--no-ff", "--no-commit", record.targetRevision);
-        } catch (error) {
-          if (!(await at("ls-files", "-u"))) throw error;
-        }
-        const conflicts = (await at("diff", "--name-only", "--diff-filter=U"))
-          .split(/\r?\n/)
-          .filter(Boolean);
-        if (
-          !conflicts.length ||
-          conflicts.some(
-            (file) =>
-              !task.scopes.some(
-                (scope) => file === scope || file.startsWith(`${scope}/`),
-              ),
-          )
-        )
-          throw new Error(
-            "Reported target conflict changed or exceeds approved scopes; retain merge for reconciliation",
-          );
-        const excluded = task.scopes.map(
-          (scope) => `:(exclude,literal)${scope}`,
-        );
-        const assertImportedTarget = async () => {
-          if (
-            (await at("rev-parse", "HEAD")) !== localHead ||
-            (await at("rev-parse", "MERGE_HEAD")) !== record.targetRevision ||
-            (await at(
-              "diff",
-              "--cached",
-              "--name-only",
-              record.targetRevision,
-              "--",
-              ".",
-              ...excluded,
-            )) ||
-            (await at("diff", "--name-only", "--", ".", ...excluded)) ||
-            (await at("ls-files", "--others", "--exclude-standard"))
-              .split(/\r?\n/)
-              .filter(Boolean)
-              .some(
-                (file) =>
-                  !task.scopes.some(
-                    (scope) => file === scope || file.startsWith(`${scope}/`),
-                  ),
-              )
-          )
-            throw new Error(
-              "Target merge provenance or out-of-scope files changed",
-            );
-        };
-        await assertImportedTarget();
-        mergeCommit = async (resultRoot) => {
-          if (
-            path.resolve(resultRoot).toLowerCase() !==
-            path.resolve(tree).toLowerCase()
-          )
-            throw new Error("Native fix returned an unrelated merge worktree");
-          await assertImportedTarget();
+      let preparationStep = "target-ancestry";
+      try {
+        let mergeNeeded = false;
+        if (stage === "fix" && record.conflict) {
+          preparationStep = "fetch-target";
+          const env =
+            await createGithubAccountEnvironment(authentication)(signal);
           await execute(
             "git",
             [
-              "--literal-pathspecs",
+              ...gitOptions,
               "-C",
-              tree,
-              "add",
-              "--all",
-              "--",
-              ...task.scopes,
+              project.repositoryRoot,
+              "-c",
+              "credential.helper=",
+              "-c",
+              "credential.helper=!gh auth git-credential",
+              "fetch",
+              "--no-tags",
+              `https://github.com/${source.hub.repository}.git`,
+              record.targetRevision,
             ],
-            { signal, windowsHide: true, maxBuffer: 1024 * 1024 },
+            { env, signal, windowsHide: true, maxBuffer: 1024 * 1024 },
           );
-          if (await at("ls-files", "-u"))
-            throw new Error("Worker left unresolved merge entries");
-          await at("diff", "--cached", "--check");
-          await at(
-            "-c",
-            "user.name=Sandcastle",
-            "-c",
-            "user.email=sandcastle@localhost",
-            "commit",
-            "-m",
-            `Merge ${rule.targetBranch} to resolve reported PR conflicts`,
-            "-m",
-            "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
+          preparationStep = "target-ancestry";
+          try {
+            await git(
+              "merge-base",
+              "--is-ancestor",
+              record.targetRevision,
+              localHead,
+            );
+          } catch (error) {
+            if (error instanceof Error && "code" in error && error.code === 1)
+              mergeNeeded = true;
+            else throw error;
+          }
+        }
+        if (mergeNeeded) {
+          preparationStep = "create-worktree";
+          const tree = path.join(
+            project.repositoryRoot,
+            ".sandcastle",
+            "worktrees",
+            task.branch.replaceAll("/", "-"),
           );
-        };
+          if (!existsSync(tree))
+            await git("worktree", "add", tree, task.branch);
+          const at = async (...args: string[]) =>
+            (
+              await execute("git", [...gitOptions, "-C", tree, ...args], {
+                signal,
+                windowsHide: true,
+                maxBuffer: 1024 * 1024,
+              })
+            ).stdout.trim();
+          if (await at("status", "--porcelain"))
+            throw new Error(
+              "Unowned source edits prevent automatic target merge",
+            );
+          await currentPr();
+          preparationStep = "prepare-target-merge";
+          try {
+            await at(
+              "-c",
+              "user.name=Sandcastle",
+              "-c",
+              "user.email=sandcastle@localhost",
+              "merge",
+              "--no-ff",
+              "--no-commit",
+              record.targetRevision,
+            );
+          } catch (error) {
+            if (!(await at("ls-files", "-u"))) throw error;
+          }
+          const conflicts = (await at("diff", "--name-only", "--diff-filter=U"))
+            .split(/\r?\n/)
+            .filter(Boolean);
+          if (
+            !conflicts.length ||
+            conflicts.some(
+              (file) =>
+                !task.scopes.some(
+                  (scope) => file === scope || file.startsWith(`${scope}/`),
+                ),
+            )
+          )
+            throw new Error(
+              "Reported target conflict changed or exceeds approved scopes; retain merge for reconciliation",
+            );
+          const excluded = task.scopes.map(
+            (scope) => `:(exclude,literal)${scope}`,
+          );
+          const assertImportedTarget = async () => {
+            if (
+              (await at("rev-parse", "HEAD")) !== localHead ||
+              (await at("rev-parse", "MERGE_HEAD")) !== record.targetRevision ||
+              (await at(
+                "diff",
+                "--cached",
+                "--name-only",
+                record.targetRevision,
+                "--",
+                ".",
+                ...excluded,
+              )) ||
+              (await at("diff", "--name-only", "--", ".", ...excluded)) ||
+              (await at("ls-files", "--others", "--exclude-standard"))
+                .split(/\r?\n/)
+                .filter(Boolean)
+                .some(
+                  (file) =>
+                    !task.scopes.some(
+                      (scope) => file === scope || file.startsWith(`${scope}/`),
+                    ),
+                )
+            )
+              throw new Error(
+                "Target merge provenance or out-of-scope files changed",
+              );
+          };
+          await assertImportedTarget();
+          mergeCommit = async (resultRoot) => {
+            if (
+              path.resolve(resultRoot).toLowerCase() !==
+              path.resolve(tree).toLowerCase()
+            )
+              throw new Error(
+                "Native fix returned an unrelated merge worktree",
+              );
+            await assertImportedTarget();
+            await execute(
+              "git",
+              [
+                "--literal-pathspecs",
+                ...gitOptions,
+                "-C",
+                tree,
+                "add",
+                "--all",
+                "--",
+                ...task.scopes,
+              ],
+              { signal, windowsHide: true, maxBuffer: 1024 * 1024 },
+            );
+            if (await at("ls-files", "-u"))
+              throw new Error("Worker left unresolved merge entries");
+            await at("diff", "--cached", "--check");
+            await at(
+              "-c",
+              "user.name=Sandcastle",
+              "-c",
+              "user.email=sandcastle@localhost",
+              "commit",
+              "-m",
+              `Merge ${rule.targetBranch} to resolve reported PR conflicts`,
+              "-m",
+              "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
+            );
+          };
+        }
+      } catch (error) {
+        write({
+          ...reserved,
+          preparationFailure: {
+            step: preparationStep,
+            code:
+              error instanceof Error && "code" in error
+                ? String(error.code)
+                : error instanceof Error
+                  ? error.name
+                  : "unknown",
+          },
+        });
+        throw error;
       }
       const receipt = await makeWorker(mergeCommit)(request, signal);
       const nextState =

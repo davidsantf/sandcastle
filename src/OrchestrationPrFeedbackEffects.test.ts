@@ -230,6 +230,21 @@ describe("worker-owned native PR feedback effects (injected provider)", () => {
       expect(capturedNativeThreadIds(f.options.handoff)).toEqual([
         "PRRT_original",
       ]);
+      const complete = decodeNativePrObservation(
+        JSON.stringify({
+          schemaVersion: 1,
+          outcome: "handed_off",
+          text: "Thread ID: `PRRT_original`\nThread ID: `PRRT_unchanged`",
+          feedback: {
+            snapshotToken: "opaque-token",
+            changedThreadIds: ["PRRT_original"],
+          },
+        }),
+      );
+      expect(capturedNativeThreadIds(complete)).toEqual([
+        "PRRT_original",
+        "PRRT_unchanged",
+      ]);
       const native = decodeNativePrObservation(
         'Readable native handoff\n{"schemaVersion":1,"outcome":"handed_off","feedback":{"snapshotToken":"opaque-token"}}',
       );

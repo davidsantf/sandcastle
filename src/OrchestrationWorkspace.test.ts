@@ -336,6 +336,37 @@ describe("versioned orchestration workspace", () => {
     expect(f.store.events().length).toBe(before + 1);
     expect(f.store.read("work:one").value).toEqual({ state: "reserved" });
   });
+  it("atomically guards never-admitted absence and rejects later admission or tombstones", () => {
+    const f = setup();
+    const event = {
+      kind: "fixture-absence-proof",
+      at: new Date().toISOString(),
+    };
+    const guarded = f.store.withGuard({
+      key: "local:fix",
+      version: 0,
+      valueDigest: digest(null),
+    });
+    expect(
+      guarded.compareAndSwap("work:rearmed", 0, { state: "planned" }, event),
+    ).toBe(true);
+    f.store.compareAndSwap("local:fix", 0, { state: "admitted" }, event);
+    expect(() => guarded.compareAndSwap("work:other", 0, {}, event)).toThrow(
+      "stale",
+    );
+    f.store.compareAndSwap("local:fix", 1, null, event);
+    expect(() => guarded.compareAndSwap("work:other", 0, {}, event)).toThrow(
+      "stale",
+    );
+    expect(f.store.read("work:other").version).toBe(0);
+    expect(() =>
+      f.store.withGuard({
+        key: "local:fix",
+        version: 0,
+        valueDigest: digest({}),
+      }),
+    ).toThrow("invalid ownership");
+  });
   it("rejects malformed/unbounded records before durable mutation", () => {
     const f = setup(),
       event = { kind: "test", at: new Date().toISOString() };

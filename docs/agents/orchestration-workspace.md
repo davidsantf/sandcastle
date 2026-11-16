@@ -99,6 +99,15 @@ watcher beside the worker:
 3. Call `{"action":"push","proposalId":"...","operationId":"...","revision":"<same reviewed SHA>"}`. The command checks exact branch, target, original ancestry, approved scopes and a separate clean review before an ordinary fast-forward push and remote readback. Thread-bound work also invokes the installed Agency native read-only snapshot comparison with the exact captured token/account; conflicts or an unavailable checker stop publication. This does not start a second watch. A target move is not permission to merge again.
 4. Resume the same native finish-pr owner. Persist the actual returned result using `{"action":"acknowledge","proposalId":"...","operationId":"...","receipt":{}}`. For thread-bound work, include the exact original acknowledgment as `acknowledgment` and the native receipt confirming its committed token. Conflict-only handoffs have no token: record the actual resumed observation without inventing one.
 
+If host preparation fails before fix admission, a stopped/released operator can
+call `{"action":"rearm-preparation","proposalId":"...","operationId":"...","reason":"<verified recovery evidence>"}` once. It requires an unchanged local head,
+no dirty worktree or pending merge, no fix execution history (including
+tombstones), and no fix accounting admission. Atomic absence/ledger guards
+reject racing admissions. The completed plan, old request/deadline and recovery
+audit remain; the worker continues the same operation/cycle with one new bounded
+fix window. Admitted or ambiguous work cannot be rearmed. Preparation errors
+persist their step and error code without storing credential-bearing output.
+
 These are trusted-local observations, not backend attestations. No command marks
 the PR ready, merges it, enables auto-merge, relaxes remote checks, or grants final
 proof. A saved observation is not a live watcher. Review-reserved outcomes never
