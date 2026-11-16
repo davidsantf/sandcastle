@@ -45,6 +45,8 @@ import {
   type WorkspaceFocus,
 } from "./OrchestrationWorkspaceContract.js";
 import type { CopilotExecutionControls } from "./CopilotExecutionControls.js";
+import { publishReviewedWorkspaceImplementation } from "./OrchestrationReviewedPublication.js";
+import type { CoworkOrchestrationFactoryOptions } from "./MultiProjectCoworkFactory.js";
 
 const controlledHelp =
   "--agent --model --plugin-dir --max-ai-credits --max-autopilot-continues --available-tools --allow-tool --deny-tool --disable-builtin-mcps --disable-mcp-server --no-custom-instructions --no-auto-update --no-ask-user --disallow-temp-dir --sync-session";
@@ -413,6 +415,7 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
     repair = false,
     publicationOnly = false,
     failure?: "validation" | "review",
+    reviewBeforePublication = false,
   ) {
     const f = await fixture(provider, "execute", true, controls);
     const implementation = vi.mocked(run).getMockImplementation()!;
@@ -516,6 +519,9 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
         })),
         runtime: {
           ...current.runtime,
+          ...(reviewBeforePublication
+            ? { reviewLoop: { maxIterations: 10 } }
+            : {}),
           localValidation: [check],
           ...(missing === "target"
             ? {}
@@ -709,6 +715,163 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
     expect(f.lifecycleHost.publisher).not.toHaveBeenCalled();
     expect(f.publisher.create).not.toHaveBeenCalled();
   });
+  it.each([
+    "publish",
+    "drift",
+    "review",
+    "source",
+    "concurrent",
+    "unknown",
+    "no-opt-in",
+    "head",
+  ] as const)(
+    "hands off retained clean review to explicit revisioned publication authority: %s",
+    async (mode) => {
+      const f = await publicationFixture(
+        "github",
+        "grant",
+        false,
+        false,
+        undefined,
+        true,
+      );
+      const held = await f.pass(f.configuration);
+      const lifecycle = held.result!.lifecycles[0]!;
+      const state = lifecycle.tasks[0]!;
+      expect(state.status).toBe("needs-input");
+      const record = nativeReview.readNativeReviewRecord(
+        f.store,
+        nativeReview.nativeReviewKey(f.configuration.id, "assigned/api/1"),
+      )!;
+      const validation = state.localValidation!;
+      const config = updateWorkspaceConfiguration(
+        f.store,
+        f.configuration.revision,
+        (current) => ({
+          ...current,
+          focus: {
+            ...current.focus,
+            permissions: [
+              ...current.focus.permissions,
+              { projectId: "api", action: "publish-pr" as const },
+            ],
+          },
+          ...(mode === "drift"
+            ? { pollIntervalMs: current.pollIntervalMs + 1 }
+            : {}),
+          runtime: {
+            ...current.runtime,
+            changeRequests: [
+              {
+                sourceId: "assigned",
+                targetBranch: "main",
+                draft: true,
+                ...(mode === "no-opt-in"
+                  ? {}
+                  : {
+                      publicationReadiness: "trusted-local-reviewed" as const,
+                    }),
+              },
+            ],
+          },
+        }),
+      );
+      const approval = {
+        proposalId: lifecycle.proposalId,
+        configurationRevision: config.revision,
+        previousConfiguration: f.configuration,
+        revision: record.revision,
+        reviewDigest: mode === "review" ? "0".repeat(64) : digest(record),
+        validationDigest: digest(validation),
+        reason:
+          "Fixture explicit publication-only authority, not backend attestation.",
+      };
+      if (mode === "source") f.raw.body += " source drift";
+      if (mode === "head") {
+        fs.writeFileSync(
+          path.join(f.repositoryRoot, "src", "value.txt"),
+          "unreviewed\n",
+        );
+        git(f.repositoryRoot, "add", ".");
+        git(
+          f.repositoryRoot,
+          "-c",
+          "user.name=Fixture",
+          "-c",
+          "user.email=fixture@example.invalid",
+          "commit",
+          "-m",
+          "unreviewed drift",
+        );
+      }
+      const publisher = {
+        ...f.publisher,
+        create: vi.fn<
+          CoworkOrchestrationFactoryOptions["changeRequests"]["create"]
+        >((request, intent) => f.publisher.create(request, intent)),
+      };
+      if (mode === "concurrent") {
+        publisher.create.mockImplementation(
+          async (request, intent, _signal, beforeEffect) => {
+            updateWorkspaceConfiguration(
+              f.store,
+              config.revision,
+              (current) => ({
+                ...current,
+                pollIntervalMs: current.pollIntervalMs + 1,
+              }),
+            );
+            await beforeEffect!();
+            return f.publisher.create(request, intent);
+          },
+        );
+      }
+      if (mode === "unknown")
+        publisher.create.mockResolvedValue({
+          state: "unknown",
+          evidence: "Fixture response lost after possible publication",
+        });
+      const invoke = () =>
+        publishReviewedWorkspaceImplementation(f.filename, approval, {
+          publisher,
+          discoveryTransport: async () => ({ status: 200, body: f.raw }),
+        });
+      const callsBefore = vi.mocked(run).mock.calls.length;
+      if (["drift", "review", "source", "no-opt-in", "head"].includes(mode)) {
+        await expect(invoke()).rejects.toThrow();
+        expect(f.publisher.create).not.toHaveBeenCalled();
+      } else if (mode === "publish") {
+        expect(await invoke()).toMatchObject({
+          state: "registered",
+          pullRequest: 91,
+          finished: false,
+          backendAttested: false,
+        });
+        const journal = new MultiProjectJournal(f.filename);
+        try {
+          expect(journal.states(lifecycle.runId)[0]).toMatchObject({
+            status: "needs-input",
+            stage: "implement",
+            pullRequest: 91,
+          });
+        } finally {
+          journal.close();
+        }
+        await expect(invoke()).resolves.toMatchObject({
+          state: "registered",
+          pullRequest: 91,
+        });
+        expect(publisher.create).toHaveBeenCalledOnce();
+      } else {
+        expect(await invoke()).toMatchObject({ state: "unknown" });
+        if (mode === "unknown") {
+          expect(await invoke()).toMatchObject({ state: "unknown" });
+          expect(publisher.create).toHaveBeenCalledOnce();
+        }
+      }
+      expect(vi.mocked(run).mock.calls.length).toBe(callsBefore);
+    },
+  );
   it.each([undefined, "grant", "account", "target"] as const)(
     "keeps the stock path closed without publication-only opt-in or exact %s grant",
     async (missing) => {

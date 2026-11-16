@@ -11,6 +11,33 @@ configuration or generated prompts. This command does not log in or install tool
 
 ## Onboarding
 
+### Publishing a retained reviewed implementation
+
+`workspace publish-reviewed --database <absolute-db> --file <authority.json>`
+handles the explicit publication-only handoff after a reviewed implementation
+stopped for missing publication policy. Stop/release the service first. Apply
+one supported configuration revision adding only the exact project's
+`publish-pr` grant and source's `runtime.changeRequests` target/draft and
+`publicationReadiness: "trusted-local-reviewed"` rule. This is explicit host
+authorization, not an unattended policy escalation.
+
+The trusted local authority JSON contains `proposalId`, current
+`configurationRevision`, the complete canonical `previousConfiguration`,
+exact candidate `revision`, parsed native `reviewDigest` and `validationDigest`,
+and a nonempty authorization `reason`. Digests use the repository's SHA256 JSON
+digest. The command verifies historical configuration provenance and permits no
+execution/source/scope/accounting change. Existing plan approval remains bound
+to its original configuration; the new authority record grants only publication
+of the exact reviewed candidate, never new model execution.
+
+The host rechecks original approval, source, clean exact head, separate review and
+completed execution, then reruns registered acceptance under current policy.
+It uses the stock lease-fenced registrar and concrete identity-bound publisher
+for create-only branch publication, linked PR creation and remote readback.
+Unknown publication is never replayed; a completed receipt can only be reread
+and reattested. The retained task stays held for independent final proof and
+remote checks. Trusted-local publication is not backend-attested or finished.
+
 ```powershell
 sandcastle orchestrate workspace init --database C:\work\orchestration.sqlite --id my-work
 sandcastle orchestrate workspace add --database C:\work\orchestration.sqlite --id api --repository-root C:\work\api --github my-org/api --mode integrated

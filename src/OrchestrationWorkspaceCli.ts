@@ -52,6 +52,7 @@ import {
   resetHistoricalIssueCycles,
 } from "./OrchestrationIssueHistory.js";
 import { retainInterruptedWorkspaceImplementation } from "./OrchestrationImplementationRetention.js";
+import { publishReviewedWorkspaceImplementation } from "./OrchestrationReviewedPublication.js";
 
 const database = Options.text("database").pipe(
   Options.withDescription(
@@ -560,6 +561,20 @@ export const orchestrationWorkspaceCommand = Command.make("workspace").pipe(
     reconcileUsage,
     resetHistoricalCycles,
     retainImplementation,
+    Command.make("publish-reviewed", { database, file }, (args) =>
+      Effect.tryPromise(async () => {
+        console.log(
+          JSON.stringify(
+            await publishReviewedWorkspaceImplementation(
+              path.resolve(args.database),
+              readJson(args.file),
+            ),
+            null,
+            2,
+          ),
+        );
+      }),
+    ),
     ...createWorkspaceServiceCommands(runWorkspaceNativeTick),
   ]),
 );

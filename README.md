@@ -161,6 +161,13 @@ when the fenced stock host proves no issue-budget or local execution admission,
 and retains its completed subordinate plan. Admitted or ambiguous work never
 extends automatically; the original implementation and plan are not replayed.
 
+`orchestrate workspace publish-reviewed --database <db> --file <authority.json>`
+explicitly publishes an already accepted, separately reviewed local candidate
+after a publication-only configuration revision. It reruns host acceptance and
+requires exact current authority and preserved review digests; it does not
+replay implementation, reclassify local review as backend attestation, or finish
+the task. See the [workspace guide](docs/agents/orchestration-workspace.md).
+
 Optional revisioned `runtime.issueLimits` adds cumulative **per-issue** AI-credit
 accounting and a ten-cycle plan/implement/review limit across proposal and
 configuration changes. The allowance is ten percent of verified account evidence,
