@@ -123,7 +123,7 @@ export async function publishReviewedWorkspaceImplementation(
       ),
       rule,
     ];
-    if (digest(config) !== digest(expected))
+    if (digest(config) !== digest(workspaceConfigurationSchema.parse(expected)))
       throw new Error(
         "Publication handoff cannot change execution, source, scope, accounting or other policy",
       );

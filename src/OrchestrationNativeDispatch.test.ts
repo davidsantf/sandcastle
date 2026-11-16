@@ -717,6 +717,7 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
   });
   it.each([
     "publish",
+    "publish-no-target",
     "drift",
     "review",
     "source",
@@ -729,7 +730,7 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
     async (mode) => {
       const f = await publicationFixture(
         "github",
-        "grant",
+        mode === "publish-no-target" ? "target" : "grant",
         false,
         false,
         undefined,
@@ -753,7 +754,11 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
             ...current.focus,
             permissions: [
               ...current.focus.permissions,
-              { projectId: "api", action: "publish-pr" as const },
+              ...(current.focus.permissions.some(
+                (entry) => entry.action === "publish-pr",
+              )
+                ? []
+                : [{ projectId: "api", action: "publish-pr" as const }]),
             ],
           },
           ...(mode === "drift"
@@ -840,7 +845,7 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
       if (["drift", "review", "source", "no-opt-in", "head"].includes(mode)) {
         await expect(invoke()).rejects.toThrow();
         expect(f.publisher.create).not.toHaveBeenCalled();
-      } else if (mode === "publish") {
+      } else if (mode === "publish" || mode === "publish-no-target") {
         expect(await invoke()).toMatchObject({
           state: "registered",
           pullRequest: 91,
