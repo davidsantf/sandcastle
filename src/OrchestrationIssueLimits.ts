@@ -92,8 +92,15 @@ export const issueLimitsRecordSchema = z
           branch: z.string().min(1),
           cycle: z.number().int().min(1).max(10),
           allowanceCredits: z.number().int().min(30).optional(),
-          state: z.enum(["reserved", "settled"]),
+          state: z.enum(["reserved", "settled", "quarantined"]),
           usage: issueUsageSchema.optional(),
+          quarantine: z
+            .strictObject({
+              evidenceDigest: z.string().regex(/^[a-f0-9]{64}$/),
+              reason: z.string().trim().min(1).max(2000),
+              at: z.iso.datetime(),
+            })
+            .optional(),
         }),
       )
       .max(1000),
@@ -105,7 +112,14 @@ export const issueLimitsRecordSchema = z
           record.historicalCycles) &&
       (record.creditEnforcement === "none" ||
         (record.allowanceDigest !== undefined &&
-          record.limitNanoAiu !== undefined)),
+          record.limitNanoAiu !== undefined)) &&
+      record.invocations.every(
+        (entry) =>
+          entry.state !== "quarantined" ||
+          (entry.stage === "plan" &&
+            entry.usage?.state === "unknown" &&
+            !!entry.quarantine),
+      ),
     "Credit-enforced records require the exact verified allowance and limit",
   );
 export type IssueLimitsRecord = z.infer<typeof issueLimitsRecordSchema>;
@@ -127,6 +141,9 @@ export function summarizeIssueLimits(record: IssueLimitsRecord) {
       invocation.usage.totalNanoAiu !== undefined
     )
       knownSpentNanoAiu += invocation.usage.totalNanoAiu;
+    else if (invocation.state === "quarantined")
+      diagnostic ||=
+        "Quarantined read-only plan usage remains unknown; this is only a known subtotal";
     else
       diagnostic ||=
         "Issue invocation usage is unknown or still reserved; no further inference";
@@ -199,12 +216,69 @@ export function createIssueLimits(options: {
   };
   const spent = (record: IssueLimitsRecord) => {
     const summary = summarizeIssueLimits(record);
-    if (summary.spentNanoAiu === undefined) throw new Error(summary.diagnostic);
+    if (summary.spentNanoAiu === undefined) {
+      if (
+        policy.creditEnforcement === "none" &&
+        record.historicalUsageKnown &&
+        record.invocations.every(
+          (entry) =>
+            (entry.state === "settled" && entry.usage?.state === "complete") ||
+            (entry.state === "quarantined" &&
+              entry.stage === "plan" &&
+              entry.usage?.state === "unknown" &&
+              !!entry.quarantine),
+        )
+      )
+        return summary.knownSpentNanoAiu;
+      throw new Error(summary.diagnostic);
+    }
     return summary.spentNanoAiu;
   };
   return {
     key,
     status: () => load().record,
+    quarantineInterruptedPlan(
+      request: unknown,
+      evidence: { evidenceDigest: string; reason: string; usage: IssueUsage },
+    ) {
+      const binding = z
+        .object({ stage: z.string(), invocation: z.string().min(1) })
+        .parse(request);
+      if (policy.creditEnforcement !== "none" || binding.stage !== "plan")
+        throw new Error(
+          "Only an uncapped interrupted read-only plan can be quarantined",
+        );
+      const usage = issueUsageSchema.parse(evidence.usage);
+      if (usage.state !== "unknown" || usage.totalNanoAiu !== undefined)
+        throw new Error(
+          "Quarantine must preserve unknown billing, never synthetic zero",
+        );
+      const { version, record } = load();
+      const entry = record?.invocations.find(
+        (v) => v.invocation === binding.invocation,
+      );
+      if (!record || !entry || entry.requestDigest !== digest(request))
+        throw new Error("Quarantine requires the exact reserved request");
+      if (entry.state === "quarantined") {
+        if (
+          entry.quarantine?.evidenceDigest !== evidence.evidenceDigest ||
+          entry.quarantine.reason !== evidence.reason ||
+          digest(entry.usage) !== digest(usage)
+        )
+          throw new Error("Quarantine evidence changed");
+        return;
+      }
+      if (entry.state !== "reserved")
+        throw new Error("Completed accounting cannot be quarantined");
+      entry.state = "quarantined";
+      entry.usage = usage;
+      entry.quarantine = {
+        evidenceDigest: evidence.evidenceDigest,
+        reason: evidence.reason,
+        at: new Date().toISOString(),
+      };
+      write(version, record, "issue-interrupted-plan-quarantined");
+    },
     /** Host work such as conflict resolution consumes the same issue cycles, not fake model usage. */
     reserveFollowupCycle(operation: string, branch: string) {
       if (!operation.trim() || !branch.trim())
@@ -361,6 +435,10 @@ export function createIssueLimits(options: {
       );
       if (!record || !entry || entry.requestDigest !== digest(request))
         throw new Error("Issue usage lacks the exact reserved request");
+      if (entry.state === "quarantined")
+        throw new Error(
+          "Quarantined invocation is non-replayable; explicit billing reconciliation required",
+        );
       if (entry.state === "settled") {
         if (digest(entry.usage) !== digest(usage))
           throw new Error("Issue usage evidence changed");

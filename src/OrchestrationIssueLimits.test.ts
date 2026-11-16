@@ -76,6 +76,93 @@ describe("durable cumulative issue limits", () => {
     acceptResponseOvershoot: false,
     maxCycles: 10,
   };
+  it("preserves quarantined read-only usage as unknown across restart while allowing a new uncapped cycle, never replay", () => {
+    const { options, limits } = setup({ policy: cycleOnly });
+    const interrupted = request();
+    limits.reserve(interrupted);
+    const evidence = {
+      evidenceDigest: digest("host-verified interrupted read-only session"),
+      reason: "Owned process exited; no complete usage or receipt.",
+      usage: {
+        state: "unknown" as const,
+        sessionId: randomUUID(),
+        sessionDigest: digest("incomplete native session"),
+      },
+    };
+    limits.quarantineInterruptedPlan(interrupted, evidence);
+    const retained = structuredClone(limits.status()!);
+    const reopened = createIssueLimits(options);
+    reopened.quarantineInterruptedPlan(interrupted, evidence);
+    expect(reopened.status()).toEqual(retained);
+    expect(summarizeIssueLimits(retained)).toMatchObject({
+      knownSpentNanoAiu: 0,
+      spentNanoAiu: undefined,
+      cyclesUsed: 1,
+    });
+    expect(retained.invocations[0]).toMatchObject({
+      state: "quarantined",
+      usage: { state: "unknown" },
+    });
+    expect(retained.invocations[0]!.usage?.totalNanoAiu).toBeUndefined();
+    expect(() => reopened.reserve(interrupted)).toThrow("no replay");
+    expect(() => reopened.settle(interrupted, usage(0))).toThrow(
+      "non-replayable",
+    );
+    expect(() =>
+      reopened.quarantineInterruptedPlan(interrupted, {
+        ...evidence,
+        evidenceDigest: digest("changed"),
+      }),
+    ).toThrow("evidence changed");
+    expect(
+      reopened.reserveFollowupCycle(
+        "fresh-reviewed-candidate",
+        interrupted.task.branch,
+      ),
+    ).toBe(2);
+    const review = request("review", interrupted.task.branch);
+    reopened.reserve(review);
+    expect(() => createIssueLimits(options).reserve(request("plan"))).toThrow();
+    reopened.settle(review, usage(7));
+    expect(summarizeIssueLimits(reopened.status()!)).toMatchObject({
+      knownSpentNanoAiu: 7e9,
+      spentNanoAiu: undefined,
+      cyclesUsed: 2,
+    });
+    for (let n = 3; n <= 10; n++)
+      reopened.reserveFollowupCycle(`bounded-${n}`, interrupted.task.branch);
+    expect(() =>
+      reopened.reserveFollowupCycle("eleventh", interrupted.task.branch),
+    ).toThrow("cycle limit");
+  });
+  it("does not quarantine capped, mutable or synthetically zero-billed work", () => {
+    const capped = setup();
+    const plan = request();
+    capped.limits.reserve(plan);
+    const evidence = {
+      evidenceDigest: digest("proof"),
+      reason: "proof",
+      usage: { state: "unknown" as const },
+    };
+    expect(() =>
+      capped.limits.quarantineInterruptedPlan(plan, evidence),
+    ).toThrow("uncapped");
+    const { limits } = setup({ policy: cycleOnly });
+    const mutable = request("fix");
+    limits.reserve(mutable);
+    expect(() => limits.quarantineInterruptedPlan(mutable, evidence)).toThrow(
+      "read-only",
+    );
+    const fresh = setup({ policy: cycleOnly });
+    const readOnly = request();
+    fresh.limits.reserve(readOnly);
+    expect(() =>
+      fresh.limits.quarantineInterruptedPlan(readOnly, {
+        ...evidence,
+        usage: { state: "unknown", totalNanoAiu: 0 },
+      }),
+    ).toThrow("synthetic zero");
+  });
   it("charges restart-idempotent host PR repairs to the original issue cycle ledger without inventing billed sessions", () => {
     const { options, limits } = setup({ policy: cycleOnly });
     const first = request();

@@ -467,6 +467,13 @@ export async function runWorkspacePrWorker(
           }
         }
         if (record.state === "reserved") {
+          if (record.candidateReuse) {
+            await command({
+              action: "review",
+              revision: record.candidateReuse.revision,
+            });
+            continue;
+          }
           await command({ action: "plan" });
           continue;
         }

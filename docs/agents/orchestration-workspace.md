@@ -120,6 +120,25 @@ audit remain; the worker continues the same operation/cycle with one new bounded
 fix window. Admitted or ambiguous work cannot be rearmed. Preparation errors
 persist their step and error code without storing credential-bearing output.
 
+For an interrupted **read-only plan**, a stopped/released operator can use
+`{"action":"quarantine-plan","proposalId":"...","operationId":"...","sessionId":"<native UUID>","sessionDigest":"<events.jsonl SHA256>","reason":"<verified stop evidence>"}`.
+The prior local owner must be proven dead; independently verify its native children
+are stopped before recovery. Exact model/session/request/worktree binding and an
+unchanged clean candidate are required. This is available only with
+`creditEnforcement:"none"`: billing stays unknown, history and the admitted request
+remain, and the invocation cannot replay. Partial quarantine writes resume
+idempotently; no zero settlement or successful phase is invented.
+
+An explicit new `begin` can include `localHead` and `reuseCandidateFrom` (the
+previous operation UUID) to reuse its actual completed fix and passing,
+revision-bound acceptance. It requires the existing worker cursor to identify the
+closed interrupted plan and the same retained handoff/candidate. This reserves a
+**new** shared issue cycle and rearms that single worker cursor. The worker reruns
+acceptance and separate review with original merge provenance before ordinary
+same-PR publication; it does not replay the canceled plan or old implementation.
+No automatic deadline extension, cycle reset, merge or spending-policy change
+is implied.
+
 These are trusted-local observations, not backend attestations. No command marks
 the PR ready, merges it, enables auto-merge, relaxes remote checks, or grants final
 proof. A saved observation is not a live watcher. Review-reserved outcomes never

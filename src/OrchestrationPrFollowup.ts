@@ -1,5 +1,6 @@
 import { execFile, type ExecFileOptions } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import {
@@ -59,12 +60,20 @@ const inputSchema = z.discriminatedUnion("action", [
     expectedHead: sha,
     targetRevision: sha,
     localHead: sha.optional(),
+    reuseCandidateFrom: id.optional(),
     handoff: z.record(z.string(), z.unknown()),
     plan: z.string().trim().min(1).max(16000),
   }),
   z.strictObject({ ...common, action: z.literal("review"), revision: sha }),
   z.strictObject({ ...common, action: z.literal("plan") }),
   z.strictObject({ ...common, action: z.literal("fix") }),
+  z.strictObject({
+    ...common,
+    action: z.literal("quarantine-plan"),
+    sessionId: z.string().uuid(),
+    sessionDigest: hash,
+    reason: z.string().trim().min(1).max(2000),
+  }),
   z.strictObject({
     ...common,
     action: z.literal("rearm-preparation"),
@@ -98,9 +107,33 @@ export const prFollowupRecordSchema = z.object({
   preparationFailure: z
     .object({ step: z.string(), code: z.string() })
     .optional(),
+  candidateReuse: z
+    .object({
+      sourceKey: z.string(),
+      sourceDigest: hash,
+      revision: sha,
+      retainedLocalHead: sha,
+      fix: z.unknown(),
+    })
+    .optional(),
+  interruptedPlanClosure: z
+    .object({
+      state: z.enum(["reserved", "closed"]),
+      reason: z.string(),
+      evidenceDigest: hash,
+      sessionId: z.string().uuid(),
+      sessionDigest: hash,
+      at: z.iso.datetime(),
+      originalLaunch: z.object({
+        version: z.number(),
+        value: z.record(z.string(), z.unknown()),
+      }),
+    })
+    .optional(),
   state: z.enum([
     "reserved",
     "plan-reserved",
+    "plan-quarantine-reserved",
     "planned",
     "fix-reserved",
     "fixed",
@@ -430,6 +463,48 @@ export async function runWorkspacePrFollowup(
         throw new Error(
           "Changed local head requires an exact previously blocked repair",
         );
+      let candidateReuse: z.infer<typeof recordSchema>["candidateReuse"];
+      if (command.reuseCandidateFrom) {
+        if (options.context || !command.localHead)
+          throw new Error(
+            "Candidate reuse requires stopped-service exact local revision",
+          );
+        const sourceKey = prFollowupKey(
+          config.id,
+          proposal.id,
+          command.reuseCandidateFrom,
+        );
+        const sourceRecord = recordSchema.parse(guarded.read(sourceKey).value);
+        if (
+          !index.includes(sourceKey) ||
+          sourceRecord.state !== "blocked" ||
+          sourceRecord.configurationDigest !== digest(config) ||
+          sourceRecord.expectedHead !== command.expectedHead ||
+          sourceRecord.targetRevision !== command.targetRevision ||
+          sourceRecord.revision !== command.localHead ||
+          !z
+            .object({ kind: z.literal("completed") })
+            .safeParse(sourceRecord.fix).success ||
+          !z
+            .object({
+              state: z.literal("passed"),
+              revision: z.literal(command.localHead),
+              evaluatedScope: z.number().positive(),
+            })
+            .safeParse(sourceRecord.validation).success
+        )
+          throw new Error(
+            "Candidate reuse requires actual retained fix and passing exact-revision acceptance",
+          );
+        candidateReuse = {
+          sourceKey,
+          sourceDigest: digest(sourceRecord),
+          revision: command.localHead,
+          retainedLocalHead:
+            sourceRecord.localHead ?? sourceRecord.expectedHead,
+          fix: sourceRecord.fix,
+        };
+      }
       const cycle = limits.reserveFollowupCycle(key, task.branch);
       const record = {
         schemaVersion: 1 as const,
@@ -445,11 +520,65 @@ export async function runWorkspacePrFollowup(
         state: "reserved" as const,
         conflict: pr.mergeable === false,
         draft: pr.draft,
+        ...(candidateReuse
+          ? { candidateReuse, revision: candidateReuse.revision }
+          : {}),
+      };
+      const activateCandidate = async () => {
+        if (!candidateReuse) return;
+        const { prWorkerKey } = await import("./OrchestrationPrWorker.js");
+        const cursorKey = prWorkerKey(config.id, proposal.id);
+        const cursor = guarded.read(cursorKey);
+        const watch = z
+          .object({
+            operationId: id,
+            state: z.string(),
+            configurationDigest: hash,
+            handoff: z.record(z.string(), z.unknown()),
+          })
+          .passthrough()
+          .parse(cursor.value);
+        if (watch.operationId === record.operationId && watch.state === "work")
+          return;
+        const interrupted = recordSchema.parse(
+          guarded.read(prFollowupKey(config.id, proposal.id, watch.operationId))
+            .value,
+        );
+        if (
+          interrupted.interruptedPlanClosure?.state !== "closed" ||
+          interrupted.revision !== record.localHead ||
+          watch.configurationDigest !== digest(config) ||
+          digest(interrupted.handoff) !== digest(record.handoff) ||
+          !["work", "blocked"].includes(watch.state)
+        )
+          throw new Error(
+            "Worker cursor requires the exact quarantined prior plan",
+          );
+        if (
+          !guarded.compareAndSwap(
+            cursorKey,
+            cursor.version,
+            {
+              ...watch,
+              state: "work",
+              operationId: record.operationId,
+              repairLocalHead: record.localHead,
+              repairReason:
+                "Explicit new counted operation: reuse verified retained candidate, rerun acceptance and fresh separate review; never replay quarantined plan.",
+            },
+            {
+              kind: "native-pr-worker-candidate-resumed",
+              at: new Date().toISOString(),
+            },
+          )
+        )
+          throw new Error("Worker candidate cursor changed");
       };
       const previous = guarded.read(key);
       if (previous.value !== null) {
         if (digest(previous.value) !== digest(record))
           throw new Error("Retained follow-up cannot be replayed");
+        await activateCandidate();
         return { key, ...record };
       }
       if (!index.includes(key)) {
@@ -467,12 +596,237 @@ export async function runWorkspacePrFollowup(
           throw new Error("PR follow-up index conflict");
       }
       write(record);
+      await activateCandidate();
       return { key, ...record };
     }
     const record = recordSchema.parse(guarded.read(key).value);
     expectedDraft = record.draft ?? rule.draft;
     if (record.configurationDigest !== digest(config))
       throw new Error("Follow-up policy changed");
+    if (command.action === "quarantine-plan") {
+      if (
+        options.context ||
+        config.runtime.issueLimits.creditEnforcement !== "none" ||
+        !["plan-reserved", "plan-quarantine-reserved", "blocked"].includes(
+          record.state,
+        )
+      )
+        throw new Error(
+          "Only a stopped uncapped interrupted plan can be quarantined",
+        );
+      const owner = z
+        .object({
+          pid: z.number().int().positive(),
+          hostname: z.literal(os.hostname()),
+          state: z.literal("released"),
+        })
+        .parse(store.read(ownerKey).value);
+      try {
+        process.kill(owner.pid, 0);
+        throw new Error("Prior native owner process remains alive");
+      } catch (error) {
+        if (
+          !(error instanceof Error && "code" in error && error.code === "ESRCH")
+        )
+          throw error;
+      }
+      const phase = z
+        .object({ request: z.unknown(), deadline: z.number() })
+        .parse(record.phaseRequests?.plan);
+      const binding = z
+        .object({
+          invocation: z.string(),
+          stage: z.literal("plan"),
+          revision: sha,
+          task: z.object({ branch: z.literal(task.branch) }),
+        })
+        .parse(phase.request);
+      const filename = path.join(
+        os.homedir(),
+        ".copilot",
+        "session-state",
+        command.sessionId,
+        "events.jsonl",
+      );
+      if (statSync(filename).size > 128_000_000)
+        throw new Error("Bounded native session evidence required");
+      const content = readFileSync(filename, "utf8");
+      const { createHash } = await import("node:crypto");
+      if (
+        createHash("sha256").update(content).digest("hex") !==
+        command.sessionDigest
+      )
+        throw new Error("Native session evidence changed");
+      const events = content
+        .trim()
+        .split(/\r?\n/)
+        .map((line) =>
+          z
+            .object({
+              type: z.string(),
+              data: z.record(z.string(), z.unknown()).optional(),
+            })
+            .parse(JSON.parse(line)),
+        );
+      const first = events[0];
+      const start = z
+        .object({
+          sessionId: z.literal(command.sessionId),
+          selectedModel: z.string(),
+          context: z.object({
+            cwd: z.string(),
+            gitRoot: z.string(),
+            branch: z.literal(task.branch),
+          }),
+        })
+        .parse(first?.data);
+      const expectedTree = path.join(
+        project.repositoryRoot,
+        ".sandcastle",
+        "worktrees",
+        task.branch.replaceAll("/", "-"),
+      );
+      if (
+        first?.type !== "session.start" ||
+        events.some((e) => e.type === "session.shutdown") ||
+        path.resolve(start.context.cwd).toLowerCase() !==
+          path.resolve(expectedTree).toLowerCase() ||
+        path.resolve(start.context.gitRoot).toLowerCase() !==
+          path.resolve(expectedTree).toLowerCase() ||
+        events.filter(
+          (e) =>
+            e.type === "user.message" &&
+            typeof e.data?.content === "string" &&
+            e.data.content.includes(JSON.stringify(phase.request, null, 2)),
+        ).length !== 1
+      )
+        throw new Error(
+          "Exact incomplete read-only native session/request binding required",
+        );
+      if (
+        (await git("rev-parse", `refs/heads/${task.branch}`)) !==
+        binding.revision
+      )
+        throw new Error("Interrupted planning candidate changed");
+      if (existsSync(expectedTree)) {
+        const status = await execute(
+          "git",
+          [...gitOptions, "-C", expectedTree, "status", "--porcelain"],
+          { signal, windowsHide: true },
+        );
+        const mergePath = await execute(
+          "git",
+          [
+            ...gitOptions,
+            "-C",
+            expectedTree,
+            "rev-parse",
+            "--git-path",
+            "MERGE_HEAD",
+          ],
+          { signal, windowsHide: true },
+        );
+        if (
+          status.stdout.trim() ||
+          existsSync(path.resolve(expectedTree, mergePath.stdout.trim()))
+        )
+          throw new Error("Interrupted plan has unowned local edits/merge");
+      }
+      const launchKey = `local-execution/${digest([config.id, binding.invocation])}`;
+      const launch = guarded.read(launchKey);
+      let closure = record.interruptedPlanClosure;
+      if (!closure) {
+        const admitted = z
+          .object({
+            stage: z.literal("plan"),
+            outcome: z.literal("admitted"),
+            requestDigest: z.literal(digest(phase.request)),
+            requestedModel: z.object({ id: z.literal(start.selectedModel) }),
+          })
+          .parse(launch.value);
+        if (launch.version !== 2 || record.state !== "plan-reserved")
+          throw new Error("Exact admitted interrupted plan required");
+        void admitted;
+        closure = {
+          state: "reserved",
+          reason: command.reason,
+          evidenceDigest: digest({
+            record,
+            sessionDigest: command.sessionDigest,
+            launch,
+          }),
+          sessionId: command.sessionId,
+          sessionDigest: command.sessionDigest,
+          at: new Date().toISOString(),
+          originalLaunch: {
+            version: launch.version,
+            value: z.record(z.string(), z.unknown()).parse(launch.value),
+          },
+        };
+        write({
+          ...record,
+          state: "plan-quarantine-reserved",
+          interruptedPlanClosure: closure,
+        });
+      }
+      if (
+        closure.reason !== command.reason ||
+        closure.sessionId !== command.sessionId ||
+        closure.sessionDigest !== command.sessionDigest
+      )
+        throw new Error("Interrupted closure payload changed");
+      const usage = {
+        state: "unknown" as const,
+        sessionId: command.sessionId,
+        sessionDigest: command.sessionDigest,
+        diagnostic:
+          "Interrupted read-only plan quarantined; no complete billing or successful receipt inferred",
+      };
+      limits.quarantineInterruptedPlan(phase.request, {
+        evidenceDigest: closure.evidenceDigest,
+        reason: closure.reason,
+        usage,
+      });
+      const unknown = {
+        ...closure.originalLaunch.value,
+        outcome: "unknown",
+        usage,
+        diagnostic: usage.diagnostic,
+      };
+      const currentLaunch = guarded.read(launchKey);
+      if (
+        currentLaunch.version === closure.originalLaunch.version &&
+        digest(currentLaunch.value) === digest(closure.originalLaunch.value)
+      ) {
+        if (
+          !guarded.compareAndSwap(launchKey, currentLaunch.version, unknown, {
+            kind: "trusted-local-interrupted-quarantined",
+            at: new Date().toISOString(),
+          })
+        )
+          throw new Error("Interrupted launch closure changed");
+      } else if (
+        currentLaunch.version !== closure.originalLaunch.version + 1 ||
+        digest(currentLaunch.value) !== digest(unknown)
+      )
+        throw new Error("Interrupted launch outcome changed");
+      if (record.interruptedPlanClosure?.state !== "closed")
+        write({
+          ...record,
+          state: "blocked",
+          revision: binding.revision,
+          interruptedPlanClosure: { ...closure, state: "closed" },
+          nativePlan: { kind: "unknown", reason: usage.diagnostic },
+        });
+      return {
+        key,
+        state: "blocked",
+        quarantined: true,
+        usage: "unknown",
+        replayAllowed: false,
+        cycle: record.cycle,
+      };
+    }
     if (command.action === "rearm-preparation") {
       if (
         options.context ||
@@ -1051,13 +1405,16 @@ export async function runWorkspacePrFollowup(
           ...state.artifacts,
           implement: JSON.stringify({
             retainedImplementation: state.artifacts.implement,
-            postPublicationFix: record.fix,
+            postPublicationFix: record.fix ?? record.candidateReuse?.fix,
             provenance: {
               trust: "trusted-local",
               backendAttested: false,
               revision,
               remoteHead: record.expectedHead,
-              retainedLocalHead: record.localHead ?? record.expectedHead,
+              retainedLocalHead:
+                record.candidateReuse?.retainedLocalHead ??
+                record.localHead ??
+                record.expectedHead,
               targetRevision: record.targetRevision,
               parents: (await git("show", "-s", "--format=%P", revision)).split(
                 " ",
@@ -1080,7 +1437,9 @@ export async function runWorkspacePrFollowup(
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-renames",
-                record.localHead ?? record.expectedHead,
+                record.candidateReuse?.retainedLocalHead ??
+                  record.localHead ??
+                  record.expectedHead,
                 revision,
                 "--",
                 ...task.scopes,

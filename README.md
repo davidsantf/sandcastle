@@ -175,6 +175,8 @@ It uses the **same** issue-cycle ledger, stops repeated failures, and never merg
 the PR or enables auto-merge. Native finish-pr is its single polling component;
 durable cursors retain exact snapshots, acknowledgments and uncertain effects.
 `workspace pr-followup` remains the trusted host primitive, not a separate watcher.
+Explicit uncapped read-only-plan quarantine retains unknown usage and nonreplay
+history; a separately counted candidate recovery reruns acceptance and review.
 See the [worker lifecycle configuration](docs/agents/orchestration-workspace.md#post-publication-conflict-and-feedback-handoff).
 
 Optional revisioned `runtime.issueLimits` adds cumulative **per-issue** AI-credit

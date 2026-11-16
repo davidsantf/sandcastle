@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -18,7 +19,10 @@ import {
   createWorkspaceNativeDispatcher,
   readNativeDispatchBinding,
 } from "./OrchestrationNativeDispatch.js";
-import { runWorkspacePrFollowup } from "./OrchestrationPrFollowup.js";
+import {
+  runWorkspacePrFollowup,
+  prFollowupKey,
+} from "./OrchestrationPrFollowup.js";
 import { prWorkerKey, runWorkspacePrWorker } from "./OrchestrationPrWorker.js";
 import * as nativePublisher from "./OrchestrationNativePublisher.js";
 import * as nativeReview from "./OrchestrationNativeReview.js";
@@ -28,6 +32,7 @@ import {
   issueLimitsKey,
   issueLimitsRecordSchema,
   nativeIssueIdentity,
+  createIssueLimits,
 } from "./OrchestrationIssueLimits.js";
 import { createConfiguredDevsquadProposalPlanner } from "./OrchestrationNativeHost.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
@@ -672,6 +677,7 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
     "competing",
     "drift",
     "unknown",
+    "quarantine",
     "review",
     "worker",
     "worker-repair",
@@ -707,7 +713,7 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
             },
             runtime: {
               ...current.runtime,
-              ...(mode.startsWith("worker")
+              ...(mode.startsWith("worker") || mode === "quarantine"
                 ? {
                     changeRequests: current.runtime.changeRequests!.map(
                       (rule) => ({
@@ -1249,6 +1255,330 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
         });
         expect(begun).toMatchObject({ state: "reserved", cycle: 3 });
         const calls = vi.mocked(run).mock.calls.length;
+        if (mode === "quarantine") {
+          const request: OrchestrationWorkerRequest = {
+            stage: "plan",
+            invocation: `pr-plan-${command.operationId}`,
+            intent: digest("fixture-interrupted-plan"),
+            project: {
+              id: binding.task.projectId,
+              repositoryRoot: f.repositoryRoot,
+            },
+            task: binding.task,
+            revision: head,
+            baseRevision: head,
+            artifacts: {},
+            contracts: {},
+            failures: [],
+          };
+          const limits = createIssueLimits({
+            store: f.store,
+            namespace: config.id,
+            issue,
+            policy: config.runtime.issueLimits!,
+            historicalWork: true,
+          });
+          limits.reserve(request);
+          const held = f.store.read(begun.key);
+          f.store.compareAndSwap(
+            begun.key,
+            held.version,
+            {
+              ...held.value!,
+              state: "plan-reserved",
+              phaseRequests: { plan: { request, deadline: Date.now() + 1000 } },
+            },
+            {
+              kind: "fixture-crash-after-plan-admission",
+              at: new Date().toISOString(),
+            },
+          );
+          const launchKey = `local-execution/${digest([config.id, request.invocation])}`;
+          const admitted = {
+            stage: "plan",
+            outcome: "admitted",
+            requestDigest: digest(request),
+            requestedModel: { id: "fixture-model" },
+          };
+          f.store.compareAndSwap(
+            launchKey,
+            0,
+            { ...admitted, outcome: "reserved" },
+            { kind: "fixture-launch-reserved", at: new Date().toISOString() },
+          );
+          f.store.compareAndSwap(launchKey, 1, admitted, {
+            kind: "fixture-launch-admitted",
+            at: new Date().toISOString(),
+          });
+          const sessionId = randomUUID();
+          const home = path.join(f.repositoryRoot, "quarantine-home");
+          const directory = path.join(
+            home,
+            ".copilot",
+            "session-state",
+            sessionId,
+          );
+          fs.mkdirSync(directory, { recursive: true });
+          vi.spyOn(os, "homedir").mockReturnValue(home);
+          const cwd = path.join(
+            f.repositoryRoot,
+            ".sandcastle",
+            "worktrees",
+            binding.task.branch.replaceAll("/", "-"),
+          );
+          const content =
+            [
+              {
+                type: "session.start",
+                data: {
+                  sessionId,
+                  selectedModel: "fixture-model",
+                  context: { cwd, gitRoot: cwd, branch: binding.task.branch },
+                },
+              },
+              {
+                type: "user.message",
+                data: {
+                  content: `Host request (JSON data):\n${JSON.stringify(request, null, 2)}`,
+                },
+              },
+              { type: "assistant.turn_start", data: {} },
+            ]
+              .map((v) => JSON.stringify(v))
+              .join("\n") + "\n";
+          fs.writeFileSync(path.join(directory, "events.jsonl"), content);
+          const recovery = {
+            action: "quarantine-plan",
+            proposalId: command.proposalId,
+            operationId: command.operationId,
+            sessionId,
+            sessionDigest: createHash("sha256").update(content).digest("hex"),
+            reason:
+              "Injected interrupted read-only session; retain unknown usage and no replay.",
+          };
+          await expect(
+            runWorkspacePrFollowup(f.filename, recovery, { github }),
+          ).rejects.toThrow("remains alive");
+          const ownerKey = `service-owner/${digest(config.id)}`;
+          const owner = f.store.read(ownerKey);
+          f.store.compareAndSwap(
+            ownerKey,
+            owner.version,
+            { ...owner.value!, pid: 987654321 },
+            {
+              kind: "fixture-verified-dead-owner",
+              at: new Date().toISOString(),
+            },
+          );
+          const kill = process.kill.bind(process);
+          vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+            if (pid === 987654321)
+              throw Object.assign(new Error("Fixture owner gone"), {
+                code: "ESRCH",
+              });
+            return kill(pid, signal);
+          });
+          await expect(
+            runWorkspacePrFollowup(
+              f.filename,
+              { ...recovery, sessionDigest: "f".repeat(64) },
+              { github },
+            ),
+          ).rejects.toThrow("evidence changed");
+          const fault = new DatabaseSync(f.filename);
+          try {
+            fault.exec(`CREATE TRIGGER fixture_crash BEFORE UPDATE ON workspace_records
+              WHEN NEW.key='${launchKey}' AND NEW.version=3
+              BEGIN SELECT RAISE(FAIL,'Injected crash after accounting quarantine'); END`);
+            await expect(
+              runWorkspacePrFollowup(f.filename, recovery, { github }),
+            ).rejects.toThrow("Injected crash");
+          } finally {
+            fault.exec("DROP TRIGGER fixture_crash");
+            fault.close();
+          }
+          expect(f.store.read(begun.key).value).toMatchObject({
+            state: "plan-quarantine-reserved",
+          });
+          expect(limits.status()!.invocations[0]).toMatchObject({
+            state: "quarantined",
+            usage: { state: "unknown" },
+          });
+          expect(f.store.read(launchKey).value).toMatchObject({
+            outcome: "admitted",
+          });
+          await expect(
+            runWorkspacePrFollowup(f.filename, recovery, { github }),
+          ).resolves.toMatchObject({
+            quarantined: true,
+            usage: "unknown",
+            replayAllowed: false,
+            cycle: 3,
+          });
+          const retained = f.store.read(begun.key);
+          expect(retained.value).toMatchObject({
+            state: "blocked",
+            revision: head,
+            interruptedPlanClosure: { state: "closed" },
+          });
+          expect(f.store.read(launchKey)).toMatchObject({
+            version: 3,
+            value: { outcome: "unknown", usage: { state: "unknown" } },
+          });
+          expect(limits.status()!.invocations[0]).toMatchObject({
+            state: "quarantined",
+            usage: { state: "unknown" },
+          });
+          const accounting = f.store.read(limitsKey);
+          await runWorkspacePrFollowup(f.filename, recovery, { github });
+          expect(f.store.read(begun.key)).toEqual(retained);
+          expect(f.store.read(limitsKey)).toEqual(accounting);
+          expect(() => limits.reserve(request)).toThrow("no replay");
+          expect(vi.mocked(run).mock.calls).toHaveLength(calls);
+          const sourceOperation = randomUUID();
+          const sourceKey = prFollowupKey(
+            config.id,
+            command.proposalId,
+            sourceOperation,
+          );
+          f.store.compareAndSwap(
+            sourceKey,
+            0,
+            {
+              ...retained.value!,
+              operationId: sourceOperation,
+              fix: {
+                kind: "completed",
+                artifact:
+                  "Injected previously retained candidate receipt, not live inference.",
+                contracts: {},
+                findings: [],
+              },
+              validation: {
+                state: "passed",
+                revision: head,
+                evaluatedScope: 1,
+              },
+            },
+            {
+              kind: "fixture-retained-candidate",
+              at: new Date().toISOString(),
+            },
+          );
+          const indexKey = `native-pr-followup-index/${digest(config.id)}`;
+          const index = f.store.read(indexKey);
+          f.store.compareAndSwap(
+            indexKey,
+            index.version,
+            [begun.key, sourceKey],
+            {
+              kind: "fixture-retained-candidate-index",
+              at: new Date().toISOString(),
+            },
+          );
+          const cursorKey = prWorkerKey(config.id, command.proposalId);
+          f.store.compareAndSwap(
+            cursorKey,
+            0,
+            {
+              configurationDigest: digest(config),
+              proposalId: command.proposalId,
+              pullRequest: 91,
+              state: "work",
+              operationId: command.operationId,
+              handoff: command.handoff,
+              observedHead: head,
+              failures: [],
+            },
+            {
+              kind: "fixture-interrupted-cursor",
+              at: new Date().toISOString(),
+            },
+          );
+          const next = {
+            ...command,
+            operationId: randomUUID(),
+            localHead: head,
+            reuseCandidateFrom: sourceOperation,
+          };
+          await expect(
+            runWorkspacePrFollowup(f.filename, next, { github }),
+          ).resolves.toMatchObject({
+            cycle: 4,
+            candidateReuse: { sourceKey, revision: head },
+          });
+          expect(f.store.read(cursorKey).value).toMatchObject({
+            state: "work",
+            operationId: next.operationId,
+          });
+          vi.spyOn(
+            nativeUsage,
+            "createCopilotUsageCollector",
+          ).mockImplementation(() => ({
+            capture: () => {},
+            finish: async () => ({
+              state: "complete",
+              sessionId: randomUUID(),
+              sessionDigest: digest("fixture-review"),
+              totalNanoAiu: 123,
+            }),
+          }));
+          const tick = createWorkspaceNativeTick({
+            githubWorkflowTransport: github,
+            invoke: run,
+            prPush: async () => {},
+            prObserver: async (request) => {
+              request.spawned(process.pid);
+              return {
+                schemaVersion: 1,
+                outcome: "waiting",
+                feedback: { snapshotToken: null },
+                nativeText:
+                  "Injected resumed observation, not live remote evidence.",
+              };
+            },
+          });
+          const resumed = await runLocalOrchestrationPass({
+            configuration: config,
+            store: f.store,
+            tick: async (context) => {
+              expect(
+                await tick({ ...context, journalPath: f.filename }),
+              ).toMatchObject({ postPublication: { state: "waiting" } });
+            },
+          });
+          expect(resumed).toMatchObject({
+            diagnostic: "pass-completed",
+            passes: 1,
+          });
+          expect(
+            f.store.read(
+              prFollowupKey(config.id, command.proposalId, next.operationId),
+            ).value,
+          ).toMatchObject({ state: "acknowledged" });
+          expect(
+            vi
+              .mocked(run)
+              .mock.calls.slice(calls)
+              .map(
+                ([options]) =>
+                  JSON.parse(
+                    String(options.prompt)
+                      .split("Host request (JSON data):\n")[1]!
+                      .split("\n\nReturn exactly")[0]!,
+                  ).stage,
+              ),
+          ).toEqual(["review"]);
+          expect(
+            limits
+              .status()!
+              .invocations.map((v) => [v.stage, v.state, v.cycle]),
+          ).toEqual([
+            ["plan", "quarantined", 3],
+            ["review", "settled", 4],
+          ]);
+          return;
+        }
         if (mode === "restart") {
           expect(
             await runWorkspacePrFollowup(f.filename, command, { github }),
