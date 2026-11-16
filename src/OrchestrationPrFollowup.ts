@@ -82,6 +82,7 @@ export const prFollowupRecordSchema = z.object({
   plan: z.string(),
   cycle: z.number().int().min(1).max(10),
   conflict: z.boolean().optional(),
+  draft: z.boolean().optional(),
   nativePlan: z.unknown().optional(),
   fix: z.unknown().optional(),
   phaseRequests: z.record(z.string(), z.unknown()).optional(),
@@ -276,6 +277,7 @@ export async function runWorkspacePrFollowup(
     const indexKey = `native-pr-followup-index/${digest(config.id)}`;
     const api = options.github ?? githubWorkflowTransport;
     const endpoint = `repos/${source.hub.repository}`;
+    let expectedDraft: boolean | undefined;
     const git = async (...args: string[]) =>
       (
         await execute("git", ["-C", project.repositoryRoot, ...args], {
@@ -303,7 +305,7 @@ export async function runWorkspacePrFollowup(
         .object({
           state: z.literal("open"),
           merged: z.literal(false),
-          draft: z.literal(true),
+          draft: z.boolean(),
           head: z.object({
             ref: z.literal(task.branch),
             sha,
@@ -342,6 +344,10 @@ export async function runWorkspacePrFollowup(
       if (humanStop(issue.labels.map((label) => label.name)))
         throw new Error("Issue requires human intervention");
       assertGuards();
+      if (expectedDraft !== undefined && pr.draft !== expectedDraft)
+        throw new Error(
+          "PR draft/readiness changed during admitted follow-up; retain candidate for reconciliation",
+        );
       return pr;
     };
     const write = (value: z.infer<typeof recordSchema>) => {
@@ -418,6 +424,7 @@ export async function runWorkspacePrFollowup(
         cycle,
         state: "reserved" as const,
         conflict: pr.mergeable === false,
+        draft: pr.draft,
       };
       const previous = guarded.read(key);
       if (previous.value !== null) {
@@ -443,6 +450,7 @@ export async function runWorkspacePrFollowup(
       return { key, ...record };
     }
     const record = recordSchema.parse(guarded.read(key).value);
+    expectedDraft = record.draft ?? rule.draft;
     if (record.configurationDigest !== digest(config))
       throw new Error("Follow-up policy changed");
     const setup = createOrchestrationNativeSetup(config.runtime);

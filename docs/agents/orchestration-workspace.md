@@ -76,6 +76,11 @@ thread-qualified reply IDs. Out-of-scope work is explained/deferred rather than
 implemented. No ready transition, PR merge, auto-merge or final attestation is
 granted.
 
+The rule's `draft` flag controls creation, not a later human readiness choice.
+Follow-up preserves the PR's current draft/ready state, binds it at admission,
+and stops if that state changes during a repair. The current native follow-up
+transport is GitHub-only.
+
 CAS-protected cursors persist admission, child PID/host, exact pending
 acknowledgment and each reply/resolution reservation. Restart refuses a second
 observer when the old process may survive. Reserved model phases never replay.

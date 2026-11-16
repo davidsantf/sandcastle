@@ -311,7 +311,7 @@ export async function runWorkspacePrWorker(
       .object({
         state: z.literal("open"),
         merged: z.literal(false),
-        draft: z.literal(true),
+        draft: z.boolean(),
         mergeable: z.boolean().nullable(),
         head: z.object({
           sha: z.string(),
@@ -482,6 +482,7 @@ export async function runWorkspacePrWorker(
               pullRequest,
               revision: record.revision!,
               account: authentication,
+              draft: record.draft ?? rule.draft,
               issueId: proposal.source.id,
               handoff: record.handoff,
               nativePlan: record.nativePlan,

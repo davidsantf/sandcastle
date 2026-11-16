@@ -661,6 +661,7 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
     "worker-repair",
     "worker-lost-push",
     "worker-conflict",
+    "worker-ready",
   ] as const)(
     "admits actual published lifecycle feedback without a second cycle or ambiguous replay: %s (injected transport)",
     async (mode) => {
@@ -782,7 +783,7 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
             ? {
                 state: "open",
                 merged: false,
-                draft: true,
+                draft: mode !== "worker-ready",
                 mergeable:
                   mode === "worker-conflict" && currentHead === head
                     ? false

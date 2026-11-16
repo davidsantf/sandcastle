@@ -102,6 +102,7 @@ export async function settleNativePrFeedback(options: {
   revision: string;
   account: { kind: "github-cli"; account: string; allowedAccounts: string[] };
   issueId?: string;
+  draft?: boolean;
   handoff: Record<string, unknown>;
   nativePlan: unknown;
   api: GithubWorkflowTransport;
@@ -174,7 +175,7 @@ export async function settleNativePrFeedback(options: {
       .object({
         state: z.literal("open"),
         merged: z.literal(false),
-        draft: z.literal(true),
+        draft: z.literal(options.draft ?? true),
         head: z.object({ sha: z.literal(options.revision) }),
       })
       .parse(
