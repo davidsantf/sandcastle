@@ -53,6 +53,7 @@ import {
 } from "./OrchestrationIssueHistory.js";
 import { retainInterruptedWorkspaceImplementation } from "./OrchestrationImplementationRetention.js";
 import { publishReviewedWorkspaceImplementation } from "./OrchestrationReviewedPublication.js";
+import { runWorkspacePrFollowup } from "./OrchestrationPrFollowup.js";
 
 const database = Options.text("database").pipe(
   Options.withDescription(
@@ -561,6 +562,20 @@ export const orchestrationWorkspaceCommand = Command.make("workspace").pipe(
     reconcileUsage,
     resetHistoricalCycles,
     retainImplementation,
+    Command.make("pr-followup", { database, file }, (args) =>
+      Effect.tryPromise(async () => {
+        console.log(
+          JSON.stringify(
+            await runWorkspacePrFollowup(
+              path.resolve(args.database),
+              readJson(args.file),
+            ),
+            null,
+            2,
+          ),
+        );
+      }),
+    ),
     Command.make("publish-reviewed", { database, file }, (args) =>
       Effect.tryPromise(async () => {
         console.log(

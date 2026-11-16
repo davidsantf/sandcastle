@@ -76,6 +76,58 @@ describe("durable cumulative issue limits", () => {
     acceptResponseOvershoot: false,
     maxCycles: 10,
   };
+  it("charges restart-idempotent host PR repairs to the original issue cycle ledger without inventing billed sessions", () => {
+    const { options, limits } = setup({ policy: cycleOnly });
+    const first = request();
+    limits.reserve(first);
+    limits.settle(first, usage(12));
+    const previous = structuredClone(limits.status()!);
+    expect(
+      limits.reserveFollowupCycle("pr-conflict/1", first.task.branch),
+    ).toBe(2);
+    const reopened = createIssueLimits(options);
+    expect(
+      reopened.reserveFollowupCycle("pr-conflict/1", first.task.branch),
+    ).toBe(2);
+    expect(reopened.status()!.invocations).toEqual(previous.invocations);
+    expect(summarizeIssueLimits(reopened.status()!).spentNanoAiu).toBe(12e9);
+    const reviewer = request("review", first.task.branch);
+    reopened.reserve(reviewer);
+    reopened.settle(reviewer, usage(3));
+    expect(summarizeIssueLimits(reopened.status()!).cyclesUsed).toBe(2);
+    expect(() =>
+      reopened.reserveFollowupCycle("pr-conflict/1", "other"),
+    ).toThrow("branch changed");
+    for (let n = 2; n <= 9; n++)
+      reopened.reserveFollowupCycle(`feedback/${n}`, first.task.branch);
+    expect(() =>
+      reopened.reserveFollowupCycle("eleventh", first.task.branch),
+    ).toThrow("cycle limit");
+    expect(summarizeIssueLimits(reopened.status()!).cyclesUsed).toBe(10);
+  });
+  it("refuses a host follow-up with outstanding or unknown original model usage, and loses a concurrent CAS safely", () => {
+    const { options, limits } = setup({ policy: cycleOnly });
+    const initial = request();
+    limits.reserve(initial);
+    expect(() =>
+      limits.reserveFollowupCycle("conflict", initial.task.branch),
+    ).toThrow("unknown or still reserved");
+    limits.settle(initial, usage(1));
+    const contested = createIssueLimits({
+      ...options,
+      store: {
+        ...options.store,
+        read: options.store.read,
+        compareAndSwap: () => false,
+      },
+    });
+    expect(() =>
+      contested.reserveFollowupCycle("conflict", initial.task.branch),
+    ).toThrow("ownership/reservation conflict");
+    expect(limits.status()!.cycles).toHaveLength(1);
+    limits.reserveFollowupCycle("conflict", initial.task.branch);
+    expect(limits.status()!.cycles).toHaveLength(2);
+  });
   it("removes financial enforcement without resetting six audited cycles or charged history", () => {
     const store = intakeTestStore();
     const { options, limits: old } = setup({ store });

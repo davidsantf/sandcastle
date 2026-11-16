@@ -14,7 +14,11 @@ import {
 } from "./OrchestrationWorkspace.js";
 import { createWorkspaceNativeTick } from "./OrchestrationWorkspaceHost.js";
 import type { WorkspaceNativeLifecycleHost } from "./OrchestrationNativePublication.js";
-import { createWorkspaceNativeDispatcher } from "./OrchestrationNativeDispatch.js";
+import {
+  createWorkspaceNativeDispatcher,
+  readNativeDispatchBinding,
+} from "./OrchestrationNativeDispatch.js";
+import { runWorkspacePrFollowup } from "./OrchestrationPrFollowup.js";
 import * as nativePublisher from "./OrchestrationNativePublisher.js";
 import * as nativeReview from "./OrchestrationNativeReview.js";
 import * as nativeUsage from "./OrchestrationCopilotUsage.js";
@@ -639,6 +643,279 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
     };
     return { ...f, configuration, calls, publisher, lifecycleHost };
   }
+  it.each(["restart", "competing", "drift", "unknown", "review"] as const)(
+    "admits actual published lifecycle feedback without a second cycle or ambiguous replay: %s (injected transport)",
+    async (mode) => {
+      const f = await publicationFixture("github", undefined, false, true);
+      const selected = vi
+        .spyOn(nativePublisher, "createNativeChangeRequestPublisher")
+        .mockReturnValue(f.publisher);
+      try {
+        await f.pass(f.configuration);
+        await f.pass(f.configuration);
+        const published = await f.pass(f.configuration);
+        const lifecycle = published.result!.lifecycles[0]!;
+        const config = updateWorkspaceConfiguration(
+          f.store,
+          f.configuration.revision,
+          (current) => ({
+            ...current,
+            focus: {
+              ...current.focus,
+              permissions: [
+                ...current.focus.permissions,
+                { projectId: "api", action: "publish-item" },
+              ],
+            },
+            runtime: {
+              ...current.runtime,
+              issueLimits: {
+                account: "fixture-account",
+                creditEnforcement: "none",
+                acceptResponseOvershoot: false,
+                maxCycles: 10,
+              },
+            },
+          }),
+        );
+        const binding = readNativeDispatchBinding(
+          f.store,
+          config.id,
+          lifecycle.proposalId,
+        );
+        const issue = nativeIssueIdentity(config.projects[0]!.hub, "1");
+        const limitsKey = issueLimitsKey(config.id, issue);
+        const historical = issueLimitsRecordSchema.parse({
+          schemaVersion: 1,
+          issue,
+          account: "fixture-account",
+          creditEnforcement: "none",
+          historicalUsageKnown: true,
+          historicalNanoAiu: 17e9,
+          historicalCycles: 2,
+          historicalLast: { branch: binding.task.branch, stage: "review" },
+          cycles: [],
+          invocations: [],
+        });
+        f.store.compareAndSwap(limitsKey, 0, historical, {
+          kind: "fixture-audited-accounting",
+          at: new Date().toISOString(),
+        });
+        const head = git(f.repositoryRoot, "rev-parse", binding.task.branch);
+        const target = git(f.repositoryRoot, "rev-parse", "main");
+        const command = {
+          action: "begin",
+          proposalId: lifecycle.proposalId,
+          operationId: randomUUID(),
+          expectedHead: head,
+          targetRevision: target,
+          handoff: {
+            schemaVersion: 1,
+            outcome: "handed_off",
+            feedback: {
+              snapshotToken: mode === "review" ? "fixture-snapshot" : null,
+            },
+          },
+          plan: "Fixture conflict-only native handoff. Preserve original work and merge target; no PR merge.",
+        };
+        let currentHead = head;
+        const github = vi.fn(async (endpoint: string) =>
+          endpoint.endsWith("/pulls/91")
+            ? {
+                state: "open",
+                merged: false,
+                draft: true,
+                head: {
+                  ref: binding.task.branch,
+                  sha: currentHead,
+                  repo: { full_name: "fixture/api" },
+                },
+                base: { ref: "main", sha: target },
+              }
+            : { state: "open", labels: [] },
+        );
+        const begun = await runWorkspacePrFollowup(f.filename, command, {
+          github,
+        });
+        expect(begun).toMatchObject({ state: "reserved", cycle: 3 });
+        const calls = vi.mocked(run).mock.calls.length;
+        if (mode === "restart") {
+          expect(
+            await runWorkspacePrFollowup(f.filename, command, { github }),
+          ).toEqual(begun);
+          expect(
+            issueLimitsRecordSchema.parse(f.store.read(limitsKey).value).cycles,
+          ).toHaveLength(1);
+        } else if (mode === "competing") {
+          await expect(
+            runWorkspacePrFollowup(
+              f.filename,
+              { ...command, operationId: randomUUID() },
+              { github },
+            ),
+          ).rejects.toThrow("active or ambiguous");
+        } else if (mode === "drift") {
+          currentHead = "f".repeat(40);
+          await expect(
+            runWorkspacePrFollowup(
+              f.filename,
+              {
+                action: "review",
+                proposalId: command.proposalId,
+                operationId: command.operationId,
+                revision: head,
+              },
+              { github },
+            ),
+          ).rejects.toThrow("head or target changed");
+        } else if (mode === "unknown") {
+          const held = f.store.read(begun.key);
+          f.store.compareAndSwap(
+            begun.key,
+            held.version,
+            { ...held.value!, state: "review-reserved", revision: head },
+            {
+              kind: "fixture-crash-after-admission",
+              at: new Date().toISOString(),
+            },
+          );
+          await expect(
+            runWorkspacePrFollowup(
+              f.filename,
+              {
+                action: "review",
+                proposalId: command.proposalId,
+                operationId: command.operationId,
+                revision: head,
+              },
+              { github },
+            ),
+          ).rejects.toThrow("do not replay");
+        } else {
+          vi.spyOn(
+            nativeUsage,
+            "createCopilotUsageCollector",
+          ).mockImplementation((request) => ({
+            capture: () => {},
+            finish: async () => ({
+              state: "complete",
+              sessionId: randomUUID(),
+              sessionDigest: digest(request),
+              totalNanoAiu: 123,
+            }),
+          }));
+          const reviewed = await runWorkspacePrFollowup(
+            f.filename,
+            {
+              action: "review",
+              proposalId: command.proposalId,
+              operationId: command.operationId,
+              revision: head,
+            },
+            { github },
+          );
+          expect(reviewed).toMatchObject({ state: "reviewed", cycle: 3 });
+          const accounting = issueLimitsRecordSchema.parse(
+            f.store.read(limitsKey).value,
+          );
+          expect(accounting.cycles).toHaveLength(1);
+          expect(accounting.invocations).toMatchObject([
+            { stage: "review", state: "settled", cycle: 3 },
+          ]);
+          await expect(
+            runWorkspacePrFollowup(
+              f.filename,
+              {
+                action: "review",
+                proposalId: command.proposalId,
+                operationId: command.operationId,
+                revision: head,
+              },
+              { github },
+            ),
+          ).rejects.toThrow("do not replay");
+          const checkFeedback = vi.fn(async () => ({
+            conflictingThreadIds: ["PRRT_changed"],
+          }));
+          await expect(
+            runWorkspacePrFollowup(
+              f.filename,
+              {
+                action: "push",
+                proposalId: command.proposalId,
+                operationId: command.operationId,
+                revision: head,
+              },
+              { github, checkFeedback },
+            ),
+          ).rejects.toThrow("feedback changed");
+          expect(checkFeedback).toHaveBeenCalledWith(
+            "https://github.com/fixture/api/pull/91",
+            "fixture-account",
+            "fixture-snapshot",
+            expect.any(AbortSignal),
+          );
+          const beforePush = f.store.read(begun.key);
+          expect(beforePush.value).toMatchObject({ state: "reviewed" });
+          // Simulate an already-read-back push; no remote transport is used by this fixture.
+          f.store.compareAndSwap(
+            begun.key,
+            beforePush.version,
+            { ...beforePush.value!, state: "pushed" },
+            { kind: "fixture-push-readback", at: new Date().toISOString() },
+          );
+          const acknowledgment = {
+            snapshotToken: "fixture-snapshot",
+            completedThreadIds: ["PRRT_original"],
+            deferredThreadIds: [],
+            ownReplies: [
+              { threadId: "PRRT_original", commentId: "PRRC_reply" },
+            ],
+            policyKeys: ["policy:episode:"],
+          };
+          const finish = {
+            action: "acknowledge",
+            proposalId: command.proposalId,
+            operationId: command.operationId,
+            acknowledgment,
+            receipt: {
+              feedback: { acknowledgedSnapshotToken: "fixture-snapshot" },
+            },
+          };
+          expect(
+            await runWorkspacePrFollowup(f.filename, finish, { github }),
+          ).toMatchObject({ state: "acknowledged", finished: false });
+          expect(
+            await runWorkspacePrFollowup(f.filename, finish, { github }),
+          ).toMatchObject({ state: "acknowledged" });
+          await expect(
+            runWorkspacePrFollowup(
+              f.filename,
+              {
+                ...finish,
+                acknowledgment: { ...acknowledgment, ownReplies: [] },
+              },
+              { github },
+            ),
+          ).rejects.toThrow("payload changed");
+          expect(f.store.read(begun.key).value).toMatchObject({
+            acknowledgment,
+          });
+        }
+        expect(vi.mocked(run).mock.calls).toHaveLength(
+          calls + (mode === "review" ? 1 : 0),
+        );
+        expect(f.publisher.create).toHaveBeenCalledOnce();
+        expect(
+          issueLimitsRecordSchema.parse(f.store.read(limitsKey).value)
+            .historicalNanoAiu,
+        ).toBe(17e9);
+      } finally {
+        selected.mockRestore();
+      }
+    },
+    60000,
+  );
   it.each([
     ["github", false],
     ["ado", false],

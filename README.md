@@ -168,6 +168,13 @@ requires exact current authority and preserved review digests; it does not
 replay implementation, reclassify local review as backend attestation, or finish
 the task. See the [workspace guide](docs/agents/orchestration-workspace.md).
 
+`orchestrate workspace pr-followup --database <db> --file <operation.json>`
+admits post-publication conflict repairs to the **same** issue-cycle ledger,
+reruns acceptance and a separately metered native review, and performs ordinary
+source-branch updates without merging the PR. Native finish-pr retains ownership
+of observation, feedback snapshots and acknowledgments; neither a saved handoff
+nor a successful push means a live watch or completed development cycle.
+
 Optional revisioned `runtime.issueLimits` adds cumulative **per-issue** AI-credit
 accounting and a ten-cycle plan/implement/review limit across proposal and
 configuration changes. The allowance is ten percent of verified account evidence,

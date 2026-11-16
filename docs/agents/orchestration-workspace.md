@@ -38,6 +38,29 @@ Unknown publication is never replayed; a completed receipt can only be reread
 and reattested. The retained task stays held for independent final proof and
 remote checks. Trusted-local publication is not backend-attested or finished.
 
+### Post-publication conflict and feedback handoff
+
+The published task is not terminal. Keep one native Agency finish-pr owner for
+the exact PR/account. On a conflict handoff, stop/release the workspace service
+and use `workspace pr-followup --database <db> --file <operation.json>`:
+
+1. `{"action":"begin","proposalId":"<digest>","operationId":"<fresh UUID>","expectedHead":"<remote SHA>","targetRevision":"<reported conflicting target SHA>","handoff":{},"plan":"<scoped repair plan>"}` reserves one cycle in the original issue ledger. Replace `handoff` with the actual complete structured native result, including its opaque feedback token and thread-qualified IDs. The operator supplies this trusted-local input, never a worker or review comment.
+2. Resolve only the reported conflict by merging the target into the source, never rebasing or force-pushing. Preserve original commits. Commit the candidate and call `{"action":"review","proposalId":"...","operationId":"...","revision":"<candidate SHA>"}`. Registered host acceptance must pass with nonzero scope before a fresh, read-only native reviewer launches. Reviewer usage settles in the original issue ledger.
+3. Call `{"action":"push","proposalId":"...","operationId":"...","revision":"<same reviewed SHA>"}`. The command checks exact branch, target, original ancestry, approved scopes and a separate clean review before an ordinary fast-forward push and remote readback. Thread-bound work also invokes the installed Agency native read-only snapshot comparison with the exact captured token/account; conflicts or an unavailable checker stop publication. This does not start a second watch. A target move is not permission to merge again.
+4. Resume the same native finish-pr owner. Persist the actual returned result using `{"action":"acknowledge","proposalId":"...","operationId":"...","receipt":{}}`. For thread-bound work, include the exact original acknowledgment as `acknowledgment` and the native receipt confirming its committed token. Conflict-only handoffs have no token: record the actual resumed observation without inventing one.
+
+These are trusted-local observations, not backend attestations. No command marks
+the PR ready, merges it, enables auto-merge, relaxes remote checks, or grants final
+proof. A saved observation is not a live watcher. Review-reserved or push-reserved
+outcomes never automatically replay after a crash. A known blocked review may
+start a fresh counted repair with `begin.localHead` bound to that exact blocked
+candidate; history and credits remain intact. Check again immediately before
+each remote thread resolution through native finish-pr, registering exact
+thread-qualified reply IDs. Checks and remote mutations are separate,
+non-atomic requests; preserve the original token and exact acknowledgment
+payload until the native receipt confirms it. Never manufacture a handled
+baseline from a fresh comments listing.
+
 ```powershell
 sandcastle orchestrate workspace init --database C:\work\orchestration.sqlite --id my-work
 sandcastle orchestrate workspace add --database C:\work\orchestration.sqlite --id api --repository-root C:\work\api --github my-org/api --mode integrated

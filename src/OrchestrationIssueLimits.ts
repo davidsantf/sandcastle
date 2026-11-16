@@ -204,6 +204,34 @@ export function createIssueLimits(options: {
   return {
     key,
     status: () => load().record,
+    /** Host work such as conflict resolution consumes the same issue cycles, not fake model usage. */
+    reserveFollowupCycle(operation: string, branch: string) {
+      if (!operation.trim() || !branch.trim())
+        throw new Error("Exact post-publication operation and branch required");
+      const { version, record } = load();
+      if (
+        !record ||
+        record.issue !== options.issue ||
+        record.account !== policy.account
+      )
+        throw new Error(
+          "Existing exact issue accounting required for PR follow-up",
+        );
+      spent(record);
+      const existing = record.cycles.find(
+        (entry) => entry.invocation === operation,
+      );
+      if (existing) {
+        if (existing.branch !== branch)
+          throw new Error("Follow-up cycle branch changed");
+        return summarizeIssueLimits(record).cyclesUsed!;
+      }
+      if (summarizeIssueLimits(record).cyclesUsed! >= policy.maxCycles)
+        throw new Error("Issue plan/implement/review cycle limit reached (10)");
+      record.cycles.push({ branch, invocation: operation });
+      write(version, record, "issue-pr-followup-cycle-reserved");
+      return summarizeIssueLimits(record).cyclesUsed!;
+    },
     reserve(
       request: OrchestrationWorkerRequest,
       sessionCreditLimit?: number,
