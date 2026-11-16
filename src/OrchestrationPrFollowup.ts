@@ -15,6 +15,7 @@ import {
 } from "./OrchestrationWorkspace.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
 import { readNativeDispatchBinding } from "./OrchestrationNativeDispatch.js";
+import { prWorkerKey } from "./OrchestrationPrWorker.js";
 import type { WorkspaceNativeTickContext } from "./OrchestrationNativeDispatch.js";
 import {
   createIssueLimits,
@@ -526,7 +527,6 @@ export async function runWorkspacePrFollowup(
       };
       const activateCandidate = async () => {
         if (!candidateReuse) return;
-        const { prWorkerKey } = await import("./OrchestrationPrWorker.js");
         const cursorKey = prWorkerKey(config.id, proposal.id);
         const cursor = guarded.read(cursorKey);
         const watch = z
