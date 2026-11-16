@@ -31,6 +31,7 @@ export * from "./OrchestrationNativePublication.js";
 export * from "./OrchestrationNativePublisher.js";
 export * from "./OrchestrationReviewedPublication.js";
 export * from "./OrchestrationPrFollowup.js";
+export * from "./OrchestrationPrWorker.js";
 export * from "./OrchestrationPlanningRecovery.js";
 export * from "./OrchestrationIssueLimits.js";
 export * from "./OrchestrationIssueHistory.js";

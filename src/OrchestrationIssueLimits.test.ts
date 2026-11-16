@@ -91,6 +91,10 @@ describe("durable cumulative issue limits", () => {
     ).toBe(2);
     expect(reopened.status()!.invocations).toEqual(previous.invocations);
     expect(summarizeIssueLimits(reopened.status()!).spentNanoAiu).toBe(12e9);
+    const plan = request("plan", first.task.branch);
+    reopened.reserve(plan);
+    reopened.settle(plan, usage(0));
+    expect(summarizeIssueLimits(reopened.status()!).cyclesUsed).toBe(2);
     const reviewer = request("review", first.task.branch);
     reopened.reserve(reviewer);
     reopened.settle(reviewer, usage(3));

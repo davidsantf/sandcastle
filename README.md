@@ -168,12 +168,14 @@ requires exact current authority and preserved review digests; it does not
 replay implementation, reclassify local review as backend attestation, or finish
 the task. See the [workspace guide](docs/agents/orchestration-workspace.md).
 
-`orchestrate workspace pr-followup --database <db> --file <operation.json>`
-admits post-publication conflict repairs to the **same** issue-cycle ledger,
-reruns acceptance and a separately metered native review, and performs ordinary
-source-branch updates without merging the PR. Native finish-pr retains ownership
-of observation, feedback snapshots and acknowledgments; neither a saved handoff
-nor a successful push means a live watch or completed development cycle.
+An exact-PR `runtime.changeRequests[].followup` opt-in makes the installed worker
+own post-publication observation, scoped conflict/comment planning and fixes,
+acceptance, separate native review, ordinary source updates and thread replies.
+It uses the **same** issue-cycle ledger, stops repeated failures, and never merges
+the PR or enables auto-merge. Native finish-pr is its single polling component;
+durable cursors retain exact snapshots, acknowledgments and uncertain effects.
+`workspace pr-followup` remains the trusted host primitive, not a separate watcher.
+See the [worker lifecycle configuration](docs/agents/orchestration-workspace.md#post-publication-conflict-and-feedback-handoff).
 
 Optional revisioned `runtime.issueLimits` adds cumulative **per-issue** AI-credit
 accounting and a ten-cycle plan/implement/review limit across proposal and

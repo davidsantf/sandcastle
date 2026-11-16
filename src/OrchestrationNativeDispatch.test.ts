@@ -19,9 +19,11 @@ import {
   readNativeDispatchBinding,
 } from "./OrchestrationNativeDispatch.js";
 import { runWorkspacePrFollowup } from "./OrchestrationPrFollowup.js";
+import { prWorkerKey, runWorkspacePrWorker } from "./OrchestrationPrWorker.js";
 import * as nativePublisher from "./OrchestrationNativePublisher.js";
 import * as nativeReview from "./OrchestrationNativeReview.js";
 import * as nativeUsage from "./OrchestrationCopilotUsage.js";
+import * as githubAccount from "./OrchestrationGithubAccount.js";
 import {
   issueLimitsKey,
   issueLimitsRecordSchema,
@@ -67,6 +69,12 @@ vi.mock("node:child_process", async (original) => {
           null,
           args[0] === "--version" ? "GitHub Copilot CLI 1.0.106." : nativeHelp,
         );
+      else if (
+        command === "git" &&
+        args.includes("fetch") &&
+        args.includes("https://github.com/fixture/api.git")
+      )
+        callback(null, "", "");
       else actual.execFile(command, args, options, callback);
     }),
   };
@@ -448,10 +456,10 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
           "fixture review repair",
         );
       } else {
-        expect(request.stage).toBe("review");
+        expect(["review", "plan"]).toContain(request.stage);
         if (failure === "review")
           throw new Error("Fixture reviewer transport interrupted");
-        reviewed++;
+        if (request.stage === "review") reviewed++;
       }
       return {
         branch: request.task.branch,
@@ -643,7 +651,17 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
     };
     return { ...f, configuration, calls, publisher, lifecycleHost };
   }
-  it.each(["restart", "competing", "drift", "unknown", "review"] as const)(
+  it.each([
+    "restart",
+    "competing",
+    "drift",
+    "unknown",
+    "review",
+    "worker",
+    "worker-repair",
+    "worker-lost-push",
+    "worker-conflict",
+  ] as const)(
     "admits actual published lifecycle feedback without a second cycle or ambiguous replay: %s (injected transport)",
     async (mode) => {
       const f = await publicationFixture("github", undefined, false, true);
@@ -669,6 +687,19 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
             },
             runtime: {
               ...current.runtime,
+              ...(mode.startsWith("worker")
+                ? {
+                    changeRequests: current.runtime.changeRequests!.map(
+                      (rule) => ({
+                        ...rule,
+                        followup: {
+                          pullRequests: [91],
+                          reviewComments: "fix" as const,
+                        },
+                      }),
+                    ),
+                  }
+                : {}),
               issueLimits: {
                 account: "fixture-account",
                 creditEnforcement: "none",
@@ -702,7 +733,34 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
           at: new Date().toISOString(),
         });
         const head = git(f.repositoryRoot, "rev-parse", binding.task.branch);
-        const target = git(f.repositoryRoot, "rev-parse", "main");
+        let target = git(f.repositoryRoot, "rev-parse", "main");
+        if (mode === "worker-conflict") {
+          vi.spyOn(
+            githubAccount,
+            "createGithubAccountEnvironment",
+          ).mockReturnValue(async () => ({}));
+          git(f.repositoryRoot, "switch", "main");
+          fs.writeFileSync(
+            path.join(f.repositoryRoot, "src", "value.txt"),
+            "incoming target conflict\n",
+          );
+          fs.writeFileSync(
+            path.join(f.repositoryRoot, "target-only.txt"),
+            "unchanged imported target content\n",
+          );
+          git(f.repositoryRoot, "add", ".");
+          git(
+            f.repositoryRoot,
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "fixture conflicting target",
+          );
+          target = git(f.repositoryRoot, "rev-parse", "HEAD");
+        }
         const command = {
           action: "begin",
           proposalId: lifecycle.proposalId,
@@ -725,6 +783,10 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
                 state: "open",
                 merged: false,
                 draft: true,
+                mergeable:
+                  mode === "worker-conflict" && currentHead === head
+                    ? false
+                    : true,
                 head: {
                   ref: binding.task.branch,
                   sha: currentHead,
@@ -734,6 +796,240 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
               }
             : { state: "open", labels: [] },
         );
+        if (mode.startsWith("worker")) {
+          vi.spyOn(
+            nativeUsage,
+            "createCopilotUsageCollector",
+          ).mockImplementation((request) => ({
+            capture: () => {},
+            finish: async () => ({
+              state: "complete",
+              sessionId: randomUUID(),
+              sessionDigest: digest(request),
+              totalNanoAiu: 123,
+            }),
+          }));
+          let observations = 0;
+          if (mode === "worker-conflict") {
+            const previousInvoke = vi.mocked(run).getMockImplementation()!;
+            vi.mocked(run).mockImplementation(async (options) => {
+              const request: OrchestrationWorkerRequest = JSON.parse(
+                String(options.prompt)
+                  .split("Host request (JSON data):\n")[1]!
+                  .split("\n\nReturn exactly")[0]!,
+              );
+              if (request.stage !== "fix") return previousInvoke(options);
+              const tree = path.join(
+                f.repositoryRoot,
+                ".sandcastle",
+                "worktrees",
+                request.task.branch.replaceAll("/", "-"),
+              );
+              expect(git(tree, "rev-parse", "MERGE_HEAD")).toBe(target);
+              fs.writeFileSync(
+                path.join(tree, "src", "value.txt"),
+                "fixture scoped conflict resolution\n",
+              );
+              return {
+                branch: request.task.branch,
+                iterations: [],
+                stdout: "",
+                commits: [],
+                preservedWorktreePath: tree,
+                output: {
+                  kind: "completed",
+                  artifact: "Injected merge resolution, not live inference.",
+                  contracts: {},
+                  findings: [],
+                },
+              };
+            });
+          }
+          if (mode === "worker-repair") {
+            const previousInvoke = vi.mocked(run).getMockImplementation()!;
+            let fixes = 0;
+            let reviews = 0;
+            vi.mocked(run).mockImplementation(async (options) => {
+              const request: OrchestrationWorkerRequest = JSON.parse(
+                String(options.prompt)
+                  .split("Host request (JSON data):\n")[1]!
+                  .split("\n\nReturn exactly")[0]!,
+              );
+              if (request.stage === "fix") {
+                fixes++;
+                fs.writeFileSync(
+                  path.join(f.repositoryRoot, "src", "value.txt"),
+                  `fixture scoped repair ${fixes}\n`,
+                );
+                git(f.repositoryRoot, "add", "src/value.txt");
+                git(
+                  f.repositoryRoot,
+                  "-c",
+                  "user.name=Fixture",
+                  "-c",
+                  "user.email=fixture@example.invalid",
+                  "commit",
+                  "-m",
+                  `fixture post-PR repair ${fixes}`,
+                );
+                return {
+                  branch: request.task.branch,
+                  iterations: [],
+                  stdout: "",
+                  commits: [],
+                  output: {
+                    kind: "completed",
+                    artifact: "Injected scoped fix, not live inference.",
+                    contracts: {},
+                    findings: [],
+                  },
+                };
+              }
+              const result = await previousInvoke(options);
+              if (request.stage === "review" && reviews++ === 0)
+                return {
+                  ...result,
+                  output: {
+                    kind: "completed",
+                    artifact: "Injected separate review finding.",
+                    contracts: {},
+                    findings: [
+                      "Scoped off-by-one fixture regression requires correction",
+                    ],
+                  },
+                };
+              return result;
+            });
+          }
+          const observedHeads: string[] = [];
+          let pushes = 0;
+          const tick = createWorkspaceNativeTick({
+            githubWorkflowTransport: github,
+            invoke: run,
+            prObserver: async (request) => {
+              request.spawned(process.pid);
+              observedHeads.push(currentHead);
+              observations++;
+              return {
+                schemaVersion: 1,
+                outcome: observations === 1 ? "handed_off" : "waiting",
+                feedback: { snapshotToken: null },
+                nativeText:
+                  "Injected native handoff, not live inference or remote writes.",
+              };
+            },
+            prPush: async (revision, branch) => {
+              expect(branch).toBe(binding.task.branch);
+              currentHead = revision;
+              pushes++;
+              if (mode === "worker-lost-push" && pushes === 1)
+                throw new Error(
+                  "Injected lost push response after remote update",
+                );
+            },
+          });
+          let outcome: Awaited<ReturnType<typeof tick>> | undefined;
+          if (mode === "worker-lost-push") {
+            await expect(
+              runLocalOrchestrationPass({
+                configuration: config,
+                store: f.store,
+                tick: async (context) => {
+                  await tick({ ...context, journalPath: f.filename });
+                },
+              }),
+            ).resolves.toMatchObject({ state: "blocked", passes: 0 });
+          }
+          await runLocalOrchestrationPass({
+            configuration: config,
+            store: f.store,
+            tick: async (context) => {
+              outcome = await tick({ ...context, journalPath: f.filename });
+            },
+          });
+          expect(outcome).toMatchObject({
+            postPublication: { state: "waiting" },
+          });
+          expect(observations).toBe(2);
+          expect(observedHeads).toEqual([head, currentHead]);
+          expect(currentHead).not.toBe(head);
+          expect(pushes).toBe(1);
+          if (mode === "worker-conflict") {
+            expect(
+              git(f.repositoryRoot, "show", `${currentHead}:target-only.txt`),
+            ).toBe("unchanged imported target content");
+            expect(
+              git(
+                f.repositoryRoot,
+                "rev-list",
+                "--parents",
+                "-n",
+                "1",
+                currentHead,
+              ).split(" "),
+            ).toEqual([currentHead, head, target]);
+          }
+          const charged = issueLimitsRecordSchema.parse(
+            f.store.read(limitsKey).value,
+          );
+          const cycles = mode === "worker-repair" ? 2 : 1;
+          expect(charged.cycles).toHaveLength(cycles);
+          expect(charged.invocations.map((entry) => entry.stage)).toEqual(
+            Array.from({ length: cycles }, () => [
+              "plan",
+              "fix",
+              "review",
+            ]).flat(),
+          );
+          expect(
+            charged.invocations.every(
+              (entry) =>
+                [3, 4].includes(entry.cycle) && entry.state === "settled",
+            ),
+          ).toBe(true);
+          expect(f.publisher.create).toHaveBeenCalledOnce();
+          const paidCalls = vi.mocked(run).mock.calls.length;
+          await runLocalOrchestrationPass({
+            configuration: config,
+            store: f.store,
+            tick: async (context) => {
+              await tick({ ...context, journalPath: f.filename });
+            },
+          });
+          expect(observations).toBe(3);
+          expect(vi.mocked(run).mock.calls).toHaveLength(paidCalls);
+          expect(
+            issueLimitsRecordSchema.parse(f.store.read(limitsKey).value).cycles,
+          ).toHaveLength(cycles);
+          const cursorKey = prWorkerKey(config.id, lifecycle.proposalId);
+          const cursor = f.store.read(cursorKey);
+          f.store.compareAndSwap(
+            cursorKey,
+            cursor.version,
+            {
+              ...cursor.value!,
+              state: "observing",
+              childPid: process.pid,
+              observerHostname: os.hostname(),
+            },
+            { kind: "fixture-live-observer", at: new Date().toISOString() },
+          );
+          await runLocalOrchestrationPass({
+            configuration: config,
+            store: f.store,
+            tick: async (context) => {
+              await expect(
+                runWorkspacePrWorker(
+                  { ...context, journalPath: f.filename },
+                  lifecycle.proposalId,
+                  { github },
+                ),
+              ).rejects.toThrow("second owner");
+            },
+          });
+          expect(observations).toBe(3);
+          return;
+        }
         const begun = await runWorkspacePrFollowup(f.filename, command, {
           github,
         });

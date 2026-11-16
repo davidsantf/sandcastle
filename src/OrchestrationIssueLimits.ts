@@ -79,6 +79,7 @@ export const issueLimitsRecordSchema = z
         z.strictObject({
           branch: z.string().min(1),
           invocation: z.string().min(1),
+          kind: z.literal("pr-followup").optional(),
         }),
       )
       .max(10),
@@ -228,7 +229,11 @@ export function createIssueLimits(options: {
       }
       if (summarizeIssueLimits(record).cyclesUsed! >= policy.maxCycles)
         throw new Error("Issue plan/implement/review cycle limit reached (10)");
-      record.cycles.push({ branch, invocation: operation });
+      record.cycles.push({
+        branch,
+        invocation: operation,
+        kind: "pr-followup",
+      });
       write(version, record, "issue-pr-followup-cycle-reserved");
       return summarizeIssueLimits(record).cyclesUsed!;
     },
@@ -308,12 +313,18 @@ export function createIssueLimits(options: {
         throw new Error(
           "A fresh scoped repair plan is required before another implementation cycle",
         );
+      const currentCycle = summarizeIssueLimits(record).cyclesUsed!;
+      const prepaidFollowup =
+        record.cycles.at(-1)?.kind === "pr-followup" &&
+        record.cycles.at(-1)?.branch === request.task.branch &&
+        !record.invocations.some((entry) => entry.cycle === currentCycle);
       const startsCycle =
-        !last ||
-        (!!record.cycleBaseline && record.cycles.length === 0) ||
-        last.branch !== request.task.branch ||
-        (["specify", "plan"].includes(request.stage) &&
-          last?.stage === "review");
+        !prepaidFollowup &&
+        (!last ||
+          (!!record.cycleBaseline && record.cycles.length === 0) ||
+          last.branch !== request.task.branch ||
+          (["specify", "plan"].includes(request.stage) &&
+            last?.stage === "review"));
       if (startsCycle) {
         if (summarizeIssueLimits(record).cyclesUsed! >= policy.maxCycles)
           throw new Error(

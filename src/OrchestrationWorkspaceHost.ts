@@ -1,5 +1,6 @@
 import {
   createWorkspaceNativeDispatcher,
+  readNativeDispatchBinding,
   type WorkspaceNativeTickContext,
 } from "./OrchestrationNativeDispatch.js";
 import type { run } from "./run.js";
@@ -39,6 +40,10 @@ import { digest } from "./MultiProjectProtocol.js";
 import type { OrchestrationProposal } from "./OrchestrationProposal.js";
 import type { OrchestrationDiscoveredItem } from "./OrchestrationDiscovery.js";
 import { retainedGithubWorkflowAdmission } from "./OrchestrationWorkflowContract.js";
+import {
+  runWorkspacePrWorker,
+  type NativePrObserver,
+} from "./OrchestrationPrWorker.js";
 
 export function workspaceProposalPolicyDecision(
   configuration: WorkspaceConfiguration,
@@ -315,6 +320,12 @@ export function createWorkspaceNativeTick(
     invoke?: typeof run;
     githubWorkflowTransport?: GithubWorkflowTransport;
     lifecycleHost?: WorkspaceNativeLifecycleHost;
+    prObserver?: NativePrObserver;
+    prPush?: (
+      revision: string,
+      branch: string,
+      signal: AbortSignal,
+    ) => Promise<void>;
   } = {},
 ) {
   return async (context: WorkspaceNativeTickContext) => {
@@ -372,6 +383,48 @@ export function createWorkspaceNativeTick(
           "No supported discovery source has an active exact discover grant",
         ],
       };
+    if (configuration.focus.mode === "execute") {
+      const followup = retained.find((lifecycle) =>
+        lifecycle.tasks.some(
+          (task) =>
+            task.pullRequest &&
+            configuration.runtime.changeRequests?.some(
+              (rule) =>
+                rule.followup?.pullRequests.includes(task.pullRequest!) &&
+                rule.sourceId ===
+                  readNativeDispatchBinding(
+                    context.store,
+                    configuration.id,
+                    lifecycle.proposalId,
+                  ).proposal.source.sourceId,
+            ),
+        ),
+      );
+      if (followup) {
+        const result = await runWorkspacePrWorker(
+          context,
+          followup.proposalId,
+          {
+            github: options.githubWorkflowTransport,
+            invoke: options.invoke,
+            observe: options.prObserver,
+            push: options.prPush,
+          },
+        );
+        return {
+          status:
+            result.state === "blocked"
+              ? ("blocked" as const)
+              : ("running" as const),
+          evaluatedSources: 1,
+          proposals: [],
+          lifecycles: dispatcher.summaries(),
+          diagnostics,
+          readiness: null,
+          postPublication: result,
+        };
+      }
+    }
     const planner = configuredWorkspacePlanner(
       configuration,
       transport,

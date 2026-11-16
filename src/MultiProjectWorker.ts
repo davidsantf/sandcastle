@@ -82,6 +82,7 @@ export function createSandcastleOrchestrationWorker(options: {
   executionControls?: CopilotExecutionControls;
   observeUsage?: (usage: IssueUsage) => Promise<void>;
   requireUsage?: boolean;
+  recordLocalChanges?: typeof recordScopedLocalChanges;
   model?: string;
   attestExecution?: (
     request: OrchestrationWorkerRequest,
@@ -173,7 +174,7 @@ export function createSandcastleOrchestrationWorker(options: {
         !["implement", "fix"].includes(request.stage)
       )
         return { kind: "unknown", reason: "unexpected uncommitted worktree" };
-      await recordScopedLocalChanges(
+      await (options.recordLocalChanges ?? recordScopedLocalChanges)(
         result.preservedWorktreePath,
         request,
         signal,
@@ -256,6 +257,8 @@ export function createDevsquadOrchestrationWorker(options: {
     ): number | undefined;
     settle(request: OrchestrationWorkerRequest, usage: IssueUsage): void;
   };
+  /** Trusted host hook for committing an already fenced target merge; never supplied by a worker. */
+  recordLocalChanges?: typeof recordScopedLocalChanges;
 }) {
   const executionControls = options.executionControls
     ? copilotExecutionControlsSchema.parse(options.executionControls)
@@ -432,6 +435,7 @@ export function createDevsquadOrchestrationWorker(options: {
             },
             sandbox: options.sandbox,
             invoke: options.invoke,
+            recordLocalChanges: options.recordLocalChanges,
           })(captured, signal);
           if (
             signal.aborted ||

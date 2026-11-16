@@ -40,9 +40,54 @@ remote checks. Trusted-local publication is not backend-attested or finished.
 
 ### Post-publication conflict and feedback handoff
 
-The published task is not terminal. Keep one native Agency finish-pr owner for
-the exact PR/account. On a conflict handoff, stop/release the workspace service
-and use `workspace pr-followup --database <db> --file <operation.json>`:
+The published task is not terminal. To enable the **installed worker** loop, add
+an exact PR allowlist to its existing source publication rule through revisioned
+configuration:
+
+```json
+{
+  "sourceId": "my-source",
+  "targetBranch": "main",
+  "draft": true,
+  "publicationReadiness": "trusted-local-reviewed",
+  "followup": { "pullRequests": [123], "reviewComments": "fix" }
+}
+```
+
+The stock workspace tick selects this published lifecycle before new intake.
+It owns one native Agency finish-pr process under the workspace service owner.
+The observer runs outside a Git checkout, so its mechanical target merge/push
+path is unavailable. The host merges the exact reported conflicting target into
+the source (never rebase/force-push), permits model edits only in original scopes,
+and verifies any imported out-of-scope files exactly match the target. Clean
+target advancement alone never authorizes a merge.
+
+Each captured batch reserves one cycle in the original issue ledger, shared by
+its native plan/fix/separate-review calls. Registered acceptance must pass with
+nonzero scope. Known actionable acceptance/review failures start a new counted
+repair from the retained failed candidate; repeated normalized failures and the
+existing ten-cycle ceiling stop the loop. Financial caps, if configured for
+another workflow, remain enforced.
+
+After review, the worker checks the original native snapshot, ordinarily updates
+the same source branch, posts attributed per-thread responses, checks freshness
+again before resolving review threads, and resumes native observation with exact
+thread-qualified reply IDs. Out-of-scope work is explained/deferred rather than
+implemented. No ready transition, PR merge, auto-merge or final attestation is
+granted.
+
+CAS-protected cursors persist admission, child PID/host, exact pending
+acknowledgment and each reply/resolution reservation. Restart refuses a second
+observer when the old process may survive. Reserved model phases never replay.
+A lost push response is recovered only by exact same-PR/head readback, without
+another push; uncertain replies require an exact unique account/body/marker
+match, and uncertain resolutions are reread. Unknown evidence stops. A worker
+pass deadline interrupts observation; only a verified running process is a live
+watch, not its saved journal.
+
+`workspace pr-followup --database <db> --file <operation.json>` exposes the same
+trusted host primitives for a **stopped/released** service. Do not start a second
+watcher beside the worker:
 
 1. `{"action":"begin","proposalId":"<digest>","operationId":"<fresh UUID>","expectedHead":"<remote SHA>","targetRevision":"<reported conflicting target SHA>","handoff":{},"plan":"<scoped repair plan>"}` reserves one cycle in the original issue ledger. Replace `handoff` with the actual complete structured native result, including its opaque feedback token and thread-qualified IDs. The operator supplies this trusted-local input, never a worker or review comment.
 2. Resolve only the reported conflict by merging the target into the source, never rebasing or force-pushing. Preserve original commits. Commit the candidate and call `{"action":"review","proposalId":"...","operationId":"...","revision":"<candidate SHA>"}`. Registered host acceptance must pass with nonzero scope before a fresh, read-only native reviewer launches. Reviewer usage settles in the original issue ledger.
@@ -51,8 +96,9 @@ and use `workspace pr-followup --database <db> --file <operation.json>`:
 
 These are trusted-local observations, not backend attestations. No command marks
 the PR ready, merges it, enables auto-merge, relaxes remote checks, or grants final
-proof. A saved observation is not a live watcher. Review-reserved or push-reserved
-outcomes never automatically replay after a crash. A known blocked review may
+proof. A saved observation is not a live watcher. Review-reserved outcomes never
+automatically replay after a crash; push recovery reads back without repushing.
+A known blocked review may
 start a fresh counted repair with `begin.localHead` bound to that exact blocked
 candidate; history and credits remain intact. Check again immediately before
 each remote thread resolution through native finish-pr, registering exact
