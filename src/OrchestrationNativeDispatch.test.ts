@@ -7,6 +7,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import * as nativeValidation from "./OrchestrationNativeValidation.js";
 import { run } from "./run.js";
 import {
   OrchestrationWorkspaceStore,
@@ -67,6 +68,36 @@ const controlledHelp =
   "--agent --model --plugin-dir --max-ai-credits --max-autopilot-continues --available-tools --allow-tool --deny-tool --disable-builtin-mcps --disable-mcp-server --no-custom-instructions --no-auto-update --no-ask-user --disallow-temp-dir --sync-session";
 let nativeHelp = controlledHelp;
 let failFixtureTargetFetch = false;
+
+/** Reconstruct the explicitly pre-binding inputs, not a self-referential hash. */
+function assertPostPrEvidence(request: OrchestrationWorkerRequest) {
+  const { evidenceBinding, ...implementation } = JSON.parse(
+    request.artifacts.implement!,
+  );
+  const artifacts = {
+    ...request.artifacts,
+    implement: JSON.stringify(implementation),
+  };
+  expect(evidenceBinding).toMatchObject({
+    schemaVersion: 1,
+    invocation: request.invocation,
+    intent: request.intent,
+    projectId: request.project.id,
+    taskId: request.task.id,
+    branch: request.task.branch,
+    revision: request.revision,
+    baseRevision: request.baseRevision,
+    scopes: request.task.scopes,
+    sourceTimestamp: null,
+    artifactsDigest: digest(artifacts),
+    contractsDigest: digest(request.contracts),
+    preBindingRequestDigest: digest({ ...request, artifacts }),
+    validation: JSON.parse(request.artifacts.verify!),
+    provenance: implementation.provenance,
+  });
+  expect(implementation).toHaveProperty("retainedImplementation");
+  return { evidenceBinding, implementation };
+}
 
 vi.mock("./run.js", () => ({ run: vi.fn() }));
 vi.mock("node:child_process", async (original) => {
@@ -679,6 +710,9 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
     "unknown",
     "quarantine",
     "review",
+    "evidence-revision",
+    "evidence-coverage",
+    "evidence-checks",
     "worker",
     "worker-repair",
     "worker-lost-push",
@@ -886,6 +920,7 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
                   .split("\n\nReturn exactly")[0]!,
               );
               if (request.stage === "review") {
+                assertPostPrEvidence(request);
                 const evidence = JSON.parse(
                   request.artifacts.implement!,
                 ).provenance;
@@ -1569,6 +1604,35 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
                   ).stage,
               ),
           ).toEqual(["review"]);
+          const reusedRequest: OrchestrationWorkerRequest = JSON.parse(
+            String(vi.mocked(run).mock.calls.slice(calls)[0]![0].prompt)
+              .split("Host request (JSON data):\n")[1]!
+              .split("\n\nReturn exactly")[0]!,
+          );
+          const { implementation } = assertPostPrEvidence(reusedRequest);
+          expect(implementation.postPublicationFix).toMatchObject({
+            kind: "completed",
+            artifact:
+              "Injected previously retained candidate receipt, not live inference.",
+          });
+          expect(implementation.provenance).toMatchObject({
+            remoteHead: head,
+            retainedLocalHead: head,
+            revision: head,
+            targetRevision: target,
+            parents: git(
+              f.repositoryRoot,
+              "show",
+              "-s",
+              "--format=%P",
+              head,
+            ).split(" "),
+            changedPaths: ["src/value.txt"],
+            diffAgainstRetainedHead: "",
+          });
+          expect(implementation.provenance.diffAgainstTarget).toContain(
+            "+fixture implementation",
+          );
           expect(
             limits
               .status()!
@@ -1579,7 +1643,40 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
           ]);
           return;
         }
-        if (mode === "restart") {
+        if (mode.startsWith("evidence-")) {
+          const validate = nativeValidation.runNativeLocalValidation;
+          vi.spyOn(
+            nativeValidation,
+            "runNativeLocalValidation",
+          ).mockImplementation(async (options) => {
+            const validation = (await validate(options))!;
+            if (mode === "evidence-revision")
+              return { ...validation, revision: "f".repeat(40) };
+            if (mode === "evidence-coverage")
+              return {
+                ...validation,
+                evaluatedScope: validation.evaluatedScope + 1,
+              };
+            return { ...validation, checks: [] };
+          });
+          const calls = vi.mocked(run).mock.calls.length;
+          await expect(
+            runWorkspacePrFollowup(
+              f.filename,
+              {
+                action: "review",
+                proposalId: command.proposalId,
+                operationId: command.operationId,
+                revision: head,
+              },
+              { github },
+            ),
+          ).rejects.toThrow(/review evidence/i);
+          expect(vi.mocked(run).mock.calls).toHaveLength(calls);
+          expect(f.store.read(begun.key).value).toMatchObject({
+            state: "reserved",
+          });
+        } else if (mode === "restart") {
           expect(
             await runWorkspacePrFollowup(f.filename, command, { github }),
           ).toEqual(begun);
@@ -1655,6 +1752,17 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
             { github },
           );
           expect(reviewed).toMatchObject({ state: "reviewed", cycle: 3 });
+          const request: OrchestrationWorkerRequest = JSON.parse(
+            String(vi.mocked(run).mock.calls.at(-1)![0].prompt)
+              .split("Host request (JSON data):\n")[1]!
+              .split("\n\nReturn exactly")[0]!,
+          );
+          assertPostPrEvidence(request);
+          expect(
+            f.store.read(
+              `local-execution/${digest([config.id, request.invocation])}`,
+            ).value,
+          ).toMatchObject({ requestDigest: digest(request) });
           const accounting = issueLimitsRecordSchema.parse(
             f.store.read(limitsKey).value,
           );
@@ -2469,9 +2577,19 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
             "fixture scoped acceptance repair",
           );
         } else if (request.stage === "review") {
-          expect(JSON.parse(request.artifacts.verify!).validation.state).toBe(
-            "passed",
-          );
+          const verification = JSON.parse(request.artifacts.verify!);
+          expect(verification.validation.state).toBe("passed");
+          expect(verification.evidenceBinding).toMatchObject({
+            producer: "initial-review",
+            revision: request.revision,
+            attempt: 2,
+            validationDigest: digest(verification.validation),
+          });
+          expect(
+            f.store.read(
+              `local-execution/${digest([configuration.id, request.invocation])}`,
+            ).value,
+          ).toMatchObject({ requestDigest: digest(request) });
         } else {
           expect(request.stage).toBe("plan");
         }
@@ -2718,107 +2836,168 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", ()
       }
     },
   );
-  it("runs a real separate reviewer invocation after actual validation on the public native path without manufacturing critical proof", async () => {
-    const f = await fixture("github", "execute", true, controls);
-    const check = {
-      projectId: "api",
-      label: "regression",
-      executable: process.execPath,
-      args: [
-        "-e",
-        "console.log(JSON.stringify({schemaVersion:1,state:'passed',evaluatedScope:2}))",
-      ],
-      timeoutMs: 3000,
-    };
-    const configuration = updateWorkspaceConfiguration(
-      f.store,
-      f.configuration.revision,
-      (current) => ({
-        ...current,
-        taskTemplates: current.taskTemplates.map((task) => ({
-          ...task,
+  it.each(["valid", "revision", "configuration", "coverage"] as const)(
+    "initial-review evidence runs a real separate reviewer invocation after actual validation on the public native path without manufacturing critical proof: %s",
+    async (mode) => {
+      const f = await fixture("github", "execute", true, controls);
+      const check = {
+        projectId: "api",
+        label: "regression",
+        executable: process.execPath,
+        args: [
+          "-e",
+          "console.log(JSON.stringify({schemaVersion:1,state:'passed',evaluatedScope:2}))",
+        ],
+        timeoutMs: 3000,
+      };
+      const configuration = updateWorkspaceConfiguration(
+        f.store,
+        f.configuration.revision,
+        (current) => ({
+          ...current,
+          taskTemplates: current.taskTemplates.map((task) => ({
+            ...task,
+            acceptance: [
+              {
+                label: check.label,
+                command: JSON.stringify([check.executable, ...check.args]),
+              },
+            ],
+          })),
+          runtime: {
+            ...current.runtime,
+            localValidation: [check],
+            reviewLoop: { maxIterations: 10 },
+          },
+        }),
+      );
+      const observed = f.queue.ingest(f.item, configuration.revision);
+      const planned = await f.queue.plan(
+        observed.id,
+        async () => ({
+          ...artifacts,
           acceptance: [
             {
-              label: check.label,
-              command: JSON.stringify([check.executable, ...check.args]),
+              criterion: "Actual host regression",
+              verification: `Run configured host check: ${configuration.taskTemplates[0]!.acceptance[0]!.command}`,
             },
           ],
-        })),
-        runtime: {
-          ...current.runtime,
-          localValidation: [check],
-          reviewLoop: { maxIterations: 10 },
-        },
-      }),
-    );
-    const observed = f.queue.ingest(f.item, configuration.revision);
-    const planned = await f.queue.plan(
-      observed.id,
-      async () => ({
-        ...artifacts,
-        acceptance: [
-          {
-            criterion: "Actual host regression",
-            verification: `Run configured host check: ${configuration.taskTemplates[0]!.acceptance[0]!.command}`,
-          },
-        ],
-      }),
-      signal(),
-    );
-    f.queue.review({
-      proposalId: planned.id,
-      proposalDigest: planned.digest!,
-      sourceRevision: planned.sourceRevision,
-      configurationRevision: configuration.revision,
-      decision: "approve",
-    });
-    const implement = vi.mocked(run).getMockImplementation()!;
-    const phases: string[] = [];
-    vi.mocked(run).mockImplementation(async (options) => {
-      const request: OrchestrationWorkerRequest = JSON.parse(
-        String(options.prompt)
-          .split("Host request (JSON data):\n")[1]!
-          .split("\n\nReturn exactly")[0]!,
+        }),
+        signal(),
       );
-      phases.push(request.stage);
-      if (request.stage !== "review") return implement(options);
-      expect(request.artifacts).toMatchObject({
-        specify: artifacts.specification,
-        plan: artifacts.plan,
+      f.queue.review({
+        proposalId: planned.id,
+        proposalDigest: planned.digest!,
+        sourceRevision: planned.sourceRevision,
+        configurationRevision: configuration.revision,
+        decision: "approve",
       });
-      expect(request.task.scopes).toEqual(["src"]);
-      const argv = options.agent.buildPrintCommand({
-        prompt: "fixture",
-        dangerouslySkipPermissions: true,
-      }).process!.args;
-      expect(argv.join("\0")).toContain("--deny-tool\0apply_patch");
-      return {
-        branch: request.task.branch,
-        iterations: [],
-        stdout: "",
-        commits: [],
-        output: {
-          kind: "completed",
-          artifact:
-            "Exact commit reviewed against plan and actual validation; no findings.",
-          contracts: {},
-          findings: [],
-        },
-      };
-    });
-    const result = await f.pass(configuration);
-    expect(phases).toEqual(["implement", "review"]);
-    expect(result.result!.lifecycles[0]!.tasks[0]).toMatchObject({
-      status: "needs-input",
-      implementationRecorded: true,
-      localValidation: { state: "passed", evaluatedScope: 2 },
-    });
-    expect(result.result!.lifecycles[0]!.tasks[0]!.reason).toContain(
-      "independent",
-    );
-    await f.pass(configuration);
-    expect(phases).toEqual(["implement", "review"]);
-  });
+      if (mode !== "valid") {
+        const validate = nativeValidation.runNativeLocalValidation;
+        vi.spyOn(
+          nativeValidation,
+          "runNativeLocalValidation",
+        ).mockImplementation(async (options) => {
+          const validation = await validate(options);
+          if (!validation) return validation;
+          return {
+            ...validation,
+            ...(mode === "revision" ? { revision: "f".repeat(40) } : {}),
+            ...(mode === "configuration"
+              ? { configurationRevision: configuration.revision + 1 }
+              : {}),
+            ...(mode === "coverage"
+              ? { evaluatedScope: validation.evaluatedScope + 1 }
+              : {}),
+          };
+        });
+      }
+      const implement = vi.mocked(run).getMockImplementation()!;
+      const phases: string[] = [];
+      vi.mocked(run).mockImplementation(async (options) => {
+        const request: OrchestrationWorkerRequest = JSON.parse(
+          String(options.prompt)
+            .split("Host request (JSON data):\n")[1]!
+            .split("\n\nReturn exactly")[0]!,
+        );
+        phases.push(request.stage);
+        if (request.stage !== "review") return implement(options);
+        expect(request.artifacts).toMatchObject({
+          specify: artifacts.specification,
+          plan: artifacts.plan,
+        });
+        expect(request.task.scopes).toEqual(["src"]);
+        const { evidenceBinding, ...verification } = JSON.parse(
+          request.artifacts.verify!,
+        );
+        const preBinding = structuredClone(request);
+        preBinding.artifacts.verify = JSON.stringify(verification);
+        expect(evidenceBinding).toMatchObject({
+          schemaVersion: 1,
+          producer: "initial-review",
+          invocation: request.invocation,
+          intent: request.intent,
+          revision: request.revision,
+          baseRevision: request.baseRevision,
+          scopes: request.task.scopes,
+          preBindingRequestDigest: digest(preBinding),
+          artifactsDigest: digest(preBinding.artifacts),
+          contractsDigest: digest(request.contracts),
+          validationDigest: digest(verification.validation),
+          validation: verification.validation,
+          trust: "trusted-local",
+          backendAttested: false,
+        });
+        expect(
+          f.store.read(
+            `local-execution/${digest([configuration.id, request.invocation])}`,
+          ).value,
+        ).toMatchObject({ requestDigest: digest(request) });
+        const argv = options.agent.buildPrintCommand({
+          prompt: "fixture",
+          dangerouslySkipPermissions: true,
+        }).process!.args;
+        expect(argv.join("\0")).toContain("--deny-tool\0apply_patch");
+        return {
+          branch: request.task.branch,
+          iterations: [],
+          stdout: "",
+          commits: [],
+          output: {
+            kind: "completed",
+            artifact:
+              "Exact commit reviewed against plan and actual validation; no findings.",
+            contracts: {},
+            findings: [],
+          },
+        };
+      });
+      const result = await f.pass(configuration);
+      if (mode !== "valid") {
+        expect(phases).toEqual(["implement"]);
+        const record = nativeReview.readNativeReviewRecord(
+          f.store,
+          nativeReview.nativeReviewKey(configuration.id, "assigned/api/1"),
+        )!;
+        expect(record.state).not.toBe("clean");
+        expect(record.history).toEqual([]);
+        await f.pass(configuration);
+        expect(phases).toEqual(["implement"]);
+        return;
+      }
+      expect(phases).toEqual(["implement", "review"]);
+      expect(result.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+        status: "needs-input",
+        implementationRecorded: true,
+        localValidation: { state: "passed", evaluatedScope: 2 },
+      });
+      expect(result.result!.lifecycles[0]!.tasks[0]!.reason).toContain(
+        "independent",
+      );
+      await f.pass(configuration);
+      expect(phases).toEqual(["implement", "review"]);
+    },
+  );
   it.each(["passed", "failed"] as const)(
     "runs the registered actual host check after implementation and records %s without granting independent proof",
     async (state) => {

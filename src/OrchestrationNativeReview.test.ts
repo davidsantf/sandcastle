@@ -124,6 +124,132 @@ function fixture() {
 }
 
 describe("bounded native named reviewer/fix loop", () => {
+  it("initial-review evidence binds the actual request before durable reservation with minimal validation", async () => {
+    const f = fixture();
+    f.validate.mockResolvedValue({
+      state: "passed",
+      evaluatedScope: 3,
+      checks: [{ state: "passed" }],
+    });
+    expect((await runNativeReviewLoop(f.options)).state).toBe("clean");
+    const input = f.execute.mock.calls[0]![0];
+    const { evidenceBinding, ...wrapper } = JSON.parse(input.artifacts.verify!);
+    const preBinding = structuredClone(input);
+    preBinding.artifacts.verify = JSON.stringify(wrapper);
+    expect(evidenceBinding).toMatchObject({
+      schemaVersion: 1,
+      producer: "initial-review",
+      invocation: input.invocation,
+      intent: input.intent,
+      revision: revision(1),
+      baseRevision: revision(0),
+      binding: f.record().binding,
+      bindingDigest: f.record().bindingDigest,
+      initialRevision: revision(1),
+      attempt: 1,
+      approvedArtifactsDigest: digest(f.options.request.artifacts),
+      originalImplementationInvocation: f.options.request.invocation,
+      originalImplementationRequestDigest: digest(f.options.request),
+      preBindingRequestDigest: digest(preBinding),
+      artifactsDigest: digest(preBinding.artifacts),
+      contractsDigest: digest(input.contracts),
+      validationDigest: digest(wrapper.validation),
+      validation: {
+        revision: null,
+        configurationRevision: null,
+        commandsDigest: null,
+        checks: [
+          {
+            name: null,
+            state: "passed",
+            exitCode: null,
+            evaluatedScope: null,
+            stdoutDigest: null,
+            stderrDigest: null,
+          },
+        ],
+      },
+      sourceTimestamp: null,
+      trust: "trusted-local",
+      backendAttested: false,
+    });
+    expect(input.task.baseBranch).toBe("main");
+    expect(f.record().history[0]!.requestDigest).toBe(digest(input));
+    expect(input.intent).toBe(
+      digest({
+        bindingDigest: f.record().bindingDigest,
+        revision: revision(1),
+        attempt: 1,
+        stage: "review",
+        validation: wrapper.validation,
+        findings: [],
+      }),
+    );
+  });
+
+  it.each([
+    { revision: revision(2) },
+    { configurationRevision: 8 },
+    { checks: [{ state: "passed", evaluatedScope: 2 }] },
+    { commandsDigest: "malformed" },
+    { checks: [{ state: "passed", exitCode: 1 }] },
+  ])(
+    "initial-review evidence blocks contradictory available validation before review reservation: %j",
+    async (metadata) => {
+      const f = fixture();
+      f.validate.mockResolvedValue({ ...positive, ...metadata });
+      expect((await runNativeReviewLoop(f.options)).state).not.toBe("clean");
+      expect(f.execute).not.toHaveBeenCalled();
+      expect(f.record().history).toEqual([]);
+      await runNativeReviewLoop(f.options);
+      expect(f.execute).not.toHaveBeenCalled();
+    },
+  );
+
+  it("initial-review evidence detects mutation of the final bound dispatched request", async () => {
+    const f = fixture();
+    f.execute.mockImplementation(async (input) => {
+      input.artifacts.verify = JSON.stringify({
+        ...JSON.parse(input.artifacts.verify!),
+        evidenceBinding: { permission: "clean" },
+      });
+      return completed();
+    });
+    expect(await runNativeReviewLoop(f.options)).toMatchObject({
+      state: "unknown",
+      evidence: expect.stringContaining("request binding changed"),
+    });
+    expect(f.record().history[0]!.state).toBe("reserved");
+    await runNativeReviewLoop(f.options);
+    expect(f.execute).toHaveBeenCalledOnce();
+  });
+
+  it.each(["clean", "unknown"] as const)(
+    "initial-review evidence preserves legacy %s records without backfill or replay",
+    async (state) => {
+      const f = fixture();
+      await runNativeReviewLoop(f.options);
+      const legacy = f.record();
+      legacy.state = state;
+      legacy.history[0]!.requestDigest = digest(
+        "legacy request without envelope",
+      );
+      if (state === "unknown") {
+        legacy.blockedNotified = true;
+        legacy.history[0]!.state = "reserved";
+        delete legacy.history[0]!.receipt;
+        delete legacy.history[0]!.resultingRevision;
+      }
+      f.replace(legacy);
+      f.execute.mockClear();
+      f.validate.mockClear();
+      expect((await runNativeReviewLoop(f.options)).state).toBe(state);
+      expect(f.record()).toEqual(legacy);
+      expect(f.execute).not.toHaveBeenCalled();
+      expect(f.validate).not.toHaveBeenCalled();
+    },
+  );
+
   const interruptedRepair = async () => {
     const f = fixture();
     f.options.repairValidation = true;
@@ -278,14 +404,25 @@ describe("bounded native named reviewer/fix loop", () => {
     );
     f.execute.mockImplementation(async (input) => {
       if (input.stage === "fix") f.setRevision(revision(2));
-      if (input.stage === "plan" || input.stage === "fix")
+      if (input.stage === "plan" || input.stage === "fix") {
         expect(input.failures.join("\n")).toContain(
           "original reservation must reconcile after drift",
         );
-      if (input.stage === "review")
-        expect(JSON.parse(input.artifacts.verify!).validation.state).toBe(
-          "passed",
+        expect(JSON.parse(input.artifacts.verify!)).not.toHaveProperty(
+          "evidenceBinding",
         );
+      }
+      if (input.stage === "review") {
+        expect(JSON.parse(input.artifacts.verify!)).toMatchObject({
+          validation: { state: "passed" },
+          evidenceBinding: {
+            producer: "initial-review",
+            revision: revision(2),
+            initialRevision: revision(1),
+            attempt: 2,
+          },
+        });
+      }
       return completed();
     });
     expect(await runNativeReviewLoop(f.options)).toMatchObject({

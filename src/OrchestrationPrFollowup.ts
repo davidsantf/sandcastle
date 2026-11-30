@@ -36,6 +36,7 @@ import {
 } from "./OrchestrationNativeHost.js";
 import { noSandbox } from "./sandboxes/no-sandbox.js";
 import { runNativeLocalValidation } from "./OrchestrationNativeValidation.js";
+import { buildPostPrReviewEvidence } from "./OrchestrationReviewEvidence.js";
 import { createGithubAccountEnvironment } from "./OrchestrationGithubAccount.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
 import type { run } from "./run.js";
@@ -1451,6 +1452,11 @@ export async function runWorkspacePrFollowup(
         contracts: {},
         failures: [],
       };
+      const evidenceBinding = buildPostPrReviewEvidence(request);
+      request.artifacts.implement = JSON.stringify({
+        ...JSON.parse(request.artifacts.implement!),
+        evidenceBinding,
+      });
       write({ ...record, revision, validation, state: "review-reserved" });
       const worker = makeWorker();
       const review = await worker(request, signal);

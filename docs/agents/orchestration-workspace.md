@@ -38,6 +38,43 @@ Unknown publication is never replayed; a completed receipt can only be reread
 and reattested. The retained task stays held for independent final proof and
 remote checks. Trusted-local publication is not backend-attested or finished.
 
+### Initial-review evidence binding
+
+Each newly admitted initial-loop `review` request embeds a strict version-1
+`evidenceBinding` with `producer: "initial-review"` in its existing `artifacts.verify`
+wrapper, before reserving review history. This also applies after a scoped repair.
+The original wrapper's validation, approved artifacts and original implementation
+identity remain intact. Failed-validation `plan` and `fix` requests are unchanged.
+
+The binding captures the actual invocation and unchanged intent, project/task/
+branch, evaluated commit, captured optional baseline commit and literal scopes.
+The task's symbolic base branch stays symbolic. It retains the existing host run
+binding and digest, initial revision/current attempt, approved-artifacts digest,
+and original implementation invocation/request digest. The complete supplied
+validation is hashed; available revision/configuration/command identity and check
+names, states, exit codes, coverage and output digests are normalized separately.
+Absent optional metadata or baseline is explicitly `null`, not fabricated.
+Minimal positive validation with nonempty passed checks remains supported;
+partial per-check coverage stays partial. Unknown validation extensions remain
+in the hashed wrapper, not additional envelope authority.
+
+Malformed supplied metadata, revision/configuration disagreement, nonzero passing
+exit codes or inconsistent complete per-check coverage stop before review
+reservation/execution. `artifactsDigest` and `preBindingRequestDigest` hash the
+complete artifacts/request **before** embedding the binding; `contractsDigest`
+hashes the captured contract map. All use SHA256 of `JSON.stringify`, including
+property order. History and the local launch recorder separately hash the final
+dispatched request, including the binding.
+
+Initial review does not acquire post-PR merge parents, remote/retained heads or
+full static diffs. `sourceTimestamp: null`, `trust: "trusted-local"` and
+`backendAttested: false` describe its limits. The binding is not a verdict,
+tool-less capability, remote freshness proof, independent attestation or
+publication authority. Existing clean legacy records remain readable without
+backfill or relabeling; reserved/unknown records never replay to obtain a binding.
+Source/configuration/account/owner guards, read-only controls, issue cycle/credit
+accounting and independent publication gates remain unchanged.
+
 ### Post-publication conflict and feedback handoff
 
 The published task is not terminal. To enable the **installed worker** loop, add
@@ -101,6 +138,29 @@ Separate reviewers receive the current fix receipt and revision-bound parent,
 scope and full literal-scoped diffs against the exact target and retained local
 head. These are host observations, not backend attestations; passing acceptance
 alone never substitutes for review of merge provenance.
+
+The post-PR implementation artifact additionally contains `evidenceBinding`, a
+strict version-1 host-captured binding. It identifies the actual invocation and
+unchanged intent, project/task/branch, candidate/base revisions and literal
+scopes. It retains the full provenance (remote/retained heads, merge parents,
+changed paths and both scoped diffs), plus registered validation configuration
+revision, commands digest, check identities/output digests and positive coverage.
+Contradictory revisions/scopes, missing provenance or inconsistent passing-check
+coverage prevent review reservation and model dispatch. An empty retained-head
+diff is valid when reusing an unchanged candidate; the target diff remains required.
+
+`artifactsDigest` hashes the complete request artifact map **before** adding
+`evidenceBinding`: this includes the original post-PR `implement` artifact
+(retained implementation, fix receipt and provenance), `verify`, and every other
+retained stage artifact. `contractsDigest` hashes that request's contract map;
+`preBindingRequestDigest` hashes the complete pre-binding request. These use the
+existing SHA256 of `JSON.stringify` convention (including property order), not a
+self-referential hash. The launch recorder independently hashes the final request
+with the binding embedded. Captured nested evidence is detached from input
+references. `sourceTimestamp: null` explicitly means the producer has no
+authoritative source timestamp; local capture does not establish remote freshness.
+No request/receipt format, persisted legacy review, read-only profile, ownership,
+accounting or publication authority is replaced by this evidence.
 
 `workspace pr-followup --database <db> --file <operation.json>` exposes the same
 trusted host primitives for a **stopped/released** service. Do not start a second

@@ -8,6 +8,7 @@ import {
   type OrchestrationWorkerRequest,
 } from "./MultiProjectProtocol.js";
 import type { WorkspaceStore } from "./OrchestrationWorkspaceContract.js";
+import { buildInitialReviewEvidence } from "./OrchestrationReviewEvidence.js";
 
 export interface NativeReviewValidation {
   state: string;
@@ -449,6 +450,19 @@ export async function runNativeReviewLoop(
             ]
           : [...original.failures],
     };
+    if (stage === "review") {
+      const evidenceBinding = buildInitialReviewEvidence(request, {
+        binding,
+        bindingDigest,
+        initialRevision: record.initialRevision,
+        attempt: record.attempts,
+        originalRequest: original,
+      });
+      request.artifacts.verify = JSON.stringify({
+        ...JSON.parse(request.artifacts.verify!),
+        evidenceBinding,
+      });
+    }
     const entry: NativeReviewRecord["history"][number] = {
       stage,
       attempt: record.attempts,

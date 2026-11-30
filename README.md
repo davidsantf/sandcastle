@@ -177,6 +177,14 @@ durable cursors retain exact snapshots, acknowledgments and uncertain effects.
 `workspace pr-followup` remains the trusted host primitive, not a separate watcher.
 Explicit uncapped read-only-plan quarantine retains unknown usage and nonreplay
 history; a separately counted candidate recovery reruns acceptance and review.
+Post-PR reviewers receive a strict version-1 host evidence binding for the exact
+request, revisions, literal scopes, captured artifact/contract digests, acceptance
+and full merge provenance. Missing or contradictory evidence blocks dispatch;
+the binding is not a clean verdict, remote freshness proof or authorization.
+Initial-loop reviewers also receive a producer-specific version-1 binding in
+the host verification artifact, including after repair. It captures the actual
+request and host validation; unavailable optional metadata stays explicitly
+`null`, without inventing post-PR merge provenance or changing publication gates.
 See the [worker lifecycle configuration](docs/agents/orchestration-workspace.md#post-publication-conflict-and-feedback-handoff).
 
 Optional revisioned `runtime.issueLimits` adds cumulative **per-issue** AI-credit
