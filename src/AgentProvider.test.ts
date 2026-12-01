@@ -1630,6 +1630,99 @@ describe("resumeSession on non-Claude providers", () => {
 // ---------------------------------------------------------------------------
 
 describe("copilot factory", () => {
+  it.each([false, true])(
+    "generates a read-only named reviewer tool policy (local-files: %s)",
+    (controlled) => {
+      const provider = copilot("fixture-model", {
+        agent: "devsquad.review",
+        readOnly: true,
+        ...(controlled
+          ? {
+              executionControls: {
+                profile: "local-files" as const,
+                maxAiCredits: 30,
+                maxAutopilotContinues: 0,
+                timeoutMs: 2000,
+                disabledMcpServers: ["fixture"],
+              },
+              fileScopes: ["src/value.ts"],
+            }
+          : {}),
+      });
+      const command = provider.buildPrintCommand(opts("review"));
+      if (controlled) {
+        const args = command.process!.args;
+        const available = args.slice(
+          args.indexOf("--available-tools") + 1,
+          args.indexOf("--deny-tool"),
+        );
+        expect(available).toEqual(["view", "read_file"]);
+        expect(args.at(args.lastIndexOf("--deny-tool") + 1)).toBe(
+          "apply_patch",
+        );
+        expect(args).not.toContain("--allow-all-tools");
+        expect(args).not.toContain("--allow-tool");
+        expect(command.process!.timeoutMs).toBe(2000);
+        expect(command.process!.scopedFiles).toEqual(["src/value.ts"]);
+      } else {
+        expect(command.command).toContain("--available-tools view read_file");
+        expect(command.command).toContain("--deny-tool apply_patch");
+        expect(command.command).not.toContain("--allow-all-tools");
+      }
+      expect(command.command).toContain("devsquad.review");
+      expect(() => provider.buildInteractiveArgs!(opts("review"))).toThrow(
+        /non-interactive/,
+      );
+    },
+  );
+  it("keeps local-files scoped editing available for implementation", () => {
+    const command = copilot("fixture-model", {
+      executionControls: {
+        profile: "local-files",
+        maxAiCredits: 30,
+        maxAutopilotContinues: 0,
+        timeoutMs: 2000,
+        disabledMcpServers: [],
+      },
+      fileScopes: ["src/value.ts"],
+    }).buildPrintCommand(opts("implement"));
+    const args = command.process!.args;
+    expect(
+      args.slice(
+        args.indexOf("--available-tools") + 1,
+        args.indexOf("--deny-tool"),
+      ),
+    ).toEqual(["view", "read_file", "apply_patch"]);
+    expect(command.process!.scopedFiles).toEqual(["src/value.ts"]);
+  });
+  it("selects the installed named agent in both print and interactive modes", () => {
+    const provider = copilot("fixture-model", {
+      agent: "devsquad:devsquad.implement",
+    });
+    expect(provider.buildPrintCommand(opts("test")).command).toContain(
+      "--agent 'devsquad:devsquad.implement'",
+    );
+    expect(provider.buildInteractiveArgs!(opts("test"))).toEqual([
+      "copilot",
+      "--model",
+      "fixture-model",
+      "--agent",
+      "devsquad:devsquad.implement",
+      "-i",
+      "test",
+    ]);
+    expect(
+      copilot("fixture-model").buildPrintCommand(opts("test")).command,
+    ).not.toContain("--agent");
+  });
+  it.each(["", "x\n--allow-all-tools", "x';echo token", "x".repeat(201)])(
+    "rejects invalid custom agent names",
+    (agent) => {
+      expect(() => copilot("fixture-model", { agent })).toThrow(
+        /custom agent name/,
+      );
+    },
+  );
   it("returns a provider with name 'copilot'", () => {
     const provider = copilot("claude-sonnet-4.5");
     expect(provider.name).toBe("copilot");
@@ -1640,11 +1733,12 @@ describe("copilot factory", () => {
     expect(provider.captureSessions).toBe(false);
   });
 
-  it("buildPrintCommand includes the model and -p prompt", () => {
+  it("buildPrintCommand includes the model and pipes the prompt in headless mode", () => {
     const provider = copilot("claude-sonnet-4.5");
-    const { command } = provider.buildPrintCommand(opts("do something"));
-    expect(command).toContain("copilot -p");
-    expect(command).toContain("'do something'");
+    const { command, stdin } = provider.buildPrintCommand(opts("do something"));
+    expect(command).toContain("copilot --output-format");
+    expect(command).not.toContain("do something");
+    expect(stdin).toBe("do something");
     expect(command).toContain("--model 'claude-sonnet-4.5'");
     expect(command).toContain("--output-format json");
   });
@@ -1666,18 +1760,20 @@ describe("copilot factory", () => {
     expect(command).not.toContain("--allow-all-tools");
   });
 
-  it("buildPrintCommand shell-escapes the prompt", () => {
+  it("buildPrintCommand preserves prompt characters without shell interpolation", () => {
     const provider = copilot("claude-sonnet-4.5");
-    const { command } = provider.buildPrintCommand(opts("it's a test"));
-    expect(command).toContain("'it'\\''s a test'");
+    const prompt = 'it\'s a "test" %PATH% | $(exit)\r\n\u03bb\ud83e\uddea\n';
+    const { command, stdin } = provider.buildPrintCommand(opts(prompt));
+    expect(command).not.toContain(prompt);
+    expect(stdin).toBe(prompt);
   });
 
-  it("buildPrintCommand rejects prompts larger than the argv-safe limit", () => {
+  it("buildPrintCommand transports prompts larger than the argv-safe limit", () => {
     const provider = copilot("claude-sonnet-4.5");
     const huge = "x".repeat(120 * 1024 + 1);
-    expect(() => provider.buildPrintCommand(opts(huge))).toThrow(
-      /Copilot print-mode prompt/,
-    );
+    const command = provider.buildPrintCommand(opts(huge));
+    expect(command.stdin).toBe(huge);
+    expect(command.command.length).toBeLessThan(1000);
   });
 
   it("buildPrintCommand includes --effort when specified", () => {

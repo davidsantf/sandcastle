@@ -1,5 +1,5 @@
 import { mkdir, readFile, rm, writeFile, access } from "node:fs/promises";
-import { dirname, join, posix } from "node:path";
+import { dirname, join, posix, isAbsolute } from "node:path";
 import { tmpdir } from "node:os";
 import {
   claudeHostSessionPath,
@@ -21,6 +21,15 @@ import {
   type HostSessionLookup,
 } from "./SessionStore.js";
 import type { BindMountSandboxHandle } from "./SandboxProvider.js";
+import {
+  copilotExecutionControlsSchema,
+  assertCopilotFileScopes,
+  type CopilotExecutionControls,
+} from "./CopilotExecutionControls.js";
+export {
+  copilotExecutionControlsSchema,
+  type CopilotExecutionControls,
+} from "./CopilotExecutionControls.js";
 
 const fileExists = async (path: string): Promise<boolean> => {
   try {
@@ -220,6 +229,13 @@ export interface AgentCommandOptions {
 export interface PrintCommand {
   readonly command: string;
   readonly stdin?: string;
+  /** Exact shell-free host launch. Unsupported backends must reject it. */
+  readonly process?: {
+    readonly file: string;
+    readonly args: readonly string[];
+    readonly timeoutMs: number;
+    readonly scopedFiles?: readonly string[];
+  };
 }
 
 /** Per-iteration token usage snapshot extracted from the agent session. */
@@ -1002,24 +1018,6 @@ export const opencode = (
 // ---------------------------------------------------------------------------
 
 /**
- * Copilot CLI print mode passes the prompt as the `-p` argv argument. (The CLI
- * can also read a prompt piped on stdin — `echo "..." | copilot` — but we use
- * the `-p` argv form here for parity with the tested print-command path.) Linux
- * enforces a per-argument limit (~128 KiB, ARG_MAX stack). Stay slightly under
- * so users get a clear error instead of spawn E2BIG. Mirrors the Cursor guard.
- */
-const COPILOT_PRINT_PROMPT_MAX_BYTES = 120 * 1024;
-
-function assertCopilotPrintPromptFitsArgv(prompt: string): void {
-  const n = Buffer.byteLength(prompt, "utf8");
-  if (n > COPILOT_PRINT_PROMPT_MAX_BYTES) {
-    throw new Error(
-      `Copilot print-mode prompt is ${n} bytes (max ${COPILOT_PRINT_PROMPT_MAX_BYTES} bytes). This provider passes the prompt as a command-line argument; shorten the prompt or split the work. Other Sandcastle providers use stdin for large prompts.`,
-    );
-  }
-}
-
-/**
  * Parse one line of `copilot --output-format json` JSONL output.
  *
  * Schema (observed via `copilot -p ... --output-format json --model ...`):
@@ -1100,53 +1098,145 @@ const parseCopilotStreamLine = (line: string): ParsedStreamEvent[] => {
 
 /** Options for the GitHub Copilot CLI agent provider. */
 export interface CopilotOptions {
+  /** Installed custom agent selected using the CLI's --agent flag. */
+  readonly agent?: string;
+  /** Explicit host-selected local plugin; does not install or enable it globally. */
+  readonly pluginDirectory?: string;
   /** Reasoning effort level. Maps to the CLI's --effort flag. */
   readonly effort?: "low" | "medium" | "high";
   /** Environment variables injected by this agent provider. */
   readonly env?: Record<string, string>;
+  /** Explicit host-owned file-only profile; requires direct host process support. */
+  readonly executionControls?: CopilotExecutionControls;
+  /** Literal task scopes relative to the isolated worktree, not hub-supplied paths. */
+  readonly fileScopes?: readonly string[];
+  /** Restrict Copilot to file reads, including for named reviewer agents. */
+  readonly readOnly?: boolean;
 }
 
 export const copilot = (
   model: string,
   options?: CopilotOptions,
-): AgentProvider => ({
-  name: "copilot",
-  env: options?.env ?? {},
-  captureSessions: false,
+): AgentProvider => {
+  const controls = options?.executionControls
+    ? copilotExecutionControlsSchema.parse(options.executionControls)
+    : undefined;
+  const scopes = options?.fileScopes ? [...options.fileScopes] : [];
+  if (controls) assertCopilotFileScopes(scopes);
+  if (
+    options?.pluginDirectory &&
+    (!controls || !isAbsolute(options.pluginDirectory))
+  )
+    throw new Error(
+      "local Copilot plugin loading requires absolute host path and explicit execution controls",
+    );
+  if (
+    options?.agent !== undefined &&
+    !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$/.test(options.agent)
+  )
+    throw new Error("invalid Copilot custom agent name");
+  return {
+    name: "copilot",
+    env: controls
+      ? {
+          ...options?.env,
+          COPILOT_ALLOW_ALL: "false",
+          COPILOT_ASSISTED_APPROVAL: "false",
+          LLMLAB_PYTHON_AUTO_SETUP: "0",
+        }
+      : (options?.env ?? {}),
+    captureSessions: false,
 
-  // Copilot CLI does expose `--resume <id>`, but its session state is indexed by
-  // a SQLite database alongside the JSONL files in ~/.copilot/session-state/, so
-  // transferring a single session file between host and sandbox is not enough to
-  // make resume work (see ADR 0016). Until the round-trip is verified end-to-end,
-  // copilot is non-resumable: captureSessions is false, there is no sessionStorage,
-  // and resumeSession is ignored here — like cursor, pi, and opencode.
-  buildPrintCommand({
-    prompt,
-    dangerouslySkipPermissions,
-  }: AgentCommandOptions): PrintCommand {
-    assertCopilotPrintPromptFitsArgv(prompt);
-    const allowAll = dangerouslySkipPermissions ? " --allow-all-tools" : "";
-    const effortFlag = options?.effort ? ` --effort ${options.effort}` : "";
-    return {
-      command: `copilot -p ${shellEscape(prompt)} --output-format json --model ${shellEscape(model)}${allowAll}${effortFlag}`,
-    };
-  },
+    // Copilot CLI does expose `--resume <id>`, but its session state is indexed by
+    // a SQLite database alongside the JSONL files in ~/.copilot/session-state/, so
+    // transferring a single session file between host and sandbox is not enough to
+    // make resume work (see ADR 0016). Until the round-trip is verified end-to-end,
+    // copilot is non-resumable: captureSessions is false, there is no sessionStorage,
+    // and resumeSession is ignored here — like cursor, pi, and opencode.
+    buildPrintCommand({
+      prompt,
+      dangerouslySkipPermissions,
+    }: AgentCommandOptions): PrintCommand {
+      if (controls) {
+        const args = ["--output-format", "json", "--model", model];
+        if (options?.agent) args.push("--agent", options.agent);
+        if (options?.pluginDirectory)
+          args.push("--plugin-dir", options.pluginDirectory);
+        if (options?.effort) args.push("--reasoning-effort", options.effort);
+        if (controls.maxAiCredits !== undefined)
+          args.push("--max-ai-credits", String(controls.maxAiCredits));
+        args.push(
+          "--max-autopilot-continues",
+          String(controls.maxAutopilotContinues),
+          "--available-tools",
+          "view",
+          "read_file",
+          ...(options?.readOnly ? [] : ["apply_patch"]),
+          "--deny-tool",
+          "shell",
+          "--deny-tool",
+          "url",
+          "--deny-tool",
+          "memory",
+          "--disable-builtin-mcps",
+          "--no-custom-instructions",
+          "--no-auto-update",
+          "--no-ask-user",
+          "--disallow-temp-dir",
+          "--sync-session=off",
+        );
+        if (options?.readOnly) args.push("--deny-tool", "apply_patch");
+        for (const name of controls.disabledMcpServers)
+          args.push("--disable-mcp-server", name);
+        return {
+          command: ["copilot", ...args].map(shellEscape).join(" "),
+          stdin: prompt,
+          process: {
+            file: "copilot",
+            args,
+            timeoutMs: controls.timeoutMs,
+            scopedFiles: scopes,
+          },
+        };
+      }
+      const allowAll =
+        dangerouslySkipPermissions && !options?.readOnly
+          ? " --allow-all-tools"
+          : "";
+      const readOnlyFlags = options?.readOnly
+        ? " --available-tools view read_file --deny-tool apply_patch --deny-tool shell --deny-tool url --deny-tool memory --disable-builtin-mcps"
+        : "";
+      const effortFlag = options?.effort ? ` --effort ${options.effort}` : "";
+      const agentFlag = options?.agent
+        ? ` --agent ${shellEscape(options.agent)}`
+        : "";
+      return {
+        command: `copilot --output-format json --model ${shellEscape(model)}${allowAll}${effortFlag}${agentFlag}${readOnlyFlags}`,
+        stdin: prompt,
+      };
+    },
 
-  buildInteractiveArgs({ prompt }: AgentCommandOptions): string[] {
-    const args = ["copilot", "--model", model];
-    // Seed the interactive session with `-i`/`--interactive`, NOT `-p`. The
-    // `-p`/`--prompt` flag runs the prompt programmatically and exits after
-    // completion; since interactive() attaches these args to the real TTY,
-    // `-p` would print-and-exit instead of launching the TUI. `-i` starts an
-    // interactive session and auto-executes the prompt without exiting.
-    if (prompt) args.push("-i", prompt);
-    return args;
-  },
+    buildInteractiveArgs({ prompt }: AgentCommandOptions): string[] {
+      if (controls || options?.readOnly)
+        throw new Error(
+          "local-files execution controls require non-interactive direct execution",
+        );
+      const args = ["copilot", "--model", model];
+      if (options?.agent) args.push("--agent", options.agent);
+      // Seed the interactive session with `-i`/`--interactive`, NOT `-p`. The
+      // `-p`/`--prompt` flag runs the prompt programmatically and exits after
+      // completion; since interactive() attaches these args to the real TTY,
+      // `-p` would print-and-exit instead of launching the TUI. `-i` starts an
+      // interactive session and auto-executes the prompt without exiting.
+      if (prompt) args.push("-i", prompt);
+      return args;
+    },
 
-  parseStreamLine(line: string): ParsedStreamEvent[] {
-    return parseCopilotStreamLine(line);
-  },
-});
+    parseStreamLine(line: string): ParsedStreamEvent[] {
+      return parseCopilotStreamLine(line);
+    },
+  };
+};
 
 // ---------------------------------------------------------------------------
 // Claude Code agent provider

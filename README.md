@@ -63,6 +63,227 @@ await run({
 });
 ```
 
+## Multi-project DevSquad orchestration
+
+`sandcastle orchestrate` coordinates independent and integrated GitHub/ADO
+projects through specify, plan, decompose, implement, verify, and review. The
+host owns authorization and acceptance; workers cannot approve themselves,
+merge, deploy, or mutate hubs. A transactional SQLite journal retains artifacts,
+exclusive reservations, fencing, and unknown outcomes across restarts.
+
+Requires Node 22.13+ for this feature.
+
+For versioned local onboarding without a pre-existing PR, start with
+`sandcastle orchestrate workspace init --database <local-sqlite-file>`.
+Use revision-fenced `workspace configure --revision N --file <trusted-json>` to
+atomically advance an investigative lane to a scoped executable template and its
+matching validation. The new plan requires fresh approval; retained execution
+journals and separate upload/PR/merge permissions are unchanged.
+See [workspace setup and exact permissions](docs/agents/orchestration-workspace.md)
+and [user-local service controls](docs/agents/local-orchestration-service.md).
+GitHub sources support [linked allowed accounts](docs/agents/orchestration-workspace.md#linked-allowed-accounts):
+pin an existing named account for discovery and workflow writes, with identity
+verification and no silent fallback to another owner when access is denied.
+Use `workspace start/status/pause/resume/stop` for local polling and
+`workspace proposals/proposal/review` for revision-bound local proposal review.
+For a local read-only activity UI, run
+`sandcastle orchestrate workspace dashboard --file <local-dashboard.json> --port 4318`.
+The JSON contains `{"workspaces":[{"name":"Project","database":"<absolute canonical SQLite path>"}]}`.
+Open the printed loopback URL. The dashboard reads existing journals in place
+and checks existing authenticated status controls; it never starts agents,
+approves work, or repairs stopped services. It refreshes every 15 seconds,
+labels retained observations separately from current eligibility, and shows
+unknown launches, local validation (not independent review), and recent events.
+Source text is rendered as text; runtime secrets and raw issue bodies are omitted.
+Keep this personal host configuration outside the repository. Stop the
+dashboard with Ctrl+C; restart with the same command and canonical databases.
+For Windows current-user sign-in startup of **only the read-only dashboard**,
+run `node scripts\dashboard-startup\build.mjs`, then
+`.\scripts\dashboard-startup\Install-Dashboard.ps1 -Configuration <absolute-dashboard.json>`.
+This installs a standalone user-local runtime and a least-privilege interactive
+logon task (Startup-folder shortcut if task registration is unavailable), without
+stored passwords or starting agents. See
+[dashboard sign-in startup and controls](docs/agents/orchestration-workspace.md#windows-dashboard-sign-in-startup).
+
+Worker sign-in startup is a separate explicit opt-in:
+`node scripts\worker-startup\build.mjs`, then
+`.\scripts\worker-startup\Install-Worker.ps1 -Name MyProject -Database <existing-canonical.sqlite>`.
+It preserves canonical modes, permissions, approvals and unknown-outcome holds;
+see [worker startup and controls](docs/agents/orchestration-workspace.md#windows-worker-sign-in-startup).
+After installing workers, explicitly opt into the dashboard launcher's bounded
+watchdog with `.\scripts\worker-startup\Install-WorkerWatchdog.ps1` while the
+dashboard is stopped. It respects intentional stops and unknown outcomes;
+browser routes remain read-only.
+See [native intake and live-readiness boundaries](docs/agents/orchestration-intake.md).
+Native sources support a single deduplicated assignment-or-exact-tag selector;
+ADO can also restrict exact work-item types within native team-area scope.
+ADO workspace sources can explicitly select identity-bound existing Azure CLI
+Bearer authentication with in-memory expiry-aware refresh; omitted selection
+preserves the host PAT default. Neither path logs in or grants work permissions.
+The workspace starts in observe mode with no grants. Setup diagnostics distinguish
+configuration from actual framework execution readiness. Strict backend-attestation
+mode is the default. Explicit `runtime.executionTrust: "trusted-local"` enables
+local proposal and approved implementation workers with durable host launch evidence, trusting the installed
+CLI to honor agent/model selection; it does not claim independent backend proof.
+See the workspace guide before opting in: workers run on the host without
+credential/network isolation. Public `workspace run/start` admits exact approved,
+current-source/configuration-bound proposals to the existing core lifecycle only
+with Execute focus and an explicit implement grant. Implementation receipts are
+not completion: unavailable independent review/critical proof blocks acceptance,
+publication and completion without fabricating evidence.
+
+For automatic bounded local progression without per-stage human review, explicitly
+configure `runtime.proposalPolicy: {kind:"bounded-local",rules:[{sourceId,taskTemplateId}]}`
+alongside trusted-local execution, local-files controls, Execute focus and exact
+discover/investigate/implement grants. The host investigates, specifies, plans
+and records a revision-bound **policy decision**, not a fabricated human approval.
+Only the registered template supplies scopes and acceptance; source text grants
+no authority. Independent review, critical-change and publication gates still stop
+at needs-input. See [automatic local policy](docs/agents/orchestration-intake.md#automatic-bounded-local-policy).
+
+For an explicit human plan gate, a GitHub discovery source can instead configure
+`workflow: {kind:"github-labels",approver:"github-login"}`. This disables automatic
+policy approval for that source. The host publishes the exact plan, verifies the
+configured user's later label event, and synchronizes planning, approval,
+implementation and separate read-only review stages. Findings are commented and
+fixed within the approved scope; `runtime.reviewLoop.maxIterations` defaults to
+**10** implementation/review pairs, including the initial pair, and survives
+restart/source refresh. Unknown outcomes and missing independent proof block,
+never mark finished. See [label workflow](docs/agents/orchestration-workspace.md#github-label-workflow).
+
+With an explicit `runtime.reviewLoop`, known failed, nonzero host acceptance
+also enters the bounded scoped repair loop before separate read-only review.
+An older completed implementation held on failed acceptance can resume assessment
+from its exact journal/request/launch evidence without replaying implementation.
+Unknown outcomes, repeated failures and missing independent final proof still stop.
+An expired reserved repair can receive one audited bounded recovery window only
+when the fenced stock host proves no issue-budget or local execution admission,
+and retains its completed subordinate plan. Admitted or ambiguous work never
+extends automatically; the original implementation and plan are not replayed.
+
+`orchestrate workspace publish-reviewed --database <db> --file <authority.json>`
+explicitly publishes an already accepted, separately reviewed local candidate
+after a publication-only configuration revision. It reruns host acceptance and
+requires exact current authority and preserved review digests; it does not
+replay implementation, reclassify local review as backend attestation, or finish
+the task. See the [workspace guide](docs/agents/orchestration-workspace.md).
+
+An exact-PR `runtime.changeRequests[].followup` opt-in makes the installed worker
+own post-publication observation, scoped conflict/comment planning and fixes,
+acceptance, separate native review, ordinary source updates and thread replies.
+It uses the **same** issue-cycle ledger, stops repeated failures, and never merges
+the PR or enables auto-merge. Native finish-pr is its single polling component;
+durable cursors retain exact snapshots, acknowledgments and uncertain effects.
+`workspace pr-followup` remains the trusted host primitive, not a separate watcher.
+Explicit uncapped read-only-plan quarantine retains unknown usage and nonreplay
+history; a separately counted candidate recovery reruns acceptance and review.
+Post-PR reviewers receive a strict version-1 host evidence binding for the exact
+request, revisions, literal scopes, captured artifact/contract digests, acceptance
+and full merge provenance. Missing or contradictory evidence blocks dispatch;
+the binding is not a clean verdict, remote freshness proof or authorization.
+Initial-loop reviewers also receive a producer-specific version-1 binding in
+the host verification artifact, including after repair. It captures the actual
+request and host validation; unavailable optional metadata stays explicitly
+`null`, without inventing post-PR merge provenance or changing publication gates.
+See the [worker lifecycle configuration](docs/agents/orchestration-workspace.md#post-publication-conflict-and-feedback-handoff).
+
+Optional revisioned `runtime.issueLimits` adds cumulative **per-issue** AI-credit
+accounting and a ten-cycle plan/implement/review limit across proposal and
+configuration changes. The allowance is ten percent of verified account evidence,
+not an inferred Enterprise seat contribution or legacy premium-request count.
+Complete native billing is required, including audited historical launches.
+Each native process retains its configured session ceiling, further reduced
+when the remaining issue balance is smaller; issue headroom never raises it.
+Copilot's minimum is 30 credits and its response-level cap can overshoot:
+the native print transport cannot enforce an absolute hard metered ceiling.
+It blocks hard-cap requests rather than treating missing plan approval as the
+cause or silently opting into overshoot.
+This does not make the CLI a hard financial ceiling or settle unknown execution.
+See [issue accounting](docs/agents/orchestration-workspace.md#cumulative-issue-credits-and-cycles).
+
+For explicitly authorized cycle-only control, set
+`runtime.issueLimits.creditEnforcement: "none"` and omit
+`runtime.executionControls.maxAiCredits`. No orchestration credit ceiling or
+`--max-ai-credits` flag is then applied; usage telemetry, exclusive reservations,
+unknown-billing holds and the ten total cycles (including audited history) remain.
+Other configured financial limits are unchanged. This is uncapped spending,
+not hard-cap enforcement or implicit acceptance of overshoot.
+
+For an interrupted local-files implementation with proven closed credit-stop
+evidence, `workspace retain-interrupted-implementation` can preserve its exact
+scoped edits in an evidence-bound local commit without changing the unknown
+invocation. A newer configuration pinned to that commit can publish a fresh plan
+and obtain fresh human approval; it cannot broaden account/model/tool/file scope
+or bypass cumulative spending, independent completion or publication gates.
+The host rechecks the exact retention, unchanged launch and unknown journal
+before allowing only that successor past the old reservation; unrelated work
+and the original invocation remain held.
+See [partial-edit continuation](docs/agents/orchestration-workspace.md#retained-partial-implementation-and-fresh-plan-continuation).
+
+Optional revisioned `runtime.localValidation` registers exact shell-free host
+check argv against the implementation's pinned detached Git snapshot. Each
+check must match trusted template acceptance and return a nonzero structured
+test scope. Actual pass/fail/unknown evidence is journaled without automatic
+replay; passing local tests never substitutes for independent review or permits
+publication. See [local code validation](docs/agents/orchestration-workspace.md#trusted-local-code-validation).
+
+For bounded native local editing, configure the optional revision-bound
+`runtime.executionControls` **local-files** profile. It propagates credit and
+continuation limits, file-only tools, named MCP disables and a host process
+deadline through planning and implementation; unsupported controls fail closed.
+Copilot print-mode prompts are piped over stdin without temporary prompt files,
+avoiding Windows command-length failures while retaining those controls.
+Omitting it preserves legacy launch behavior, not these bounds. Credit limits
+are soft CLI limits; host process termination is separate. Neither scoped tool
+approvals nor MCP disables isolate host credentials, installed hooks or network.
+An installed DevSquad plugin not globally registered can be loaded explicitly
+per process using each phase definition's canonical `pluginDirectory` and pinned
+`pluginManifestDigest`; no plugin installation or global enablement is performed.
+See [execution controls and configuration](docs/agents/orchestration-workspace.md#bounded-local-file-execution)
+and [actual shipped Windows launch evidence](docs/agents/orchestration-intake.md#shipped-default-launch-validation-with-explicit-controls).
+
+Try the offline scripted-worker demo:
+
+```powershell
+sandcastle orchestrate --demo .\.sandcastle\orchestration-demo
+```
+
+Run it again with the same directory to resume without redispatch. For real
+workers, use `sandcastle orchestrate --config <trusted-host-module>` with explicit
+authorization, validation, sandbox, and native GitHub/ADO evidence adapters.
+Use `createDevsquadOrchestrationWorker()` as the host's `execute` capability
+to select installed named DevSquad phase agents through Copilot CLI `--agent`.
+Unavailable framework capabilities do not fall back to generic workers.
+Trusted-local execution never satisfies independent critic/attestation gates.
+The offline demo does not execute DevSquad.
+
+Embedded native workspace hosts can connect `createWorkspaceNativeTick`'s
+`lifecycleHost` to trusted independent policy, acceptance and hub adapters.
+The stock workspace CLI includes a host-owned GitHub/ADO branch/PR publisher.
+Scoped `publish-pr` permission, an identity-bound account and explicit
+`runtime.changeRequests` target/draft policy are required. The host publishes the
+branch and linked PR **before** remote PR checks, not after `finished`; unresolved
+publication is never replayed automatically. An explicit per-source revisioned
+`publicationReadiness: "trusted-local-reviewed"` policy permits the stock host to
+register a PR after fresh human approval, actual validation and separate clean
+review, then hold for independent proof and remote checks. It is disabled by
+default and never represents backend attestation or `finished`.
+The standalone CLI still lacks
+independent execution/critic proof and completion integrations; having a publisher
+does not bypass them or gain push permission from plan approval.
+See [native publication handoff](docs/agents/orchestration-workspace.md#native-publication-handoff).
+See [setup, authority boundaries, and recovery](docs/agents/multi-project-orchestration.md).
+Cowork composition adds diverse critics, governed instruction/component checks,
+durable signal-to-item scheduling, and downstream compatibility tasks. A verified
+contract change in A can create a GitHub/ADO item in B and dispatch B's agent;
+its later PR is separately authorized and registered without changing its intent.
+Run `sandcastle orchestrate --cowork-demo .\.sandcastle\cowork-demo` for the
+composed offline fixture, including executed negative controls, quantitative
+quality gates, and synthetic read-only first-ring evidence.
+See [Cowork configuration](docs/agents/cowork-orchestration.md).
+External item/PR creation requires configured host authorization. Push, merge,
+deployment and recurring automation are not automatic.
+
 ## Persistent DevSquad/ADO workflow checkpoints
 
 Host coordinators can persist offline resume state and serialize local workflow
