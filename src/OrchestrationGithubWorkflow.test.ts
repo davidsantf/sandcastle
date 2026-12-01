@@ -29,7 +29,11 @@ import {
   intakeTestItem,
 } from "./OrchestrationProposal.test.js";
 const signal = () => new AbortController().signal;
-async function fixture(labelOnly = false, legacyRevision = false) {
+async function fixture(
+  labelOnly = false,
+  legacyRevision = false,
+  artifacts = intakeTestArtifacts,
+) {
   const store = intakeTestStore();
   const config = defaultWorkspaceConfiguration("workflow");
   const source = orchestrationDiscoverySourceSchema.parse({
@@ -111,7 +115,7 @@ async function fixture(labelOnly = false, legacyRevision = false) {
   const proposal = queue.ingest(item, config.revision);
   const planned = await queue.plan(
     proposal.id,
-    async () => intakeTestArtifacts,
+    async () => artifacts,
     signal(),
   );
   const transport = vi.fn<GithubWorkflowTransport>(
@@ -208,6 +212,45 @@ const approvingComment = () => ({
   user: { login: "OWNER" },
   created_at: "2026-11-11T21:01:00Z",
   updated_at: "2026-11-11T21:01:00Z",
+});
+it("publishes complete bounded multi-phase plans above the former conservative limit without truncation", async () => {
+  const artifacts = {
+    ...intakeTestArtifacts,
+    investigation: "I".repeat(14267),
+    specification: "S".repeat(13022),
+    plan: "P".repeat(31146),
+  };
+  const f = await fixture(false, false, artifacts);
+  await f.workflow().ready(f.planned, signal());
+  expect(f.comments).toHaveLength(1);
+  const body = f.comments[0]!.body;
+  expect(body.length).toBeGreaterThan(58000);
+  expect(body.length).toBeLessThan(63000);
+  for (const artifact of [
+    artifacts.investigation,
+    artifacts.specification,
+    artifacts.plan,
+  ])
+    expect(body).toContain(artifact);
+  f.comments.push(approvingComment());
+  await f.workflow().ready(f.planned, signal());
+  const approved = f.queue.get(f.planned.id).proposal;
+  expect(approved.status).toBe("approved");
+  await f.workflow().assertApproved(approved, signal());
+});
+it("rejects oversized plan publication before any comment or stage mutation", async () => {
+  const f = await fixture(false, false, {
+    ...intakeTestArtifacts,
+    plan: "P".repeat(62000),
+  });
+  await expect(f.workflow().ready(f.planned, signal())).rejects.toThrow(
+    "Workflow comment exceeds safe publication boundaries",
+  );
+  expect(f.comments).toHaveLength(0);
+  expect(f.transport.mock.calls.every(([, method]) => method === "GET")).toBe(
+    true,
+  );
+  expect(f.names).toEqual(new Set(["orchestration-ready", "unrelated"]));
 });
 it("carries the source account binding through every workflow read/write without substituting the approver", async () => {
   const f = await fixture();
@@ -438,6 +481,68 @@ it("keeps investigation-only work blocked even after an otherwise valid comment 
   await f.workflow().ready(f.planned, signal());
   expect(f.queue.get(f.planned.id).proposal.approval).toBeUndefined();
   expect(f.names.has("orchestration-implementation-ready")).toBe(false);
+});
+it("promotes a revisioned executable follow-up only after fresh approval of its new plan", async () => {
+  const f = await fixture();
+  f.config.runtime.planningOverrides = [
+    {
+      sourceId: "github",
+      itemId: "1",
+      investigationOnly: true,
+      template: {} as never,
+    },
+  ];
+  await f.workflow().ready(f.planned, signal());
+  f.comments.push(approvingComment());
+  await f.workflow().ready(f.planned, signal());
+  expect(f.queue.get(f.planned.id).proposal.approval).toBeUndefined();
+
+  f.config.revision++;
+  delete f.config.runtime.planningOverrides;
+  const original = f.transport.getMockImplementation()!;
+  f.transport.mockImplementation(async (...args) => {
+    const result = await original(...args);
+    if (args[1] === "POST" && args[0].endsWith("/comments")) {
+      const posted = f.comments.at(-1)!;
+      posted.created_at = "2026-11-11T21:02:00Z";
+      posted.updated_at = posted.created_at;
+    }
+    return result;
+  });
+  const item = await createOrchestrationDiscoveryAdapter(
+    f.config.discovery[0]!,
+    f.discoveryTransport,
+  ).refresh(intakeTestItem(), signal());
+  const observed = f.queue.ingest(item, f.config.revision);
+  const planned = await f.queue.plan(
+    observed.id,
+    async () => ({
+      ...intakeTestArtifacts,
+      plan: "New scoped executable helper/test plan; no external uploads.",
+    }),
+    signal(),
+  );
+  await f.workflow().ready(planned, signal());
+  expect(f.queue.get(planned.id).proposal.approval).toBeUndefined();
+  expect(f.names.has("orchestration-implementation-ready")).toBe(false);
+  await expect(
+    f.workflow().assertApproved(f.planned, signal()),
+  ).rejects.toThrow();
+
+  f.comments.push({
+    ...approvingComment(),
+    id: 101,
+    created_at: "2026-11-11T21:03:00Z",
+    updated_at: "2026-11-11T21:03:00Z",
+  });
+  await f.workflow().ready(planned, signal());
+  expect(f.queue.get(planned.id).proposal.status).toBe("approved");
+  expect(
+    [...f.names].filter((name) => orchestrationWorkflowLabels.includes(name)),
+  ).toEqual(["orchestration-implementation-ready"]);
+  await expect(
+    f.workflow().assertApproved(f.queue.get(planned.id).proposal, signal()),
+  ).resolves.toBeUndefined();
 });
 async function supersededLegacyPlan() {
   const f = await fixture(false, true);
@@ -870,6 +975,24 @@ it("keeps investigation-only work behind its real scope gate and posts deduplica
   await f.workflow().reviewEvent(f.planned, event, signal());
   expect(f.comments).toHaveLength(count);
   expect(f.comments.at(-1)?.body).toContain(event.revision);
+});
+it("labels host acceptance findings without claiming a separate review occurred", async () => {
+  const f = await fixture();
+  await f.workflow().ready(f.planned, signal());
+  const event = {
+    stage: "planning" as const,
+    attempt: 2,
+    revision: "a".repeat(40),
+    findings: ["Host local validation failed: actual regression"],
+    findingsSource: "host-validation" as const,
+  };
+  await f.workflow().reviewEvent(f.planned, event, signal());
+  expect(f.comments.at(-1)?.body).toContain("## Host acceptance findings");
+  expect(f.comments.at(-1)?.body).toContain("Validated commit:");
+  expect(f.comments.at(-1)?.body).not.toContain("Reviewed commit:");
+  const count = f.comments.length;
+  await f.workflow().reviewEvent(f.planned, event, signal());
+  expect(f.comments).toHaveLength(count);
 });
 it("rejects stale configuration/source/plan, altered plan comments, and pre-existing or removed approval", async () => {
   const f = await fixture();

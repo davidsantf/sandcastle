@@ -9,7 +9,9 @@ import {
 import { copilot, type AgentProvider } from "./AgentProvider.js";
 import type { SandboxProvider } from "./SandboxProvider.js";
 import { run, type RunResult } from "./run.js";
-import { Output } from "./Output.js";
+import { Output, StructuredOutputError } from "./Output.js";
+import { createCopilotUsageCollector } from "./OrchestrationCopilotUsage.js";
+import type { IssueUsage } from "./OrchestrationIssueLimits.js";
 import {
   parseWorkerReceipt,
   digest,
@@ -37,6 +39,7 @@ const stageInstructions = {
 
 export const buildMultiProjectWorkerPrompt = (
   request: OrchestrationWorkerRequest,
+  executionControls?: CopilotExecutionControls,
 ): string =>
   `You are a focused orchestration ${request.stage} worker.
 ${stageInstructions[request.stage]}
@@ -65,13 +68,22 @@ Planning/repair receipts may include an "amendments" object containing substanti
 These are proposals; the host must authorize the next exact artifact-bound intent.
 Do not invent acceptance results; the host evaluates them independently.
 The response must end with the exact ASCII closing delimiter </orchestration-receipt>.
-Missing or altered delimiters are uncertain outcomes, not successful receipts.`;
+Missing or altered delimiters are uncertain outcomes, not successful receipts.` +
+  (executionControls
+    ? ["implement", "fix"].includes(request.stage)
+      ? "\nLocal-files profile: only view/read_file/apply_patch are available. Do not invoke shell, MCPs or delegation. Make the scoped edit, then return the receipt. The host records any scoped local commit after you settle; do not claim independent acceptance or review.\n"
+      : "\nRead-only local-files profile: only view/read_file are available. Do not edit files or invoke shell, MCPs or delegation. Return the structured receipt; you cannot attest independent backend execution or acceptance.\n"
+    : "");
 
 export function createSandcastleOrchestrationWorker(options: {
   agent: AgentProvider;
   sandbox: (request: OrchestrationWorkerRequest) => SandboxProvider;
   invoke?: typeof run;
   executionControls?: CopilotExecutionControls;
+  observeUsage?: (usage: IssueUsage) => Promise<void>;
+  requireUsage?: boolean;
+  recordLocalChanges?: typeof recordScopedLocalChanges;
+  model?: string;
   attestExecution?: (
     request: OrchestrationWorkerRequest,
     result: RunResult,
@@ -84,32 +96,71 @@ export function createSandcastleOrchestrationWorker(options: {
   ): Promise<OrchestrationWorkerReceipt> => {
     if (request.stage === "verify")
       throw new Error("verification belongs to the host");
-    const result = await (options.invoke ?? run)({
-      agent: options.agent,
-      sandbox: options.sandbox(request),
-      cwd: request.project.repositoryRoot,
-      branchStrategy: {
-        type: "branch",
-        branch: request.task.branch,
-        baseBranch: request.task.baseBranch,
-      },
-      prompt:
-        buildMultiProjectWorkerPrompt(request) +
-        (options.executionControls
-          ? ["implement", "fix"].includes(request.stage)
-            ? "\nLocal-files profile: only view/read_file/apply_patch are available. Do not invoke shell, MCPs or delegation. Make the scoped edit, then return the receipt. The host records any scoped local commit after you settle; do not claim independent acceptance or review.\n"
-            : "\nRead-only local-files profile: only view/read_file are available. Do not edit files or invoke shell, MCPs or delegation. Return the structured receipt; you cannot attest independent backend execution or acceptance.\n"
-          : ""),
-      maxIterations: 1,
-      idleTimeoutSeconds: 300,
-      completionTimeoutSeconds: 30,
-      name: `orchestration-${request.task.projectId}-${request.task.id}-${request.stage}`,
-      output: Output.object({
-        tag: "orchestration-receipt",
-        schema: workerReceiptSchema,
-      }),
-      signal,
-    });
+    const collector = options.observeUsage
+      ? createCopilotUsageCollector(request, options.model ?? "")
+      : undefined;
+    let result: RunResult & { output?: unknown };
+    try {
+      result = await (options.invoke ?? run)({
+        agent: options.agent,
+        sandbox: options.sandbox(request),
+        cwd: request.project.repositoryRoot,
+        branchStrategy: {
+          type: "branch",
+          branch: request.task.branch,
+          baseBranch: request.task.baseBranch,
+        },
+        prompt: buildMultiProjectWorkerPrompt(
+          request,
+          options.executionControls,
+        ),
+        maxIterations: 1,
+        idleTimeoutSeconds: 300,
+        completionTimeoutSeconds: 30,
+        name: `orchestration-${request.task.projectId}-${request.task.id}-${request.stage}`,
+        ...(collector
+          ? {
+              logging: {
+                type: "file" as const,
+                path: path.join(
+                  request.project.repositoryRoot,
+                  ".sandcastle",
+                  "logs",
+                  `invocation-${digest(request.invocation)}.log`,
+                ),
+                onAgentStreamEvent: collector.capture,
+              },
+            }
+          : {}),
+        output: Output.object({
+          tag: "orchestration-receipt",
+          schema: workerReceiptSchema,
+        }),
+        signal,
+      });
+    } catch (error) {
+      const usage = await collector?.finish(
+        error instanceof StructuredOutputError
+          ? { sessionId: error.sessionId }
+          : undefined,
+      );
+      if (usage) await options.observeUsage!(usage);
+      if (
+        usage?.diagnostic?.startsWith("Copilot session credit limit exhausted")
+      )
+        throw new Error(
+          `${usage.diagnostic}; worker stopped before a completed receipt`,
+        );
+      throw error;
+    }
+    if (collector) {
+      const usage = await collector.finish(result.iterations.at(-1));
+      await options.observeUsage!(usage);
+      if (usage.state !== "complete" && options.requireUsage !== false)
+        return { kind: "unknown", reason: usage.diagnostic! };
+      if (usage.state === "complete" && usage.diagnostic)
+        return { kind: "unknown", reason: usage.diagnostic };
+    }
     if (result.branch !== request.task.branch)
       return {
         kind: "unknown",
@@ -123,7 +174,7 @@ export function createSandcastleOrchestrationWorker(options: {
         !["implement", "fix"].includes(request.stage)
       )
         return { kind: "unknown", reason: "unexpected uncommitted worktree" };
-      await recordScopedLocalChanges(
+      await (options.recordLocalChanges ?? recordScopedLocalChanges)(
         result.preservedWorktreePath,
         request,
         signal,
@@ -172,6 +223,8 @@ export interface OrchestrationLocalExecutionEvidence {
   requestedModel: { readonly id: string; readonly family: string };
   outcome: "reserved" | "admitted" | "completed" | "failed" | "unknown";
   executionControlsDigest?: string;
+  usage?: IssueUsage;
+  diagnostic?: string;
 }
 
 export function createDevsquadOrchestrationWorker(options: {
@@ -197,6 +250,15 @@ export function createDevsquadOrchestrationWorker(options: {
   ) => Promise<void>;
   invoke?: typeof run;
   executionControls?: CopilotExecutionControls;
+  issueBudget?: {
+    reserve(
+      request: OrchestrationWorkerRequest,
+      sessionCreditLimit?: number,
+    ): number | undefined;
+    settle(request: OrchestrationWorkerRequest, usage: IssueUsage): void;
+  };
+  /** Trusted host hook for committing an already fenced target merge; never supplied by a worker. */
+  recordLocalChanges?: typeof recordScopedLocalChanges;
 }) {
   const executionControls = options.executionControls
     ? copilotExecutionControlsSchema.parse(options.executionControls)
@@ -260,6 +322,47 @@ export function createDevsquadOrchestrationWorker(options: {
       };
     if (signal.aborted)
       return { kind: "unknown", reason: "DevSquad dispatch canceled" };
+    let launchControls = executionControls;
+    if (options.issueBudget) {
+      if (options.executionTrust !== "trusted-local")
+        return {
+          kind: "failed",
+          signature: "issue-credit-accounting-unavailable",
+          evidence:
+            "Issue credit limits require the supported native Copilot usage collector; no inference was launched",
+        };
+      if (!executionControls)
+        return {
+          kind: "failed",
+          signature: "issue-credit-controls-unavailable",
+          evidence:
+            "Issue credit limits require bounded Copilot execution controls",
+        };
+      try {
+        const reserved = options.issueBudget.reserve(
+          request,
+          executionControls.maxAiCredits,
+        );
+        launchControls = {
+          ...executionControls,
+          maxAiCredits:
+            reserved === undefined
+              ? executionControls.maxAiCredits
+              : executionControls.maxAiCredits === undefined
+                ? reserved
+                : Math.min(executionControls.maxAiCredits, reserved),
+        };
+      } catch (error) {
+        return {
+          kind: "failed",
+          signature: "issue-limits-blocked",
+          evidence:
+            error instanceof Error
+              ? error.message
+              : "Issue limits could not be established",
+        };
+      }
+    }
     if (options.executionTrust === "trusted-local") {
       if (!options.recordLocalExecution)
         return {
@@ -292,12 +395,13 @@ export function createDevsquadOrchestrationWorker(options: {
           : {}),
         requestedModel: { ...capability.model },
         outcome: "reserved",
-        ...(executionControls
-          ? { executionControlsDigest: digest(executionControls) }
+        ...(launchControls
+          ? { executionControlsDigest: digest(launchControls) }
           : {}),
       };
       await options.recordLocalExecution(structuredClone(evidence));
       let receipt: OrchestrationWorkerReceipt;
+      let usage: IssueUsage | undefined;
       try {
         if (
           signal.aborted ||
@@ -316,15 +420,22 @@ export function createDevsquadOrchestrationWorker(options: {
             agent: copilot(capability.model.id, {
               agent: capability.agentName,
               pluginDirectory: capability.pluginDirectory,
-              executionControls,
+              executionControls: launchControls,
               fileScopes: captured.task.scopes,
               readOnly: ["specify", "plan", "decompose", "review"].includes(
                 captured.stage,
               ),
             }),
-            executionControls,
+            executionControls: launchControls,
+            model: capability.model.id,
+            requireUsage: !!options.issueBudget,
+            observeUsage: async (observed: IssueUsage) => {
+              usage = observed;
+              options.issueBudget?.settle(captured, observed);
+            },
             sandbox: options.sandbox,
             invoke: options.invoke,
+            recordLocalChanges: options.recordLocalChanges,
           })(captured, signal);
           if (
             signal.aborted ||
@@ -335,16 +446,25 @@ export function createDevsquadOrchestrationWorker(options: {
               reason: "Trusted-local execution binding changed",
             };
         }
-      } catch {
+      } catch (error) {
         receipt = {
           kind: "unknown",
-          reason: "Trusted-local invocation outcome is unknown",
+          reason:
+            error instanceof StructuredOutputError ||
+            (error instanceof Error &&
+              error.message.startsWith(
+                "Copilot session credit limit exhausted",
+              ))
+              ? error.message
+              : "Trusted-local invocation outcome is unknown; inspect retained execution evidence",
         };
       }
       try {
         await options.recordLocalExecution({
           ...evidence,
           outcome: receipt.kind,
+          ...(usage ? { usage } : {}),
+          ...(receipt.kind === "unknown" ? { diagnostic: receipt.reason } : {}),
         });
       } catch {
         return {
@@ -391,11 +511,14 @@ const git = (
   });
 
 /** File-only workers cannot run Git. Commit only inspected edits on the exact owned branch. */
-async function recordScopedLocalChanges(
+export async function recordScopedLocalChanges(
   root: string,
   request: OrchestrationWorkerRequest,
   signal: AbortSignal,
+  retentionDigest?: string,
 ) {
+  if (retentionDigest && !/^[a-f0-9]{64}$/.test(retentionDigest))
+    throw new Error("Invalid interrupted-edit retention proof");
   const canonical = await realpath(root);
   const commonDirectory = async (directory: string) =>
     realpath(
@@ -490,7 +613,9 @@ async function recordScopedLocalChanges(
         "user.email=orchestration@example.invalid",
         "commit",
         "-m",
-        "Record host-scoped local orchestration edit",
+        retentionDigest
+          ? `Retain interrupted orchestration edits ${retentionDigest}`
+          : "Record host-scoped local orchestration edit",
         "-m",
         "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
       ],

@@ -4,7 +4,10 @@ import {
   orchestrationDiscoveryScopeFactsSchema,
   type OrchestrationDiscoveredItem,
 } from "./OrchestrationDiscovery.js";
-import type { WorkspaceStore } from "./OrchestrationWorkspaceContract.js";
+import type {
+  WorkspaceConfiguration,
+  WorkspaceStore,
+} from "./OrchestrationWorkspaceContract.js";
 
 /** Structurally compatible with the canonical, service-fenced WorkspaceStore. */
 export type OrchestrationIntakeStore = Pick<
@@ -136,7 +139,12 @@ const proposalSchema = z
       .optional(),
     planningSettlement: z
       .strictObject({
-        kind: z.enum(["not-started", "read-only-invalid-receipt"]),
+        kind: z.enum([
+          "not-started",
+          "read-only-invalid-receipt",
+          "pre-model-catalog-authentication",
+          "prelaunch-plan-command-too-long",
+        ]),
         evidenceDigest: z.string().regex(/^[a-f0-9]{64}$/),
         at: z.number(),
       })
@@ -150,9 +158,121 @@ export type OrchestrationProposal = z.infer<typeof proposalSchema>;
 export const parseOrchestrationProposal = (value: unknown) => {
   return proposalSchema.parse(value);
 };
+export const implementationRetentionKey = (
+  namespace: string,
+  proposalId: string,
+) => `native-implementation-retention/${digest([namespace, proposalId])}`;
+
+/** Continuation may change the credit policy, but not identity, tools or file scope. */
+export function implementationContinuationPolicyDigest(
+  configuration: Pick<
+    WorkspaceConfiguration,
+    "projects" | "discovery" | "taskTemplates" | "runtime"
+  >,
+  sourceId: string,
+  originalBaseBranch?: string,
+) {
+  const source = configuration.discovery.find((entry) => entry.id === sourceId);
+  const project = configuration.projects.find(
+    (entry) => entry.id === source?.projectId,
+  );
+  const templates = configuration.taskTemplates.filter(
+    (entry) => entry.projectId === project?.id,
+  );
+  const template = templates.length === 1 ? templates[0] : undefined;
+  const runtime = configuration.runtime;
+  return digest({
+    project,
+    source: source && {
+      id: source.id,
+      projectId: source.projectId,
+      hub: source.hub,
+      authentication: source.authentication,
+      workflow: source.workflow,
+    },
+    template: template && {
+      ...template,
+      baseBranch: originalBaseBranch ?? template.baseBranch,
+    },
+    runtime: {
+      framework: runtime.framework,
+      command: runtime.command,
+      agent: runtime.agent,
+      model: runtime.model,
+      executionTrust: runtime.executionTrust,
+      phaseDefinitions: runtime.phaseDefinitions,
+      profile: runtime.executionControls?.profile,
+      disabledMcpServers: runtime.executionControls?.disabledMcpServers,
+    },
+  });
+}
+
+type ContinuationContext = {
+  configuration: Pick<
+    WorkspaceConfiguration,
+    "id" | "revision" | "projects" | "discovery"
+  > &
+    Partial<Pick<WorkspaceConfiguration, "taskTemplates" | "runtime">>;
+  store: Pick<WorkspaceStore, "read">;
+};
+export function retainedImplementationAllowsContinuation(
+  prior: OrchestrationProposal,
+  proposal: OrchestrationProposal,
+  context: ContinuationContext,
+) {
+  const { configuration, store } = context;
+  const { taskTemplates, runtime } = configuration;
+  if (!taskTemplates || !runtime) return false;
+  const source = configuration.discovery.find(
+    (entry) => entry.id === proposal.source.sourceId,
+  );
+  const templates = taskTemplates.filter(
+    (entry) => entry.projectId === proposal.source.projectId,
+  );
+  if (
+    !source?.workflow ||
+    source.projectId !== proposal.source.projectId ||
+    templates.length !== 1 ||
+    proposal.configurationRevision !== configuration.revision ||
+    configuration.revision <= prior.configurationRevision ||
+    !prior.approval ||
+    proposal.policyDecision
+  )
+    return false;
+  const retained = z
+    .object({
+      schemaVersion: z.literal(1),
+      kind: z.literal("credit-stop-partial-effects"),
+      state: z.literal("retained"),
+      revision: z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/),
+      evidence: z.object({ proposalId: z.string() }),
+      continuation: z.object({
+        configurationRevision: z.number().int().positive(),
+        originalBaseBranch: z.string(),
+        policyDigest: z.string().regex(/^[a-f0-9]{64}$/),
+      }),
+    })
+    .safeParse(
+      store.read(implementationRetentionKey(configuration.id, prior.id)).value,
+    );
+  return (
+    retained.success &&
+    retained.data.evidence.proposalId === prior.id &&
+    retained.data.continuation.configurationRevision ===
+      prior.configurationRevision &&
+    templates[0]!.baseBranch === retained.data.revision &&
+    retained.data.continuation.policyDigest ===
+      implementationContinuationPolicyDigest(
+        { ...configuration, runtime, taskTemplates },
+        source.id,
+        retained.data.continuation.originalBaseBranch,
+      )
+  );
+}
 export function priorProposalExecutionHold(
   proposal: OrchestrationProposal,
   proposals: readonly OrchestrationProposal[],
+  context?: ContinuationContext,
 ) {
   return proposals.find(
     (prior) =>
@@ -161,6 +281,10 @@ export function priorProposalExecutionHold(
       prior.source.sourceId === proposal.source.sourceId &&
       prior.source.id === proposal.source.id &&
       !prior.planningSettlement &&
+      !(
+        context &&
+        retainedImplementationAllowsContinuation(prior, proposal, context)
+      ) &&
       (["planning", "dispatching", "unknown", "dispatched"].includes(
         prior.status,
       ) ||
@@ -314,7 +438,11 @@ export function createOrchestrationProposalQueue(options: {
     settlePlanningOutcome(
       proposalId: string,
       evidenceDigest: string,
-      kind: "not-started" | "read-only-invalid-receipt" = "not-started",
+      kind:
+        | "not-started"
+        | "read-only-invalid-receipt"
+        | "pre-model-catalog-authentication"
+        | "prelaunch-plan-command-too-long" = "not-started",
     ) {
       z.string()
         .regex(/^[a-f0-9]{64}$/)
@@ -340,6 +468,12 @@ export function createOrchestrationProposalQueue(options: {
         )
           throw new Error("Proposal is not an unsettled planning-only outcome");
         proposal.planningSettlement = { kind, evidenceDigest, at: now() };
+        if (kind === "pre-model-catalog-authentication")
+          proposal.diagnostic =
+            "Planning terminated before model execution because Microsoft 365 catalog authentication is unavailable. Original unknown launch retained without replay; restore catalog access before separately revisioned planning.";
+        if (kind === "prelaunch-plan-command-too-long")
+          proposal.diagnostic =
+            "PLAN process did not start because its bound prompt exceeded the Windows command-line limit. Original unknown launch retained without replay; use stdin transport before separately revisioned planning.";
         return snapshot(proposal);
       });
     },

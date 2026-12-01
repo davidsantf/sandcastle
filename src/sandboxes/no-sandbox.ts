@@ -84,6 +84,10 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
             throw new Error(
               "Local file root cannot be represented by literal tool approvals",
             );
+          // Native Windows reads can canonicalize long paths into this namespace.
+          // Admit only an alias of the already accessible working directory.
+          if (process.platform === "win32")
+            argv.push("--add-dir", path.toNamespacedPath(canonical));
           for (const scope of opts.scopedFiles) {
             let target = canonical;
             let directory = false;
@@ -135,6 +139,7 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
             ],
           });
           let canceled = false;
+          let inputError: Error | undefined;
           let termination: Promise<void> | undefined;
           const terminate = () => {
             if (canceled) return;
@@ -191,7 +196,15 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
             clearTimeout(timer);
             controller.signal.removeEventListener("abort", terminate);
           };
-          if (opts.stdin !== undefined) proc.stdin!.end(opts.stdin);
+          if (opts.stdin !== undefined) {
+            proc.stdin!.once("error", (error) => {
+              inputError = new Error(
+                `Direct process stdin failed: ${error.message}`,
+              );
+              terminate();
+            });
+            proc.stdin!.end(opts.stdin);
+          }
           const lines = createInterface({ input: proc.stdout! });
           lines.on("line", (line) => {
             stdout.push(line);
@@ -208,6 +221,7 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
             cleanup();
             try {
               await termination;
+              if (inputError) throw inputError;
               if (canceled)
                 throw new Error(
                   "Direct process canceled or deadline exceeded; outcome is unknown",

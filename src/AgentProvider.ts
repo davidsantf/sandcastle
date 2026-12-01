@@ -1018,24 +1018,6 @@ export const opencode = (
 // ---------------------------------------------------------------------------
 
 /**
- * Copilot CLI print mode passes the prompt as the `-p` argv argument. (The CLI
- * can also read a prompt piped on stdin — `echo "..." | copilot` — but we use
- * the `-p` argv form here for parity with the tested print-command path.) Linux
- * enforces a per-argument limit (~128 KiB, ARG_MAX stack). Stay slightly under
- * so users get a clear error instead of spawn E2BIG. Mirrors the Cursor guard.
- */
-const COPILOT_PRINT_PROMPT_MAX_BYTES = 120 * 1024;
-
-function assertCopilotPrintPromptFitsArgv(prompt: string): void {
-  const n = Buffer.byteLength(prompt, "utf8");
-  if (n > COPILOT_PRINT_PROMPT_MAX_BYTES) {
-    throw new Error(
-      `Copilot print-mode prompt is ${n} bytes (max ${COPILOT_PRINT_PROMPT_MAX_BYTES} bytes). This provider passes the prompt as a command-line argument; shorten the prompt or split the work. Other Sandcastle providers use stdin for large prompts.`,
-    );
-  }
-}
-
-/**
  * Parse one line of `copilot --output-format json` JSONL output.
  *
  * Schema (observed via `copilot -p ... --output-format json --model ...`):
@@ -1175,23 +1157,15 @@ export const copilot = (
       prompt,
       dangerouslySkipPermissions,
     }: AgentCommandOptions): PrintCommand {
-      assertCopilotPrintPromptFitsArgv(prompt);
       if (controls) {
-        const args = [
-          "-p",
-          prompt,
-          "--output-format",
-          "json",
-          "--model",
-          model,
-        ];
+        const args = ["--output-format", "json", "--model", model];
         if (options?.agent) args.push("--agent", options.agent);
         if (options?.pluginDirectory)
           args.push("--plugin-dir", options.pluginDirectory);
         if (options?.effort) args.push("--reasoning-effort", options.effort);
+        if (controls.maxAiCredits !== undefined)
+          args.push("--max-ai-credits", String(controls.maxAiCredits));
         args.push(
-          "--max-ai-credits",
-          String(controls.maxAiCredits),
           "--max-autopilot-continues",
           String(controls.maxAutopilotContinues),
           "--available-tools",
@@ -1216,6 +1190,7 @@ export const copilot = (
           args.push("--disable-mcp-server", name);
         return {
           command: ["copilot", ...args].map(shellEscape).join(" "),
+          stdin: prompt,
           process: {
             file: "copilot",
             args,
@@ -1236,7 +1211,8 @@ export const copilot = (
         ? ` --agent ${shellEscape(options.agent)}`
         : "";
       return {
-        command: `copilot -p ${shellEscape(prompt)} --output-format json --model ${shellEscape(model)}${allowAll}${effortFlag}${agentFlag}${readOnlyFlags}`,
+        command: `copilot --output-format json --model ${shellEscape(model)}${allowAll}${effortFlag}${agentFlag}${readOnlyFlags}`,
+        stdin: prompt,
       };
     },
 

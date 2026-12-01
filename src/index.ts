@@ -27,7 +27,15 @@ export * from "./OrchestrationAzureCliTransport.js";
 export * from "./OrchestrationGithubAccount.js";
 export * from "./OrchestrationNativeDispatch.js";
 export * from "./OrchestrationNativeReview.js";
+export * from "./OrchestrationNativePublication.js";
+export * from "./OrchestrationNativePublisher.js";
+export * from "./OrchestrationReviewedPublication.js";
+export * from "./OrchestrationPrFollowup.js";
+export * from "./OrchestrationPrWorker.js";
 export * from "./OrchestrationPlanningRecovery.js";
+export * from "./OrchestrationIssueLimits.js";
+export * from "./OrchestrationIssueHistory.js";
+export * from "./OrchestrationImplementationRetention.js";
 export * from "./OrchestrationGithubWorkflow.js";
 export * from "./OrchestrationWorkflowContract.js";
 export * from "./OrchestrationFocus.js";
@@ -94,6 +102,7 @@ export type {
 } from "./MultiProjectCoworkPolicy.js";
 export {
   createCoworkJournalStore,
+  createOrchestrationChangeRequestRegistrar,
   createCoworkOrchestrationFactory,
 } from "./MultiProjectCoworkFactory.js";
 export type {

@@ -18,6 +18,7 @@ import { coworkDigest } from "./CoworkFactoryContract.js";
 import {
   createCoworkJournalStore,
   createCoworkOrchestrationFactory,
+  createOrchestrationChangeRequestRegistrar,
   type CoworkOrchestrationFactoryOptions,
 } from "./MultiProjectCoworkFactory.js";
 
@@ -263,6 +264,103 @@ const fixture = () => {
 };
 
 describe("composed durable compatibility orchestration", () => {
+  it.each([false, true])(
+    "fences each native publication effect and preserves no-replay after ownership loss=%s",
+    async (loseOwner) => {
+      const f = fixture();
+      const lease = f.journal.claim(30_000);
+      f.journal.initialize(f.catalog, lease);
+      const request = {
+        invocation: "fixture-invocation",
+        intent: "fixture-intent",
+        stage: "verify" as const,
+        project: f.catalog.projects[0]!,
+        task: f.catalog.tasks[0]!,
+        artifacts: {},
+        contracts: {},
+        revision: initial,
+        baseRevision: initial,
+        failures: [],
+      };
+      const effects: string[] = [];
+      const create = vi.fn<
+        CoworkOrchestrationFactoryOptions["changeRequests"]["create"]
+      >(async (request, intent, signal, beforeEffect) => {
+        await beforeEffect!();
+        effects.push("branch");
+        if (loseOwner) f.journal.release(lease);
+        await beforeEffect!();
+        effects.push("pr");
+        return f.create(request, intent, signal);
+      });
+      const publisher = { ...f.options.changeRequests, create };
+      const register = createOrchestrationChangeRequestRegistrar(
+        { runId: f.catalog.id, journal: f.journal, lease },
+        publisher,
+      );
+      expect(
+        await register(request, new AbortController().signal),
+      ).toMatchObject({ state: loseOwner ? "unknown" : "registered" });
+      expect(effects).toEqual(loseOwner ? ["branch"] : ["branch", "pr"]);
+      const key = `change-request:${coworkDigest({ runId: f.catalog.id, task: taskKey(request.task), source: request.task.sourceItem })}`;
+      expect(f.journal.readHostRecord(key).version).toBe(loseOwner ? 3 : 5);
+      const recoveredLease = loseOwner ? f.journal.claim(30_000) : lease;
+      const recovered = createOrchestrationChangeRequestRegistrar(
+        { runId: f.catalog.id, journal: f.journal, lease: recoveredLease },
+        publisher,
+      );
+      expect(
+        await recovered(request, new AbortController().signal),
+      ).toMatchObject({ state: loseOwner ? "unknown" : "registered" });
+      expect(create).toHaveBeenCalledOnce();
+      f.journal.release(recoveredLease);
+    },
+  );
+  it("re-fences publication after asynchronous authorization and never replays a retained reservation", async () => {
+    const f = fixture();
+    const lease = f.journal.claim(30_000);
+    f.journal.initialize(f.catalog, lease);
+    const request = {
+      invocation: "fixture-invocation",
+      intent: "fixture-intent",
+      stage: "verify" as const,
+      project: f.catalog.projects[0]!,
+      task: f.catalog.tasks[0]!,
+      artifacts: {},
+      contracts: {},
+      revision: initial,
+      baseRevision: initial,
+      failures: [],
+    };
+    const publisher = {
+      ...f.options.changeRequests,
+      authorize: async () => {
+        f.journal.release(lease);
+        return true;
+      },
+    };
+    const register = createOrchestrationChangeRequestRegistrar(
+      { runId: f.catalog.id, journal: f.journal, lease },
+      publisher,
+    );
+    await expect(
+      register(request, new AbortController().signal),
+    ).rejects.toThrow(/lease/i);
+    expect(f.create).not.toHaveBeenCalled();
+    const recoveredLease = f.journal.claim(30_000);
+    const recovered = createOrchestrationChangeRequestRegistrar(
+      { runId: f.catalog.id, journal: f.journal, lease: recoveredLease },
+      publisher,
+    );
+    expect(
+      await recovered(request, new AbortController().signal),
+    ).toMatchObject({
+      state: "unknown",
+      evidence: "Retained registration cannot be redispatched",
+    });
+    expect(f.create).not.toHaveBeenCalled();
+    f.journal.release(recoveredLease);
+  });
   it("propagates an ADO producer change into a GitHub consumer item and agent", async () => {
     const f = fixture();
     f.catalog = parseOrchestrationCatalog({

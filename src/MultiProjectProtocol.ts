@@ -65,6 +65,24 @@ export interface OrchestrationCheck {
   evidence?: string;
 }
 
+/** Host-only publication permission evidence, never independent execution proof. */
+export const publicationReadinessSchema = z.strictObject({
+  policy: z.literal("trusted-local-reviewed"),
+  trust: z.literal("trusted-local"),
+  backendAttested: z.literal(false),
+  revision: z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/),
+  requestDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  approvalDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  validationDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  reviewDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  evidence: z.string().min(1),
+});
+export type OrchestrationPublicationReadiness = z.infer<
+  typeof publicationReadinessSchema
+>;
+export const publicationReadinessKey = (runId: string, key: string) =>
+  `publication-readiness:${digest([runId, key])}`;
+
 export interface OrchestrationHubEvidence {
   revision: string;
   policiesKnown: boolean;
@@ -90,6 +108,7 @@ export interface OrchestrationTaskState {
   pendingSince?: number;
   pullRequest?: number;
   changeRequestEvidence?: string;
+  publicationOnly?: true;
 }
 
 export interface OrchestrationWorkerRequest {
@@ -545,6 +564,7 @@ const taskStateSchema = z
     pendingSince: z.number().int().nonnegative().optional(),
     pullRequest: z.number().int().positive().optional(),
     changeRequestEvidence: z.string().min(1).max(64000).optional(),
+    publicationOnly: z.literal(true).optional(),
   })
   .strict();
 

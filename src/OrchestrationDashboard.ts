@@ -20,6 +20,13 @@ import {
   dashboardJs,
 } from "./OrchestrationDashboardPage.js";
 import { nativePollKey } from "./OrchestrationNativeHost.js";
+import { digest } from "./MultiProjectProtocol.js";
+import {
+  issueLimitsKey,
+  issueLimitsRecordSchema,
+  nativeIssueIdentity,
+  summarizeIssueLimits,
+} from "./OrchestrationIssueLimits.js";
 
 export const dashboardConfigurationSchema = z
   .strictObject({
@@ -127,6 +134,7 @@ export async function readDashboardWorkspace(
       return {
         stage: clean(value.stage),
         outcome: clean(value.outcome),
+        diagnostic: clean(value.diagnostic),
         at: row.at,
         agent: clean(value.requestedAgent, 200),
         task: clean(value.taskId, 100),
@@ -140,9 +148,35 @@ export async function readDashboardWorkspace(
       namespace: config.id,
     }).list();
     const proposals = entries.map(({ proposal }) => {
+      const project = config.projects.find(
+        (project) => project.id === proposal.source.projectId,
+      );
+      const limitsValue =
+        project && config.runtime.issueLimits
+          ? store.read(
+              issueLimitsKey(
+                config.id,
+                nativeIssueIdentity(project.hub, proposal.source.id),
+              ),
+            ).value
+          : null;
+      const limits =
+        limitsValue === null
+          ? undefined
+          : issueLimitsRecordSchema.parse(limitsValue);
+      const spending = limits ? summarizeIssueLimits(limits) : undefined;
+      const limitsMatchPolicy =
+        limits &&
+        config.runtime.issueLimits &&
+        limits.account === config.runtime.issueLimits.account &&
+        (config.runtime.issueLimits.creditEnforcement === "none" ||
+          (config.runtime.issueLimits.monthlyAllowance &&
+            limits.allowanceDigest ===
+              digest(config.runtime.issueLimits.monthlyAllowance)));
       const prior = priorProposalExecutionHold(
         proposal,
         entries.map((entry) => entry.proposal),
+        { configuration: config, store },
       );
       const workflow = optionalRecord(
         store.read(
@@ -156,6 +190,8 @@ export async function readDashboardWorkspace(
       const relevantWorkflow =
         workflow.proposalId === proposal.id ? workflow : {};
       const review = optionalRecord(relevantWorkflow.review);
+      const workflowDiagnostic = clean(relevantWorkflow.diagnostic);
+      const proposalDiagnostic = clean(proposal.diagnostic);
       const effectiveState =
         prior ||
         proposal.status === "unknown" ||
@@ -179,8 +215,51 @@ export async function readDashboardWorkspace(
         unresolvedPrior: Boolean(prior),
         diagnostic: prior
           ? `Earlier issue execution is unresolved (${prior.status}, planning/dispatch evidence retained). This observation is blocked, not runnable; no duplicate worker will launch.`
-          : clean(relevantWorkflow.diagnostic) || clean(proposal.diagnostic),
+          : proposal.planningSettlement
+            ? [
+                proposalDiagnostic,
+                workflowDiagnostic && workflowDiagnostic !== proposalDiagnostic
+                  ? `Hub status: ${workflowDiagnostic}`
+                  : "",
+              ]
+                .filter(Boolean)
+                .join(" ")
+            : workflowDiagnostic || proposalDiagnostic,
         workflowSync: clean(relevantWorkflow.sync),
+        issueLimits: config.runtime.issueLimits
+          ? {
+              enforceability:
+                config.runtime.issueLimits.creditEnforcement === "none"
+                  ? "no credit ceiling"
+                  : "response-level soft cap",
+              overshootAccepted:
+                config.runtime.issueLimits.acceptResponseOvershoot,
+              creditEnforcement:
+                config.runtime.issueLimits.creditEnforcement ??
+                "monthly-allowance",
+              maxCycles: config.runtime.issueLimits.maxCycles,
+              limitCredits:
+                config.runtime.issueLimits.creditEnforcement !== "none" &&
+                limits?.limitNanoAiu !== undefined
+                  ? limits.limitNanoAiu / 1e9
+                  : undefined,
+              knownSpentCredits: spending
+                ? spending.knownSpentNanoAiu / 1e9
+                : undefined,
+              remainingCredits:
+                config.runtime.issueLimits.creditEnforcement === "none" ||
+                !limitsMatchPolicy ||
+                spending?.remainingNanoAiu === undefined
+                  ? undefined
+                  : spending.remainingNanoAiu / 1e9,
+              cyclesUsed: spending?.cyclesUsed,
+              diagnostic:
+                limits && !limitsMatchPolicy
+                  ? "Retained issue accounting does not match the current verified allowance/account; no available balance is established"
+                  : (spending?.diagnostic ??
+                    "Issue ledger is not initialized; no spending or remaining balance is established"),
+            }
+          : undefined,
         review: Object.keys(review).length
           ? {
               iteration: Number(review.attempt ?? 0),

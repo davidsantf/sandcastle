@@ -11,6 +11,207 @@ configuration or generated prompts. This command does not log in or install tool
 
 ## Onboarding
 
+### Publishing a retained reviewed implementation
+
+`workspace publish-reviewed --database <absolute-db> --file <authority.json>`
+handles the explicit publication-only handoff after a reviewed implementation
+stopped for missing publication policy. Stop/release the service first. Apply
+one supported configuration revision adding only the exact project's
+`publish-pr` grant and source's `runtime.changeRequests` target/draft and
+`publicationReadiness: "trusted-local-reviewed"` rule. This is explicit host
+authorization, not an unattended policy escalation.
+
+The trusted local authority JSON contains `proposalId`, current
+`configurationRevision`, the complete canonical `previousConfiguration`,
+exact candidate `revision`, parsed native `reviewDigest` and `validationDigest`,
+and a nonempty authorization `reason`. Digests use the repository's SHA256 JSON
+digest. The command verifies historical configuration provenance and permits no
+execution/source/scope/accounting change. Existing plan approval remains bound
+to its original configuration; the new authority record grants only publication
+of the exact reviewed candidate, never new model execution.
+
+The host rechecks original approval, source, clean exact head, separate review and
+completed execution, then reruns registered acceptance under current policy.
+It uses the stock lease-fenced registrar and concrete identity-bound publisher
+for create-only branch publication, linked PR creation and remote readback.
+Unknown publication is never replayed; a completed receipt can only be reread
+and reattested. The retained task stays held for independent final proof and
+remote checks. Trusted-local publication is not backend-attested or finished.
+
+### Initial-review evidence binding
+
+Each newly admitted initial-loop `review` request embeds a strict version-1
+`evidenceBinding` with `producer: "initial-review"` in its existing `artifacts.verify`
+wrapper, before reserving review history. This also applies after a scoped repair.
+The original wrapper's validation, approved artifacts and original implementation
+identity remain intact. Failed-validation `plan` and `fix` requests are unchanged.
+
+The binding captures the actual invocation and unchanged intent, project/task/
+branch, evaluated commit, captured optional baseline commit and literal scopes.
+The task's symbolic base branch stays symbolic. It retains the existing host run
+binding and digest, initial revision/current attempt, approved-artifacts digest,
+and original implementation invocation/request digest. The complete supplied
+validation is hashed; available revision/configuration/command identity and check
+names, states, exit codes, coverage and output digests are normalized separately.
+Absent optional metadata or baseline is explicitly `null`, not fabricated.
+Minimal positive validation with nonempty passed checks remains supported;
+partial per-check coverage stays partial. Unknown validation extensions remain
+in the hashed wrapper, not additional envelope authority.
+
+Malformed supplied metadata, revision/configuration disagreement, nonzero passing
+exit codes or inconsistent complete per-check coverage stop before review
+reservation/execution. `artifactsDigest` and `preBindingRequestDigest` hash the
+complete artifacts/request **before** embedding the binding; `contractsDigest`
+hashes the captured contract map. All use SHA256 of `JSON.stringify`, including
+property order. History and the local launch recorder separately hash the final
+dispatched request, including the binding.
+
+Initial review does not acquire post-PR merge parents, remote/retained heads or
+full static diffs. `sourceTimestamp: null`, `trust: "trusted-local"` and
+`backendAttested: false` describe its limits. The binding is not a verdict,
+tool-less capability, remote freshness proof, independent attestation or
+publication authority. Existing clean legacy records remain readable without
+backfill or relabeling; reserved/unknown records never replay to obtain a binding.
+Source/configuration/account/owner guards, read-only controls, issue cycle/credit
+accounting and independent publication gates remain unchanged.
+
+### Post-publication conflict and feedback handoff
+
+The published task is not terminal. To enable the **installed worker** loop, add
+an exact PR allowlist to its existing source publication rule through revisioned
+configuration:
+
+```json
+{
+  "sourceId": "my-source",
+  "targetBranch": "main",
+  "draft": true,
+  "publicationReadiness": "trusted-local-reviewed",
+  "followup": { "pullRequests": [123], "reviewComments": "fix" }
+}
+```
+
+The stock workspace tick selects this published lifecycle before new intake.
+It owns one native Agency finish-pr process under the workspace service owner.
+The observer runs outside a Git checkout, so its mechanical target merge/push
+path is unavailable. The host merges the exact reported conflicting target into
+the source (never rebase/force-push), permits model edits only in original scopes,
+and verifies any imported out-of-scope files exactly match the target. Clean
+target advancement alone never authorizes a merge.
+
+Each captured batch reserves one cycle in the original issue ledger, shared by
+its native plan/fix/separate-review calls. Registered acceptance must pass with
+nonzero scope. Known actionable acceptance/review failures start a new counted
+repair from the retained failed candidate; repeated normalized failures and the
+existing ten-cycle ceiling stop the loop. Financial caps, if configured for
+another workflow, remain enforced.
+
+After review, the worker checks the original native snapshot, ordinarily updates
+the same source branch, posts attributed per-thread responses, checks freshness
+again before resolving review threads, and resumes native observation with exact
+thread-qualified reply IDs. Out-of-scope work is explained/deferred rather than
+implemented. No ready transition, PR merge, auto-merge or final attestation is
+granted.
+
+The rule's `draft` flag controls creation, not a later human readiness choice.
+Follow-up preserves the PR's current draft/ready state, binds it at admission,
+and stops if that state changes during a repair. The current native follow-up
+transport is GitHub-only.
+
+CAS-protected cursors persist admission, child PID/host, exact pending
+acknowledgment and each reply/resolution reservation. Restart refuses a second
+observer when the old process may survive. Reserved model phases never replay.
+A lost push response is recovered only by exact same-PR/head readback, without
+another push; uncertain replies require an exact unique account/body/marker
+match, and uncertain resolutions are reread. Unknown evidence stops. A worker
+pass deadline interrupts observation; only a verified running process is a live
+watch, not its saved journal.
+
+Pause fences new native admission while an already-admitted model phase drains
+under its original owner/configuration and exact phase reservation. Its usage
+and terminal receipt can settle without the superseded pause-control guard.
+The controller then returns paused before another phase, push or observation.
+Stop, deadline and narrowed focus still cancel native settlement. Ordinary
+operation cancellation semantics are unchanged.
+
+Separate reviewers receive the current fix receipt and revision-bound parent,
+scope and full literal-scoped diffs against the exact target and retained local
+head. These are host observations, not backend attestations; passing acceptance
+alone never substitutes for review of merge provenance.
+
+The post-PR implementation artifact additionally contains `evidenceBinding`, a
+strict version-1 host-captured binding. It identifies the actual invocation and
+unchanged intent, project/task/branch, candidate/base revisions and literal
+scopes. It retains the full provenance (remote/retained heads, merge parents,
+changed paths and both scoped diffs), plus registered validation configuration
+revision, commands digest, check identities/output digests and positive coverage.
+Contradictory revisions/scopes, missing provenance or inconsistent passing-check
+coverage prevent review reservation and model dispatch. An empty retained-head
+diff is valid when reusing an unchanged candidate; the target diff remains required.
+
+`artifactsDigest` hashes the complete request artifact map **before** adding
+`evidenceBinding`: this includes the original post-PR `implement` artifact
+(retained implementation, fix receipt and provenance), `verify`, and every other
+retained stage artifact. `contractsDigest` hashes that request's contract map;
+`preBindingRequestDigest` hashes the complete pre-binding request. These use the
+existing SHA256 of `JSON.stringify` convention (including property order), not a
+self-referential hash. The launch recorder independently hashes the final request
+with the binding embedded. Captured nested evidence is detached from input
+references. `sourceTimestamp: null` explicitly means the producer has no
+authoritative source timestamp; local capture does not establish remote freshness.
+No request/receipt format, persisted legacy review, read-only profile, ownership,
+accounting or publication authority is replaced by this evidence.
+
+`workspace pr-followup --database <db> --file <operation.json>` exposes the same
+trusted host primitives for a **stopped/released** service. Do not start a second
+watcher beside the worker:
+
+1. `{"action":"begin","proposalId":"<digest>","operationId":"<fresh UUID>","expectedHead":"<remote SHA>","targetRevision":"<reported conflicting target SHA>","handoff":{},"plan":"<scoped repair plan>"}` reserves one cycle in the original issue ledger. Replace `handoff` with the actual complete structured native result, including its opaque feedback token and thread-qualified IDs. The operator supplies this trusted-local input, never a worker or review comment.
+2. Resolve only the reported conflict by merging the target into the source, never rebasing or force-pushing. Preserve original commits. Commit the candidate and call `{"action":"review","proposalId":"...","operationId":"...","revision":"<candidate SHA>"}`. Registered host acceptance must pass with nonzero scope before a fresh, read-only native reviewer launches. Reviewer usage settles in the original issue ledger.
+3. Call `{"action":"push","proposalId":"...","operationId":"...","revision":"<same reviewed SHA>"}`. The command checks exact branch, target, original ancestry, approved scopes and a separate clean review before an ordinary fast-forward push and remote readback. Thread-bound work also invokes the installed Agency native read-only snapshot comparison with the exact captured token/account; conflicts or an unavailable checker stop publication. This does not start a second watch. A target move is not permission to merge again.
+4. Resume the same native finish-pr owner. Persist the actual returned result using `{"action":"acknowledge","proposalId":"...","operationId":"...","receipt":{}}`. For thread-bound work, include the exact original acknowledgment as `acknowledgment` and the native receipt confirming its committed token. Conflict-only handoffs have no token: record the actual resumed observation without inventing one.
+
+If host preparation fails before fix admission, a stopped/released operator can
+call `{"action":"rearm-preparation","proposalId":"...","operationId":"...","reason":"<verified recovery evidence>"}` once. It requires an unchanged local head,
+no dirty worktree or pending merge, no fix execution history (including
+tombstones), and no fix accounting admission. Atomic absence/ledger guards
+reject racing admissions. The completed plan, old request/deadline and recovery
+audit remain; the worker continues the same operation/cycle with one new bounded
+fix window. Admitted or ambiguous work cannot be rearmed. Preparation errors
+persist their step and error code without storing credential-bearing output.
+
+For an interrupted **read-only plan**, a stopped/released operator can use
+`{"action":"quarantine-plan","proposalId":"...","operationId":"...","sessionId":"<native UUID>","sessionDigest":"<events.jsonl SHA256>","reason":"<verified stop evidence>"}`.
+The prior local owner must be proven dead; independently verify its native children
+are stopped before recovery. Exact model/session/request/worktree binding and an
+unchanged clean candidate are required. This is available only with
+`creditEnforcement:"none"`: billing stays unknown, history and the admitted request
+remain, and the invocation cannot replay. Partial quarantine writes resume
+idempotently; no zero settlement or successful phase is invented.
+
+An explicit new `begin` can include `localHead` and `reuseCandidateFrom` (the
+previous operation UUID) to reuse its actual completed fix and passing,
+revision-bound acceptance. It requires the existing worker cursor to identify the
+closed interrupted plan and the same retained handoff/candidate. This reserves a
+**new** shared issue cycle and rearms that single worker cursor. The worker reruns
+acceptance and separate review with original merge provenance before ordinary
+same-PR publication; it does not replay the canceled plan or old implementation.
+No automatic deadline extension, cycle reset, merge or spending-policy change
+is implied.
+
+These are trusted-local observations, not backend attestations. No command marks
+the PR ready, merges it, enables auto-merge, relaxes remote checks, or grants final
+proof. A saved observation is not a live watcher. Review-reserved outcomes never
+automatically replay after a crash; push recovery reads back without repushing.
+A known blocked review may
+start a fresh counted repair with `begin.localHead` bound to that exact blocked
+candidate; history and credits remain intact. Check again immediately before
+each remote thread resolution through native finish-pr, registering exact
+thread-qualified reply IDs. Checks and remote mutations are separate,
+non-atomic requests; preserve the original token and exact acknowledgment
+payload until the native receipt confirms it. Never manufacture a handled
+baseline from a fresh comments listing.
+
 ```powershell
 sandcastle orchestrate workspace init --database C:\work\orchestration.sqlite --id my-work
 sandcastle orchestrate workspace add --database C:\work\orchestration.sqlite --id api --repository-root C:\work\api --github my-org/api --mode integrated
@@ -71,6 +272,43 @@ The selected account must be in the nonempty allowlist; duplicates, unregistered
 source IDs, stale revisions and provider mismatches fail validation.
 Configuration changes invalidate old approval bindings, never migrate approval or
 clear unknown invocations. Do not edit active unknown evidence to force recovery.
+
+## Advancing from investigation to execution
+
+Plan publication preserves complete investigation, specification and plan
+artifacts. Workflow comment bodies are limited to62,000 characters before the
+binding marker, leaving headroom below GitHub's issue-comment limit. Oversized
+or unsafe content is rejected before the comment write, never truncated.
+
+An investigation-only override is a temporary scope fence, not the complete
+coding workflow. Approval of that investigative plan cannot authorize code edits.
+Once the local implementation scope is established, replace the override with a
+real executable task template, literal code/test scopes and matching trusted local
+validation. Unverified remote API details can remain an explicit upload gate while
+the offline interaction, approval and adapter-boundary code is implemented and tested.
+Never equate implementing that boundary with permission to upload an actual report.
+
+Use a revisioned, atomic configuration replacement when task scopes and validation
+must change together:
+
+```powershell
+sandcastle orchestrate workspace list --database C:\work\orchestration.sqlite > C:\work\configuration.json
+# Edit the exported trusted JSON; retain its current revision and workspace ID.
+sandcastle orchestrate workspace configure --database C:\work\orchestration.sqlite --revision 24 --file C:\work\configuration.json
+```
+
+`configure` validates the complete replacement before one configuration CAS; it
+rejects stale revisions, changed workspace identity and mismatched acceptance argv.
+It never imports, resets or modifies execution/proposal evidence. For installed
+workers, use the existing cooperative exclusive-maintenance path before changing
+scope, then restart the same canonical worker. Do not edit the live database directly.
+
+The new configuration requires a genuinely new executable plan and fresh approval
+after its publication; old plan approval is not carried forward. On approval,
+the ordinary workflow proceeds through implementation-ready, implementing,
+separate review and finished only after trusted checks and review pass. The default
+cap remains ten implementation/review pairs. PR publication, pushes, merge,
+deployment and each exact report/destination upload retain their separate grants.
 
 Native discovery and workflow reads/writes retrieve only the selected account's
 existing `gh` credential and verify its actual `/user` identity before repository
@@ -167,6 +405,148 @@ completion, so this native host does not currently set `orchestration-finished`.
 Failed/unknown reviewers, synchronization failures and exhausted limits are
 visible blocked outcomes, not successful reviews.
 
+### Native publication handoff
+
+The generic orchestration core already registers a source-linked PR in `verify`
+before checking its remote CI/policies. Native workspace hosts can now reach that
+existing durable protocol through the optional `lifecycleHost` passed to
+`createWorkspaceNativeTick` or `createWorkspaceNativeDispatcher`. Independent
+policy remains a trusted JavaScript host integration, **not** JSON worker
+authority. The stock workspace tick/CLI now selects the real host-owned
+`createNativeChangeRequestPublisher` unless a trusted host overrides it.
+
+```mermaid
+flowchart LR
+  A[Fresh approved plan] --> B[Scoped implementation]
+  B --> C[Actual local validation]
+  C --> D[Separate read-only review]
+  D -->|Scoped findings| E[Bounded repair]
+  E --> C
+  D -->|Clean| F[Independent phase policy]
+  F --> G[Publication authorization]
+  G --> H[Publish branch and linked PR]
+  H --> I[Remote acceptance and checks]
+  I --> J[Final review and independent policy]
+  J --> K[Finished, not merged]
+```
+
+In addition to existing plan, source, model/account, issue-budget and scope gates:
+
+- Grant `publish-pr` explicitly inside the current project/team/iteration focus.
+  Plan approval or `implement`/`publish-item` permission does not grant it.
+- Bind the discovery source to an allowlisted GitHub CLI account or an Azure CLI
+  `expectedIdentity`. An unbound account/PAT is not publication authority.
+- Set a revisioned `runtime.changeRequests` entry such as
+  `{"sourceId":"assigned-api","targetBranch":"main","draft":true}`. The source must
+  have one matching task template. A retained implementation base commit is not
+  inferred to be a PR destination; duplicate sources, commit destinations and
+  omitted draft choices are rejected.
+- For the unchanged strict path, supply `WorkspaceNativeLifecycleHost`: trusted `authorize`, `assessPhase`,
+  `afterTask`, `validate` and `observe` implementations. Optional
+  `publisher(target)` overrides the built-in adapter.
+  The existing Cowork change-request publisher contract remains: `authorize`
+  decides the exact operation, `create` publishes the branch and linked PR,
+  and `attest` independently confirms the actual account/repository, head,
+  target, linked source and revision. A model-generated receipt is not evidence.
+
+The stock CLI also supports an explicitly opt-in **publication-only** policy.
+Set `publicationReadiness: "trusted-local-reviewed"` on the exact source's
+`runtime.changeRequests` entry through normal revisioned configuration. Omission
+keeps the strict behavior; merely installing the capability does not enable it.
+Changing this policy invalidates old configuration/plan approval bindings.
+
+This mode requires trusted-local execution, a fresh human-approved proposal,
+passing host-run nonzero acceptance and a clean **separate** read-only CLI
+review on the exact current head. Review repairs are revalidated. It uses the
+stock concrete GitHub/ADO publisher without injecting a lifecycle host.
+All existing budget, account, grant, source/configuration, branch/target,
+reservation, ownership and per-effect fences still apply. It cannot override
+a supplied lifecycle host's independent policy decision.
+
+Publication readiness is a separate durable record: `trust: "trusted-local"`,
+`backendAttested: false`, exact request/revision, approval/validation/review
+digests, and the unchanged `needs-human` independent phase policy. It is **not**
+a manufactured passing phase-critic or backend attestation. The core permits
+only PR registration, records the linked PR on the task, then holds it
+`needs-input`. Independent phase/final proof and required remote checks remain
+mandatory; remote CI has not been declared green or even observed by this mode.
+It does not autonomously resume the strict lifecycle after publication.
+
+```mermaid
+flowchart LR
+  A[Fresh human approval] --> B[Scoped implementation]
+  B --> C[Host validation]
+  C --> D[Separate clean review]
+  D --> E{Explicit publication policy}
+  E -->|Absent| F[Independent phase proof required]
+  E -->|Trusted local opt-in| G[Fenced branch and linked PR]
+  G --> H[Hold for independent proof and remote checks]
+```
+
+Missing publication prerequisites name the project, hub, account, head, target,
+draft choice and precise missing grant/integration in the durable needs-input
+reason. Passing validation or local review does not satisfy independent backend,
+critical approval or final completion proof.
+
+Before publication, the native host rechecks current approval/source/config,
+the exact clean review binding, revision-bound passing nonzero validation and
+the actual Git head. On the strict lifecycle path, a scoped review repair must
+be revalidated and independently assessed on its new head. The host explicitly
+records `supersedesRevision` for that repair; the core independently resolves the
+new head, requires current nonvacuous policy proof and preserves the original
+implementation checkpoint. Publication-only readiness instead requires the
+revalidated head and separate clean review, retaining the independent-policy hold.
+Ordinary critics still cannot silently change source, and verification/review
+stages cannot use this amendment path.
+
+Publication reserves an immutable intent before effects and re-fences ownership
+after asynchronous authorization and immediately before each branch/PR effect.
+Each native transport effect rechecks exact current approval, validation/review
+binding and source head, then fences the original journal lease/reservation.
+Unknown/reserved outcomes cannot be retried
+automatically, including after restart; completed registration is independently
+reattested. PR registration precedes remote checks, so there is no
+finished-before-PR circular gate. Pending/missing/failed checks, final review or
+final policy still prevent completion. Publication does not authorize merge,
+deployment, uploads or broader edits.
+
+The built-in publisher uses installed Git plus the existing named `gh` account
+selection or Azure CLI identity-bound ADO credential. GitHub/ADO REST calls create
+the PR and independently read its repository, author, branches, draft status,
+intent marker, source issue/work-item link and current commit. GitHub linkage must
+also appear in the issue timeline (bounded to eight pages of 100 events); ADO must
+return the work-item association. Exhausted/unavailable evidence never passes.
+Readback is not a model's success claim and is distinct from mandatory independent
+execution/critic proof.
+
+Git pushes use the literal authorized HTTPS URL, verify fetch URL expansion and
+reject any applicable `pushInsteadOf` rewrite before effects. They disable
+redirects/prompts/pre-push hooks
+and clear inherited Git credential overrides. No remote or credential is saved
+to repository configuration. A create-only empty branch lease prevents overwriting
+a racing branch. An already-published **identical** head can be used without
+another push; a differing branch or pre-existing PR requires reconciliation,
+not automatic adoption/update. Tokens stay in subprocess memory/environment or
+HTTP headers, never arguments, prompts, receipts or logs. This is still
+**trusted-local** execution, not credential/network isolation.
+
+Transport failures identify the publication phase and preserve an unknown
+outcome without retry. A pushed branch followed by a failed PR write, delayed
+link visibility or unavailable readback is not success and cannot be blindly
+replayed. Publication proof never authorizes merges, uploads or completion.
+
+The stock native CLI still has **no real independent execution attestor/critic
+or final lifecycle integration**. Missing independent proof is separate from
+publisher availability: adding target/draft policy alone does not activate
+publication. The additional trusted-local publication-only opt-in is a deliberate
+user policy choice, not authorization inferred from plan approval.
+Regressions exercise the real adapter's Git/HTTP/authentication
+boundaries with mocked network effects, installed Git's credential/destination
+configuration, and injected lifecycle proof fixtures; they are not live remote
+writes or independent backend attestation. Existing stopped live issues remain
+stopped until their actual authorization/accounting requirements are met. The
+publication-only option is not activated by installing this capability.
+
 Optional strict `runtime.reviewLoop: {"maxIterations":10}` accepts integers1-100;
 omitting it uses10 for workflow sources. One iteration is one implementation
 attempt followed by review. Initial implementation counts1; at most9 further
@@ -175,6 +555,35 @@ persist across restart and source/configuration revision changes, and cannot res
 an exhausted run implicitly. Remaining findings at10 block an11th implementation
 and emit one limit-reached status comment. Existing per-call credits, deadlines,
 concurrency, validation and unknown-outcome guards are unchanged.
+
+An explicit `runtime.reviewLoop` also repairs known failed host acceptance with
+nonzero evaluated scope and actionable diagnostics. The host retains bounded
+failure-output tails, requests a subordinate repair plan when issue-cycle
+accounting is configured, applies only the approved scope, and reruns the actual
+registered checks. Separate read-only review starts only after passing acceptance.
+Unknown, missing or zero-scope checks and repeated normalized acceptance failures
+stop without another repair. The final summary follows the repaired revision,
+not the initial failing receipt.
+
+For pre-upgrade completed implementations held on failed acceptance, the stock
+worker can resume phase assessment under the existing lease and scope/concurrency
+fences. It requires the exact reserved request, recorded implementation outcome,
+completed trusted-local launch and unchanged approval/configuration/source/head,
+with no previous review-loop reservation. It reserves reassessment durably before
+effects and never reruns the initial implementation or fabricates its receipt.
+Interrupted reassessment remains unknown; clean local review still holds for
+independent critical/final proof and separately authorized publication.
+
+An expired unknown loop may resume **only its reserved, proven-unadmitted fix**.
+The stock host requires the exact completed subordinate plan and current binding,
+settled complete issue accounting, exclusive fenced ownership, and no budget
+invocation or local execution record (including tombstones) for the old fix.
+An atomic one-time window records the expired deadline, old invocation and
+evidence digests before a distinct fix invocation. Attempts/cycles and the old
+plan/reservation remain; a crash after rearm does not grant another window.
+Admitted or ambiguous work stays unknown. Pure Git/receipt checks reuse the same
+pass's fenced approval observation; actual model admission, host validation and
+remote effects still perform their fresh authority checks.
 
 Host-only `runtime.planningOverrides` can select an exact source/item
 `investigationOnly:true` template with literal files and pinned base. This does
@@ -202,6 +611,61 @@ It preserves the original unknown launch, does not reopen that proposal, and
 permits a newly revisioned corrected planning configuration only after the
 effect-free failure is independently established. Other malformed receipts,
 missing settlement evidence or retained changes still block.
+
+`"kind":"pre-model-catalog-authentication"` supports the exact Copilot CLI
+1.0.109 Microsoft 365 catalog credential-resolution failure, not arbitrary
+authentication errors. Supply `catalogLog: {"path":"<absolute original
+process-TIMESTAMP-PID.log>","digest":"<sha256>"}` alongside the original host-log
+evidence. Both log digests use the protocol's `digest(text)` convention:
+SHA-256 of `JSON.stringify` of the complete original UTF-8 text, not a raw
+file-byte hash. The verifier requires the original process to be absent, complete
+timestamped CLI diagnostics bound to the task branch/repository and launch time,
+`no_inference_bearer`, prompt failure, exit1 and completed shutdown. The host log
+must contain only the known startup/failed-catalog output, with no receipt or
+model/tool activity. Existing released-owner, zero-reservation, exact
+configuration/launch and unchanged creation-only branch/worktree gates still
+apply. Truncated, mixed, active, stale or ambiguous evidence remains held.
+
+Settlement preserves the unknown launch and does not retry it, create a plan,
+grant approval or change accounts/providers. Repair the actual catalog access
+first; any fresh planning requires a separately revisioned host configuration
+and fresh approval of its newly published plan. Microsoft 365 inference
+authentication is distinct from GitHub `gh` and ADO authentication. A present
+account is not proof of catalog access: inspect `/user` and `/model` in the
+installed CLI without sending a prompt; use its offered Microsoft Entra sign-in
+surface if interactive recovery is needed. Bare `/login` can select an existing
+GitHub account instead; verify the effective account/provider with `/user` and
+require the user's choice before accepting a different provider. Never copy host
+tokens into startup files or silently switch accounts/models as a workaround.
+
+On Windows, controlled native launches also admit the extended-path namespace
+alias of their existing canonical worktree via `--add-dir`. Long file paths can
+otherwise appear outside the CLI's ordinary-path working directory and request
+unavailable interactive path approval. This adds no different directory, model,
+shell, MCP or allow-all permission; literal task file grants are unchanged.
+An actual permission or content-exclusion denial still blocks and must not be
+bypassed with another tool or broader grants.
+
+Copilot print-mode prompts use the CLI's headless stdin transport, not `-p`
+argv. This preserves prompt text without shell interpolation, truncation or a
+temporary prompt file and avoids Windows' 32,767-character command-line limit
+and Linux's per-argument limit. Agent/model selection, literal scopes, tool
+restrictions, deadlines, cancellation and receipt validation remain unchanged.
+
+`"kind":"prelaunch-plan-command-too-long"` supports only the original controlled
+Windows **plan** launch that synchronously failed with `spawn ENAMETOOLONG`.
+Use the same original `proposalId`, `launchKey`, `logDigest` and `baseRevision`
+evidence. The complete log must contain exactly one bound PLAN startup and the
+native spawn error; the logged prompt must itself exceed the Windows limit.
+The host reconstructs the exact read-only prompt and command, verifies the
+request digest, installed phase/model/control bindings and original
+reserved/admitted/unknown journal sequence and timestamps. Another unsettled
+launch for that task, truncated/mixed output, changed configuration, active
+owner/reservation or retained worktree/branch changes blocks settlement. This
+does not cover arbitrary CLI errors, partial execution or malformed receipts.
+It preserves the original unknown launch, does not accept a plan, and requires
+separately revisioned planning after deploying the transport fix; no approval
+is transferred.
 
 ### Behavioral acceptance
 
@@ -353,7 +817,7 @@ Replace the example MCP names with **every configured/plugin MCP name to disable
 in your installation**. Names are identifiers, not credentials or URLs; builtin
 MCPs are disabled separately. The host does not silently infer or rewrite global
 MCP configuration. Only the `local-files` profile and its documented fields are
-accepted. Credit limits are integers 30-10000; continuation limits 0-100; process
+accepted. Credit limits are integers 30-9000000; continuation limits 0-100; process
 deadlines 1000-3600000 milliseconds. Duplicate MCP names, unknown controls and
 nonliteral/root/escaping task scopes are rejected. Roots or scopes that cannot
 be represented as literal native tool approvals are refused before launch.
@@ -395,6 +859,228 @@ Acceptance and independent review remain separate host gates. Out-of-scope
 changes or uncertain commits retain an unknown outcome rather than success.
 
 See [actual default Windows launch and fixture boundaries](orchestration-intake.md#shipped-default-launch-validation-with-explicit-controls).
+
+### Cumulative issue credits and cycles
+
+To explicitly select **cycle-only** control through revisioned configuration:
+
+```json
+{
+  "account": "configured-copilot-account",
+  "creditEnforcement": "none",
+  "acceptResponseOvershoot": false,
+  "maxCycles": 10
+}
+```
+
+Also omit `runtime.executionControls.maxAiCredits` to remove a separately selected
+session ceiling. The host then omits `--max-ai-credits`, requires no allowance,
+and does not consult the overshoot opt-in. Spending is financially uncapped.
+Native usage and exact settlement remain mandatory; outstanding/unknown billing
+still holds new inference and atomic reservations still exclude concurrent work.
+Six audited historical cycles leave four, not ten fresh cycles. Switching policy
+does not reset historical charges, old invocation outcomes or cycle counts.
+Retained old allowance metadata is audit history, not an active limit. Configured
+caps remain enforced for workflows not selecting `creditEnforcement: "none"`;
+omitting this selector preserves the existing monthly-allowance behavior.
+Identity, file/tool scopes, deadlines, fresh approval, review, publication and
+independent completion requirements are unchanged.
+
+An explicit operator-authorized historical-cycle reset is available only while
+the service is stopped/released with no reserved operations, new cycles or new
+invocations. Run `workspace reset-historical-issue-cycles --database <db> --file
+<evidence.json>`. Evidence binds `projectId`, `itemId`, current
+`configurationRevision`, exact issue ledger `recordVersion`/`recordDigest`,
+`excludedCycles` (the complete audited historical count), and a substantive
+authorization `reason`. It appends a one-time `cycleBaseline` to that issue's
+record; original historical charges/count/launch events remain unchanged.
+Identical retries are idempotent; stale/concurrent changes or a second different
+reset are refused. This never resets another issue or automatically renews an
+exhausted cycle budget. With six explicitly excluded historical cycles, the next
+test gets ten new cycles, not sixteen counted ones.
+
+Optional trusted, revisioned `runtime.issueLimits` applies to the native Copilot
+planning, implementation, repair-planning and separate-review invocations:
+
+```json
+{
+  "account": "configured-copilot-account",
+  "monthlyAllowance": {
+    "credits": 1000000,
+    "evidence": "Verified account UI monthly AI-credit allowance",
+    "verifiedAt": "2026-01-01T00:00:00Z"
+  },
+  "acceptResponseOvershoot": false,
+  "maxCycles": 10
+}
+```
+
+This example deliberately **blocks inference** on the native print runtime,
+because that transport cannot establish the requested hard metered ceiling.
+This is a runtime-enforcement limitation, not a missing plan approval.
+Set the acceptance field to true only if the user instead explicitly permits
+the CLI's response-level overshoot; never change it to bypass a hard-cap request.
+Its minimum session limit is 30 credits. Missing allowance, unsupported hard-cap
+enforcement, unknown or incomplete billing,
+an outstanding reservation, or less than 30 remaining credits stops the next
+launch. The host never rounds a small remainder up, substitutes premium requests,
+or invents an allowance from an Enterprise/Business contribution to a shared pool.
+Verify the account and its actual allowance through a supported account surface;
+the model name alone does not establish an account's identity or entitlement.
+
+The issue allowance is ten percent of the verified monthly number. A new
+process receives the lesser of its configured session ceiling and the remaining
+whole-credit issue balance. A large issue balance never raises a configured
+30-credit session ceiling. Actual spending, including overshoot, is retained in integer
+nano-AIU. A complete, exact native CLI session is required; absent receipts do not
+erase charges. Credit-limit diagnostics survive receipt-extraction failures.
+Unaccounted external execution backends cannot opt into this native policy.
+
+The documented SDK `models.list` and `models.listTokenPriceUnits` calls can
+return model token maxima and account-specific credit prices without creating
+an inference session. This enables estimating a bound for one selected-model
+call, but is not by itself a bound for the print process: hidden compaction is
+billed, can run asynchronously, and may use a runtime-selected model.
+The print transport exposes no documented control to disable that work or bound
+all outstanding calls. Its post-response limit therefore remains insufficient
+for an absolute cumulative spending guarantee, regardless of available headroom.
+The SDK offers `infiniteSessions: { enabled: false }`, exact `allowedModels`,
+explicit tool/agent selection and empty-mode defaults that disable embeddings,
+memory, skills, hooks and session-store integration. These reduce implicit work;
+they do not establish an upper bound on **every** billable request. Its
+[session-limit contract](https://github.com/github/copilot-sdk/blob/main/docs/features/session-limits.md)
+is also post-response. Its public hooks authorize tools, prompts and session or
+agent lifecycle events, not each model request before billing. CAPI options
+select routing/HTTP versus WebSocket transport; they do not supply a request
+admission callback. The generated `session.settings.snapshot` method is explicitly
+runtime-internal and unavailable as a supported external enforcement contract.
+
+The missing capability is either atomic admission for every billable request,
+or a documented bound on all in-flight/extra billable requests together with
+complete model prices/token maxima and settlement. Killing a local process or
+observing usage afterward cannot retract an already accepted remote request.
+The host therefore does not implement an SDK execution path advertised as
+hard-cap-safe; no configuration flag or guessed response multiplier substitutes
+for this missing runtime guarantee.
+
+The durable identity uses the GitHub repository/issue or ADO project/work item;
+an ADO repository change does not create another allowance. Configuration,
+proposal and source aliases do not reset recorded usage or cycles. Changing the
+account or allowance evidence requires review rather than silently replacing
+the ledger. The original signed-off plan still governs: an in-scope review fix
+gets a subordinate repair plan, while requested scope/artifact amendments stop
+for fresh approval. A new proposal branch or repair plan following review starts
+another cycle; the limit is ten aggregate plan/implement/review cycles, not ten
+for every worker. Restart and reconfiguration retain the counter.
+
+When configured, the read-only dashboard shows retained issue-wide credits and
+cycles separately from the current review run. Unknown history or outstanding
+billing displays only a known-spending subtotal, never an available balance or
+an invented zero cycle count. Changed allowance/account evidence suppresses the
+available balance until reconciled. The display also states whether the user
+has accepted response overshoot; showing a balance does not authorize inference.
+
+For pre-existing work, stop and settle service ownership before using:
+
+```powershell
+sandcastle orchestrate workspace reconcile-issue-usage --database C:\work\orchestration.sqlite --file C:\work\issue-usage-evidence.json
+```
+
+The evidence JSON contains `projectId`, `itemId`, `configurationRevision` and
+`launches`. Each launch supplies the exact `key`, `version` and canonical JSON
+`digest`; a native model session also supplies `sessionId` and the raw session
+file's SHA256 `sessionDigest`. The bounded audit requires every issue launch
+exactly once, its original proposal/configuration binding, exact worktree/model/
+branch/session bindings, complete terminal accounting and admitted launch times.
+Only existing exact prelaunch-worktree, PLAN command-too-long or pre-model catalog
+settlements establish zero usage without a native session; their unchanged logs
+are rechecked. A settled read-only invalid receipt is **not** zero-cost evidence.
+Historical repair/review requires a separate full-cycle audit and is refused by
+this initial verifier. Historical native planning branches consume cycle slots,
+including abandoned planning attempts; continuing an already audited
+implementation does not itself start an extra cycle.
+
+The immutable accounting proof neither changes the original invocation outcome
+nor releases execution holds, supplies a receipt, replays a worker, approves a
+plan or proves completion. Post-edit execution recovery and independent
+completion remain separate evidence gates. Do not copy/reset the canonical
+database to evade a hold or recover an allowance.
+
+## Retained partial implementation and fresh-plan continuation
+
+A credit-limited implementation can make useful edits without producing a
+completed receipt. It is not a no-effects planning failure. Do not clear the
+journal, reopen the original invocation, or repeat its prompt.
+
+After stopping and settling service ownership, the host can retain exactly
+evidenced partial edits:
+
+```powershell
+sandcastle orchestrate workspace retain-interrupted-implementation --database C:\work\orchestration.sqlite --file C:\work\implementation-evidence.json
+```
+
+The bounded evidence file supplies `proposalId`, `launchKey`, `launchVersion`,
+`launchDigest`, `hostLogDigest`, `sessionId`, `sessionDigest`,
+`processLogFilename`, `processLogDigest`, `baseRevision` and
+`files: [{path, sha256}]`. Launch/host digests use Sandcastle's canonical JSON
+digest; session/process/file digests are raw SHA256. Use the existing canonical
+database, not a copied or newly initialized ledger.
+
+This narrow recovery requires the unchanged original configuration, human
+approval, native catalog/request/launch bindings and unknown implementation
+journal; exact charged terminal accounting and credit-limit warning; and a
+closed session/process with the original PID absent. Only the original
+file-only `view`/`apply_patch` session shape is accepted. Runtime-reported model
+metadata is checked, not promoted into account or independent-backend attestation.
+Dependencies, contracts, extra changed files, changed evidence or ambiguous
+execution remain held.
+
+The host verifies original Git ownership, base, branch, literal file scope and
+file bytes; writes durable prepared evidence; then records a local retention
+commit with hooks/signing disabled for that command. It verifies the commit and
+unchanged worktree before finalizing the proof. A retry recognizes that exact
+commit after a host interruption rather than committing or executing twice.
+The original invocation, queue approval, launch history and journal stay
+unchanged, including their unknown outcome.
+
+Retention alone releases nothing. For an existing GitHub human-approval
+workflow, explicitly apply a **new configuration revision** with the same task
+template's `baseBranch` pinned to the returned retention commit. Preserve the
+project, source/account/approver, template scopes/acceptance, launcher,
+agent/model definitions and local tool profile. The host then permits a new
+observation and genuine plan, requiring **fresh plan-bound approval** before
+implementation on a new branch from that commit. The old approval is stale.
+The native scheduler rechecks that exact retention proof, original launch
+version/digest and unknown journal state before excluding the old reservation
+from the successor's scope/concurrency admission. It appends a fenced
+`retained-reservation-continuation` audit record for that successor. The original
+unknown state/events remain unchanged, and the reservation still excludes any
+unrelated or unproven successor. Missing or changed proof never releases it.
+Changed account/model/tools/file scope or a merely prepared retention record
+does not qualify.
+
+```mermaid
+flowchart LR
+  A[Unknown implementation] --> B[Stop owner]
+  B --> C[Verify closed credit stop]
+  C --> D[Prepare retention proof]
+  D --> E[Commit scoped edits]
+  E --> F[Verify retained commit]
+  F --> G[New revision pins commit]
+  G --> H[Publish new plan]
+  H --> I[Fresh human approval]
+  I --> J[New scoped implementation]
+  C --> K[Ambiguous: remain held]
+  J --> L[Independent completion gates]
+```
+
+Historical usage still needs its separate complete audit. A new planning branch
+consumes the next cumulative cycle; retention itself does not spend credits or
+reset the ten-cycle counter. Credit/overshoot holds, host acceptance, separate
+review and mandatory independent-backend proof remain unchanged. The native
+wiring still lacks that final independent proof: this command cannot label an
+issue finished, create/register a PR, push, upload, merge or deploy. Those are
+separate integration/authorization gates, not consequences of preserving edits.
 
 ## Polling and local control
 
@@ -601,6 +1287,10 @@ trusted-host and offline Cowork paths remain available; a fixture does not
 prove live identity, hub writes, performance or deployment.
 
 ## Windows dashboard sign-in startup
+
+The read-only phase history includes sanitized retained worker diagnostics,
+including credit-limit stops, without exposing raw logs. A diagnostic does not
+settle an unknown outcome, release its execution hold or authorize a retry.
 
 The execution service's `workspace startup` command remains preview-only.
 The separate opt-in installer below registers **only the read-only dashboard**:

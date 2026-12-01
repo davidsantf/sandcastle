@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { claudeCode } from "./AgentProvider.js";
 import { createBindMountSandboxProvider } from "./SandboxProvider.js";
 import { run } from "./run.js";
+import { StructuredOutputError } from "./Output.js";
 import {
   createSandcastleOrchestrationWorker,
   createDevsquadOrchestrationWorker,
@@ -77,11 +79,42 @@ const result = {
 };
 beforeEach(() => vi.mocked(run).mockReset());
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const folder of folders.splice(0))
     rmSync(folder, { recursive: true, force: true });
 });
 
 describe("explicit installed DevSquad execution", () => {
+  it("launches cycle-only accounting without a fabricated credit ceiling and settles uncertain usage", async () => {
+    const budget = { reserve: vi.fn(() => undefined), settle: vi.fn() };
+    const execute = createDevsquadOrchestrationWorker({
+      sandbox: () => sandbox,
+      resolveCapability: async () => capability(),
+      authorizeCapability: async () => true,
+      attestExecution: async () => false,
+      executionTrust: "trusted-local",
+      recordLocalExecution: async () => {},
+      issueBudget: budget,
+      executionControls: {
+        profile: "local-files",
+        maxAutopilotContinues: 0,
+        timeoutMs: 2000,
+        disabledMcpServers: [],
+      },
+    });
+    vi.mocked(run).mockResolvedValue(result);
+    await execute(request(), signal());
+    const command = vi.mocked(run).mock.calls[0]![0].agent.buildPrintCommand({
+      prompt: "fixture",
+      dangerouslySkipPermissions: false,
+    });
+    expect(command.process!.args).not.toContain("--max-ai-credits");
+    expect(budget.reserve).toHaveBeenCalledWith(request(), undefined);
+    expect(budget.settle).toHaveBeenCalledWith(
+      request(),
+      expect.objectContaining({ state: "unknown" }),
+    );
+  });
   const capability = (
     stage: DevsquadPhaseCapability["stage"] = "implement",
   ): DevsquadPhaseCapability => ({
@@ -107,6 +140,119 @@ describe("explicit installed DevSquad execution", () => {
     vi.mocked(run).mockResolvedValue(result);
     return { execute, resolveCapability, authorizeCapability, attestExecution };
   };
+  it("retains complete credits and the causal stop when receipt extraction masks a real credit exhaustion", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "worker-credits-"));
+    folders.push(root);
+    vi.spyOn(os, "homedir").mockReturnValue(root);
+    const sessionId = randomUUID();
+    const cwd = path.join(root, ".sandcastle", "worktrees", "owned");
+    const directory = path.join(root, ".copilot", "session-state", sessionId);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(
+      path.join(directory, "events.jsonl"),
+      [
+        {
+          type: "session.start",
+          data: {
+            sessionId,
+            selectedModel: "fixture-model",
+            context: { cwd, gitRoot: cwd, branch: task.branch },
+          },
+        },
+        { type: "session.warning", data: { warningType: "session_limits" } },
+        {
+          type: "session.shutdown",
+          data: {
+            accountingSnapshot: {
+              aiCreditsStatus: "complete",
+              totalNanoAiu: 30_206_480_000,
+            },
+          },
+        },
+      ]
+        .map((event) => JSON.stringify(event))
+        .join("\n"),
+    );
+    vi.mocked(run).mockRejectedValue(
+      new StructuredOutputError("No structured receipt", {
+        tag: "orchestration-receipt",
+        rawMatched: undefined,
+        commits: [],
+        branch: task.branch,
+        sessionId,
+      }),
+    );
+    const record = vi.fn(async () => {});
+    const budget = { reserve: vi.fn(() => 99_969), settle: vi.fn() };
+    const execute = createDevsquadOrchestrationWorker({
+      sandbox: () => sandbox,
+      resolveCapability: async () => capability(),
+      authorizeCapability: async () => true,
+      attestExecution: async () => false,
+      executionTrust: "trusted-local",
+      recordLocalExecution: record,
+      issueBudget: budget,
+      executionControls: {
+        profile: "local-files",
+        maxAiCredits: 30,
+        maxAutopilotContinues: 0,
+        timeoutMs: 2000,
+        disabledMcpServers: [],
+      },
+    });
+    const input = {
+      ...request(),
+      project: { ...project, repositoryRoot: root },
+    };
+    expect(await execute(input, signal())).toMatchObject({
+      kind: "unknown",
+      reason:
+        "Copilot session credit limit exhausted (30.20648 AI credits used); worker stopped before a completed receipt",
+    });
+    expect(budget.reserve).toHaveBeenCalledWith(input, 30);
+    expect(budget.settle).toHaveBeenCalledWith(
+      input,
+      expect.objectContaining({
+        state: "complete",
+        totalNanoAiu: 30_206_480_000,
+        sessionId,
+      }),
+    );
+    expect(record).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        outcome: "unknown",
+        usage: expect.objectContaining({ totalNanoAiu: 30_206_480_000 }),
+      }),
+    );
+    expect(
+      vi.mocked(run).mock.calls[0]![0].agent.buildPrintCommand({
+        prompt: "fixture",
+        dangerouslySkipPermissions: false,
+      }).process!.args,
+    ).toContain("30");
+    expect(
+      vi.mocked(run).mock.calls[0]![0].agent.buildPrintCommand({
+        prompt: "fixture",
+        dangerouslySkipPermissions: false,
+      }).process!.args,
+    ).not.toContain("99969");
+  });
+  it("does not reserve or invoke an unaccounted external backend with native issue limits", async () => {
+    const budget = { reserve: vi.fn(() => 100_000), settle: vi.fn() };
+    const execute = createDevsquadOrchestrationWorker({
+      sandbox: () => sandbox,
+      resolveCapability: async () => capability(),
+      authorizeCapability: async () => true,
+      attestExecution: async () => true,
+      issueBudget: budget,
+    });
+    expect(await execute(request(), signal())).toMatchObject({
+      kind: "failed",
+      signature: "issue-credit-accounting-unavailable",
+    });
+    expect(budget.reserve).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+  });
   it.each([
     "specify",
     "plan",

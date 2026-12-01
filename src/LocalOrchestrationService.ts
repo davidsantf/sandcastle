@@ -27,6 +27,8 @@ export interface LocalOrchestrationTickContext<
   configuration: C;
   store: ServiceWorkspaceStore;
   signal: AbortSignal;
+  /** Already-admitted native phases may drain on pause; stop/deadline still abort. */
+  settlementSignal?: AbortSignal;
   ownerId: string;
   passId: string;
   operations: OrchestrationOperations;
@@ -342,6 +344,7 @@ function start<C extends LocalOrchestrationConfiguration>(
   let passes = 0;
   let stopping = false;
   let active: AbortController | undefined;
+  let settling: AbortController | undefined;
   let activeOperations: OrchestrationOperations | undefined;
   let lastEvidence: OrchestrationOperationEvidence[] = [];
   let lastFailure: LocalOrchestrationFailure | null = null;
@@ -438,6 +441,7 @@ function start<C extends LocalOrchestrationConfiguration>(
   const cancel = () => {
     stopping = true;
     active?.abort();
+    settling?.abort();
     wake?.();
   };
   options.signal?.addEventListener("abort", cancel, { once: true });
@@ -478,6 +482,7 @@ function start<C extends LocalOrchestrationConfiguration>(
         throw new Error("focus-expansion-requires-trusted-host-configuration");
       focus = candidate;
       writeControl();
+      settling?.abort();
     },
     async stop() {
       if (!stopping) {
@@ -531,10 +536,12 @@ function start<C extends LocalOrchestrationConfiguration>(
           }
           phase = "admission";
           active = new AbortController();
+          settling = new AbortController();
           const timer = setTimeout(() => {
             diagnostic =
               "pass-deadline: waiting for cooperative callback settlement";
             active?.abort();
+            settling?.abort();
           }, focus.budgets.maxRuntimeMs);
           const passId = randomUUID();
           currentPassId = passId;
@@ -556,6 +563,7 @@ function start<C extends LocalOrchestrationConfiguration>(
               }),
               store: passStore,
               signal: active.signal,
+              settlementSignal: settling.signal,
               ownerId: owner.ownerId,
               passId,
               operations,
@@ -563,11 +571,13 @@ function start<C extends LocalOrchestrationConfiguration>(
           } finally {
             try {
               active.abort();
+              settling.abort();
               await operations.settle();
               lastEvidence = operations.evidence();
               activeOperations = undefined;
               clearTimeout(timer);
               active = undefined;
+              settling = undefined;
             } catch (error) {
               phase = "settlement";
               throw error;

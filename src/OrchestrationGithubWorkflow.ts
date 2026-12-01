@@ -291,6 +291,7 @@ export function createGithubWorkflow(options: {
       priorProposalExecutionHold(
         proposal,
         queue.list().map((entry) => entry.proposal),
+        { configuration: config, store },
       )
     )
       throw new Error(
@@ -559,7 +560,7 @@ export function createGithubWorkflow(options: {
   ) => {
     const { endpoint } = sourceFor(proposal);
     if (
-      body.length > 58000 ||
+      body.length > 62000 ||
       /(?:gh[pousr]_[A-Za-z0-9]{20,}|Bearer [A-Za-z0-9._-]{20,}|-----BEGIN .*PRIVATE KEY)/.test(
         body,
       )
@@ -789,10 +790,11 @@ export function createGithubWorkflow(options: {
     async reviewEvent(
       proposal: OrchestrationProposal,
       event: {
-        stage: "reviewing" | "implementing" | "blocked";
+        stage: "planning" | "reviewing" | "implementing" | "blocked";
         revision: string;
         attempt: number;
         findings: string[];
+        findingsSource?: "host-validation" | "review";
         reason?: string;
         validation?: {
           evaluatedScope: number;
@@ -807,8 +809,8 @@ export function createGithubWorkflow(options: {
           proposal,
           `review:${event.revision}:${event.attempt}`,
           [
-            `## Review findings — iteration ${event.attempt}`,
-            `Reviewed commit: \`${event.revision}\`; approved plan: \`${proposal.digest}\`.`,
+            `## ${event.findingsSource === "host-validation" ? "Host acceptance" : "Review"} findings — iteration ${event.attempt}`,
+            `${event.findingsSource === "host-validation" ? "Validated" : "Reviewed"} commit: \`${event.revision}\`; approved plan: \`${proposal.digest}\`.`,
             event.validation
               ? `Local validation: ${event.validation.evaluatedScope} evaluated checks; ${event.validation.checks.map((check) => `${check.name}: ${check.state}`).join(", ")}. This is not independent proof.`
               : "Local validation evidence is retained in the canonical journal; no independent proof is inferred.",

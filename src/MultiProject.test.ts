@@ -115,6 +115,217 @@ const host = (overrides: Partial<MultiProjectHost> = {}): MultiProjectHost => ({
   ...overrides,
 });
 
+it.each([
+  "hold",
+  "interrupted",
+  "revision-interrupted",
+  "invalid-proof",
+] as const)(
+  "reassesses completed local work under the lease without replaying or advancing: %s",
+  async (mode) => {
+    const source = catalog();
+    const c = { ...source, tasks: [source.tasks[2]!] };
+    const file = path.join(temp(), "phase-resume.sqlite");
+    let journal = open(file);
+    let revision = sha;
+    let revisionInterrupted = false;
+    const execute = vi.fn(host().execute);
+    const heldHost = host({
+      execute,
+      resolveRevision: async () => {
+        if (revisionInterrupted) throw new Error("Revision check canceled");
+        return revision;
+      },
+      assessPhase: async (request, _receipt, current) => ({
+        state: request.stage === "implement" ? "blocked" : "passed",
+        revision: current,
+        evaluatedScope: 1,
+        checks: [
+          {
+            name: "actual-validation",
+            state: request.stage === "implement" ? "failed" : "passed",
+          },
+        ],
+        evidence: "Known local acceptance failure",
+      }),
+    });
+    await runMultiProjectOrchestrationPass({
+      catalog: c,
+      journal,
+      host: heldHost,
+    });
+    const calls = execute.mock.calls.length;
+    expect(journal.states(c.id)[0]).toMatchObject({
+      stage: "implement",
+      status: "needs-input",
+    });
+    journals.splice(journals.indexOf(journal), 1);
+    journal.close();
+    journal = open(file);
+    const resumePhase = vi.fn<NonNullable<MultiProjectHost["resumePhase"]>>(
+      async (state, _signal, reserve) => {
+        expect(state.stage).toBe("implement");
+        reserve();
+        expect(journal.states(c.id)[0]!.status).toBe("running");
+        if (mode === "interrupted") throw new Error("Unresolved reassessment");
+        revisionInterrupted = mode === "revision-interrupted";
+        revision = sha2;
+        return {
+          state: mode === "invalid-proof" ? "passed" : "needs-human",
+          revision: sha2,
+          supersedesRevision: sha,
+          evaluatedScope: 1,
+          checks: [{ name: "actual-validation", state: "passed" }],
+          evidence:
+            "Separate local review complete; independent final proof still required",
+        };
+      },
+    );
+    const result = await runMultiProjectOrchestrationPass({
+      catalog: c,
+      journal,
+      host: { ...heldHost, resumePhase },
+    });
+    expect(execute).toHaveBeenCalledTimes(calls);
+    expect(result.tasks[0]).toMatchObject({
+      stage: "implement",
+      status: mode === "hold" ? "needs-input" : "unknown",
+      revision: mode === "hold" ? sha2 : sha,
+    });
+    expect(
+      journal
+        .events(c.id)
+        .some((event) => event.kind === "phase-reassessment-recorded"),
+    ).toBe(true);
+    if (mode === "revision-interrupted")
+      expect(result.tasks[0]!.reason).toContain(
+        "current revision verification failed",
+      );
+    if (mode !== "hold") {
+      await runMultiProjectOrchestrationPass({
+        catalog: c,
+        journal,
+        host: { ...heldHost, resumePhase },
+      });
+      expect(resumePhase).toHaveBeenCalledOnce();
+    }
+    if (mode === "interrupted") {
+      const resumeInterruptedPhase = vi.fn<
+        NonNullable<MultiProjectHost["resumeInterruptedPhase"]>
+      >(async (_state, _signal, reserve) => {
+        reserve();
+        revision = sha2;
+        return {
+          state: "needs-human",
+          revision,
+          supersedesRevision: sha,
+          evaluatedScope: 1,
+          checks: [{ name: "actual-validation", state: "passed" }],
+          evidence: "Explicit host proof permits only interrupted assessment",
+        };
+      });
+      const resumed = await runMultiProjectOrchestrationPass({
+        catalog: c,
+        journal,
+        host: { ...heldHost, resumePhase, resumeInterruptedPhase },
+      });
+      expect(resumed.tasks[0]).toMatchObject({
+        stage: "implement",
+        status: "needs-input",
+        revision: sha2,
+      });
+      expect(resumeInterruptedPhase).toHaveBeenCalledOnce();
+      expect(resumePhase).toHaveBeenCalledOnce();
+      expect(execute).toHaveBeenCalledTimes(calls);
+    }
+  },
+);
+
+it("continues only a host-proven successor while preserving unknown reservations across restart", async () => {
+  const c = catalog();
+  const original = {
+    ...c,
+    id: "original",
+    maxConcurrency: 1,
+    maxRounds: 1,
+    tasks: [{ ...c.tasks[2]!, id: "original" }],
+  };
+  const file = path.join(temp(), "continuation.sqlite");
+  let journal = open(file);
+  await runMultiProjectOrchestrationPass({
+    catalog: original,
+    journal,
+    host: host({
+      execute: async () => ({
+        kind: "unknown",
+        reason: "Fixture interrupted work",
+      }),
+    }),
+  });
+  const history = journal.events(original.id);
+  const successor = {
+    ...original,
+    id: "successor",
+    tasks: [
+      { ...original.tasks[0]!, id: "successor", branch: "work/successor" },
+    ],
+  };
+  const execute = vi.fn(host().execute);
+  const blocked = await runMultiProjectOrchestrationPass({
+    catalog: successor,
+    journal,
+    host: host({ execute }),
+  });
+  expect(blocked.tasks[0]!.status).toBe("pending");
+  expect(execute).not.toHaveBeenCalled();
+  const continuedHost = host({
+    execute,
+    continueReservation: async (reservation, task) =>
+      reservation.run === original.id && task.id === "successor"
+        ? "Fixture closed-stop proof for exact successor, not backend attestation"
+        : null,
+  });
+  await runMultiProjectOrchestrationPass({
+    catalog: successor,
+    journal,
+    host: continuedHost,
+  });
+  expect(execute).toHaveBeenCalledOnce();
+  expect(execute.mock.calls[0]![0].task.id).toBe("successor");
+  expect(journal.events(original.id)).toEqual(history);
+  expect(journal.states(original.id)[0]!.status).toBe("unknown");
+  expect(
+    journal.hostEvents(successor.id).map(({ event }) => event),
+  ).toContainEqual({
+    kind: "retained-reservation-continuation",
+  });
+  journals.splice(journals.indexOf(journal), 1);
+  journal.close();
+  journal = open(file);
+  await runMultiProjectOrchestrationPass({
+    catalog: successor,
+    journal,
+    host: continuedHost,
+  });
+  expect(execute).toHaveBeenCalledTimes(2);
+  expect(journal.events(original.id)).toEqual(history);
+  const unrelated = {
+    ...successor,
+    id: "unrelated",
+    tasks: [
+      { ...successor.tasks[0]!, id: "unrelated", branch: "work/unrelated" },
+    ],
+  };
+  const denied = await runMultiProjectOrchestrationPass({
+    catalog: unrelated,
+    journal,
+    host: continuedHost,
+  });
+  expect(denied.tasks[0]!.status).toBe("pending");
+  expect(execute).toHaveBeenCalledTimes(2);
+  expect(journal.allReservations()).toHaveLength(1);
+});
+
 describe("fenced host policy lifecycle", () => {
   const passed = (): OrchestrationPolicyEvidence => ({
     state: "passed",
@@ -267,6 +478,36 @@ describe("fenced host policy lifecycle", () => {
       "needs-input",
     );
   });
+  it.each(["missing", "stale", "unproved", "current"] as const)(
+    "requires explicit prior revision and current nonvacuous proof for a host-scoped repair: %s",
+    async (mode) => {
+      const c = { ...individual(), maxRounds: 4 };
+      const journal = open();
+      let revision = sha;
+      const result = await runMultiProjectOrchestrationPass({
+        catalog: c,
+        journal,
+        host: host({
+          resolveRevision: async () => revision,
+          assessPhase: async (request) => {
+            if (request.stage !== "implement") return passed();
+            revision = sha2;
+            return {
+              ...passed(),
+              revision: mode === "stale" ? sha : sha2,
+              ...(mode === "missing" ? {} : { supersedesRevision: sha }),
+              ...(mode === "unproved" ? { evaluatedScope: 0, checks: [] } : {}),
+            };
+          },
+        }),
+      });
+      expect(result.tasks[0]).toMatchObject(
+        mode === "current"
+          ? { status: "pending", stage: "verify", revision: sha2 }
+          : { status: mode === "missing" ? "unknown" : "needs-input" },
+      );
+    },
+  );
   it("retains unknown policy reservations across restart without redispatch", async () => {
     const c = individual();
     const journal = open();

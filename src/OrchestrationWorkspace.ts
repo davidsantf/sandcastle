@@ -288,7 +288,8 @@ export class OrchestrationWorkspaceStore implements WorkspaceStore {
       validKey(guard.key);
       if (
         !Number.isSafeInteger(guard.version) ||
-        guard.version < 1 ||
+        guard.version < 0 ||
+        (guard.version === 0 && guard.valueDigest !== digest(null)) ||
         !/^[a-f0-9]{64}$/.test(guard.valueDigest) ||
         (guard.expiresAt !== undefined && !Number.isFinite(guard.expiresAt))
       )

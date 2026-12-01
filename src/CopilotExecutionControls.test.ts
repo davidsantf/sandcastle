@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { createHash } from "node:crypto";
 import { Effect } from "effect";
 import { copilot } from "./AgentProvider.js";
 import { copilotExecutionControlsSchema } from "./CopilotExecutionControls.js";
@@ -28,6 +29,24 @@ const folder = () => {
   return value;
 };
 describe("host-owned native execution controls", () => {
+  it("omits an unselected financial ceiling without dropping file-only or process controls", () => {
+    const { maxAiCredits: _removed, ...uncapped } = controls;
+    const agent = copilot("auto", {
+      executionControls: uncapped,
+      fileScopes: ["src/value.txt"],
+      readOnly: true,
+    });
+    const command = agent.buildPrintCommand({
+      prompt: "read only",
+      dangerouslySkipPermissions: true,
+    });
+    expect(command.process!.args).not.toContain("--max-ai-credits");
+    expect(command.command).not.toContain("undefined");
+    expect(command.process!.args).toContain("--no-ask-user");
+    expect(command.process!.args).toContain("apply_patch");
+    expect(command.process!.timeoutMs).toBe(2000);
+    expect(command.process!.scopedFiles).toEqual(["src/value.txt"]);
+  });
   it("generates exact shell-free argv and overrides broad inherited auto-approval", () => {
     const agent = copilot("auto", {
       agent: "devsquad:devsquad.implement",
@@ -47,9 +66,8 @@ describe("host-owned native execution controls", () => {
       scopedFiles: ["src/value.txt"],
     });
     const args = command.process!.args;
-    expect(args.slice(0, 6)).toEqual([
-      "-p",
-      prompt,
+    expect(command.stdin).toBe(prompt);
+    expect(args.slice(0, 4)).toEqual([
       "--output-format",
       "json",
       "--model",
@@ -162,12 +180,115 @@ describe("host-owned native execution controls", () => {
     const args = JSON.parse(result.stdout);
     expect(args).toEqual([
       special,
+      ...(process.platform === "win32"
+        ? ["--add-dir", path.toNamespacedPath(fs.realpathSync.native(cwd))]
+        : []),
       "--allow-tool",
       `read(${path.join(fs.realpathSync.native(cwd), "src", "value.txt")})`,
       "--allow-tool",
       `write(${path.join(fs.realpathSync.native(cwd), "src", "value.txt")})`,
     ]);
     await handle.close();
+  });
+  it.skipIf(process.platform !== "win32")(
+    "admits only the same worktree namespace for Windows reads beyond MAX_PATH",
+    async () => {
+      const cwd = path.join(folder(), "nested".repeat(20));
+      fs.mkdirSync(cwd);
+      const scope = `${"evidence".repeat(10)}.txt`;
+      const target = path.join(cwd, scope);
+      expect(target.length).toBeGreaterThan(260);
+      fs.writeFileSync(target, "fixture");
+      const handle = await noSandbox().create({ worktreePath: cwd, env: {} });
+      try {
+        const result = await handle.execFile!(
+          process.execPath,
+          ["-e", "console.log(JSON.stringify(process.argv.slice(1)))", "--"],
+          {
+            signal: new AbortController().signal,
+            timeoutMs: 3000,
+            scopedFiles: [scope],
+          },
+        );
+        const canonical = fs.realpathSync.native(cwd);
+        const alias = path.toNamespacedPath(canonical);
+        expect(fs.realpathSync.native(alias)).toBe(canonical);
+        expect(result.exitCode, result.stderr).toBe(0);
+        expect(JSON.parse(result.stdout)).toEqual([
+          "--add-dir",
+          alias,
+          "--allow-tool",
+          `read(${path.join(canonical, scope)})`,
+          "--allow-tool",
+          `write(${path.join(canonical, scope)})`,
+        ]);
+      } finally {
+        await handle.close();
+      }
+    },
+  );
+  it.each([32766, 32768, 131073])(
+    "pipes %i characters exactly across command-size boundaries without prompt argv",
+    async (length) => {
+      const cwd = folder();
+      const prompt =
+        "x".repeat(length) + "'\"\\ %PATH% | $(exit)\r\n\u03bb\ud83e\uddea\n";
+      const command = copilot("fixture-model", {
+        executionControls: controls,
+        fileScopes: ["evidence.txt"],
+        readOnly: true,
+      }).buildPrintCommand({ prompt, dangerouslySkipPermissions: false });
+      expect(command.process!.args).not.toContain(prompt);
+      expect(command.command.length).toBeLessThan(2000);
+      const handle = await noSandbox().create({ worktreePath: cwd, env: {} });
+      try {
+        if (process.platform === "win32" && length === 32768)
+          await expect(
+            handle.execFile!(process.execPath, ["-e", "", prompt], {
+              signal: new AbortController().signal,
+              timeoutMs: 2000,
+            }),
+          ).rejects.toThrow(/ENAMETOOLONG/);
+        const result = await handle.execFile!(
+          process.execPath,
+          [
+            "-e",
+            'let chunks=[];process.stdin.on("data",x=>chunks.push(x));process.stdin.on("end",()=>console.log(require("node:crypto").createHash("sha256").update(Buffer.concat(chunks)).digest("hex")));',
+            "--",
+            ...command.process!.args,
+          ],
+          {
+            signal: new AbortController().signal,
+            timeoutMs: 3000,
+            stdin: command.stdin,
+            scopedFiles: command.process!.scopedFiles,
+          },
+        );
+        expect(result.exitCode, result.stderr).toBe(0);
+        expect(result.stdout.trim()).toBe(
+          createHash("sha256").update(prompt, "utf8").digest("hex"),
+        );
+      } finally {
+        await handle.close();
+      }
+    },
+  );
+  it("reports closed stdin without an unhandled pipe error or retained process", async () => {
+    const handle = await noSandbox().create({
+      worktreePath: folder(),
+      env: {},
+    });
+    try {
+      await expect(
+        handle.execFile!(process.execPath, ["-e", "process.exit(2)"], {
+          signal: new AbortController().signal,
+          timeoutMs: 5000,
+          stdin: "x".repeat(4 * 1024 * 1024),
+        }),
+      ).rejects.toThrow(/stdin failed/);
+    } finally {
+      await handle.close();
+    }
   });
   it("kills the owned process tree on an actual deadline", async () => {
     const cwd = folder();

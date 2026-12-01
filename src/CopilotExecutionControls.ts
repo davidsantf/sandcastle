@@ -3,7 +3,7 @@ import { z } from "zod";
 /** Host configuration only; never inferred from issue text or worker output. */
 export const copilotExecutionControlsSchema = z.strictObject({
   profile: z.literal("local-files"),
-  maxAiCredits: z.number().int().min(30).max(10000),
+  maxAiCredits: z.number().int().min(30).max(9_000_000).optional(),
   maxAutopilotContinues: z.number().int().min(0).max(100),
   timeoutMs: z.number().int().min(1000).max(3600000),
   disabledMcpServers: z

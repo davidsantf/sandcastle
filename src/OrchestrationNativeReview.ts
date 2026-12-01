@@ -2,11 +2,13 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
   digest,
+  normalizeOrchestrationFailure,
   workerReceiptSchema,
   type OrchestrationWorkerReceipt,
   type OrchestrationWorkerRequest,
 } from "./MultiProjectProtocol.js";
 import type { WorkspaceStore } from "./OrchestrationWorkspaceContract.js";
+import { buildInitialReviewEvidence } from "./OrchestrationReviewEvidence.js";
 
 export interface NativeReviewValidation {
   state: string;
@@ -25,10 +27,11 @@ export interface NativeReviewResult {
 }
 
 export interface NativeReviewStage {
-  stage: "reviewing" | "implementing" | "blocked";
+  stage: "planning" | "reviewing" | "implementing" | "blocked";
   revision: string;
   attempt: number;
   findings: string[];
+  findingsSource?: "host-validation" | "review";
   reason?: string;
 }
 
@@ -45,6 +48,13 @@ export interface NativeReviewLoopOptions {
   revision: string;
   /** Includes the already performed initial implementation; defaults to ten. */
   maxIterations?: number;
+  planRepairs?: boolean;
+  repairValidation?: boolean;
+  resumeUnadmittedFix?: {
+    recordDigest: string;
+    invocation: string;
+    proofDigest: string;
+  };
   timeoutMs: number;
   signal: AbortSignal;
   execute: (
@@ -86,11 +96,23 @@ const recordSchema = z.strictObject({
   deadline: z.number().int().positive(),
   state: z.enum(["running", "clean", "failed", "unknown", "exhausted"]),
   findings: z.array(z.string()),
+  findingsSource: z.enum(["host-validation", "review"]).optional(),
+  executionWindows: z
+    .array(
+      z.strictObject({
+        previousDeadline: z.number().int().positive(),
+        deadline: z.number().int().positive(),
+        invocation: z.string().min(1),
+        recordDigest: z.string().regex(/^[a-f0-9]{64}$/),
+        proofDigest: z.string().regex(/^[a-f0-9]{64}$/),
+      }),
+    )
+    .optional(),
   evidence: z.string(),
   history: z
     .array(
       z.strictObject({
-        stage: z.enum(["review", "fix"]),
+        stage: z.enum(["plan", "review", "fix"]),
         attempt: z.number().int().min(1).max(100),
         revision: commit,
         bindingDigest: hash,
@@ -103,12 +125,52 @@ const recordSchema = z.strictObject({
         validationDigest: hash.optional(),
       }),
     )
-    .max(199),
+    .max(298),
   notifications: z.array(hash).max(301),
   blockedNotified: z.boolean(),
 });
 
 export type NativeReviewRecord = z.infer<typeof recordSchema>;
+
+export function expiredUnadmittedNativeFix(
+  record: NativeReviewRecord | null,
+  now = Date.now(),
+) {
+  const last = record?.history.at(-1);
+  const plan = record?.history.at(-2);
+  return record?.state === "unknown" &&
+    record.deadline <= now &&
+    last?.stage === "fix" &&
+    last.state === "reserved" &&
+    !last.receipt &&
+    !last.resultingRevision &&
+    last.revision === record.revision &&
+    last.bindingDigest === record.bindingDigest &&
+    plan?.stage === "plan" &&
+    plan.state === "completed" &&
+    plan.receipt?.kind === "completed" &&
+    !Object.keys(plan.receipt.amendments ?? {}).length &&
+    !plan.receipt.findings.some((finding) =>
+      finding.trimStart().startsWith("APPROVAL_REQUIRED:"),
+    ) &&
+    plan.bindingDigest === record.bindingDigest &&
+    plan.revision === record.revision &&
+    plan.resultingRevision === record.revision &&
+    plan.attempt === last.attempt &&
+    !record.executionWindows?.some(
+      (window) => window.invocation === last.invocation,
+    )
+    ? last
+    : null;
+}
+
+export function readNativeReviewRecord(
+  store: Pick<WorkspaceStore, "read">,
+  key: string,
+): NativeReviewRecord | null {
+  const value = store.read(key).value;
+  return value === null ? null : recordSchema.parse(value);
+}
 
 export const nativeReviewKey = (namespace: string, runKey: string): string =>
   `native-local-review/${digest([namespace, runKey])}`;
@@ -188,6 +250,38 @@ export async function runNativeReviewLoop(
     evidence: record.evidence,
     attempts: record.attempts,
   });
+  let resumeFix = false;
+  if (options.resumeUnadmittedFix) {
+    const proof = options.resumeUnadmittedFix;
+    const pending = expiredUnadmittedNativeFix(record);
+    if (
+      !pending ||
+      pending.invocation !== proof.invocation ||
+      digest(snapshot.value) !== proof.recordDigest ||
+      !/^[a-f0-9]{64}$/.test(proof.proofDigest) ||
+      record.bindingDigest !== digest(record.binding) ||
+      record.bindingDigest !== bindingDigest ||
+      record.maxIterations !== maxIterations ||
+      record.revision !== options.revision ||
+      options.signal.aborted
+    )
+      throw new Error("Unadmitted repair continuation proof changed");
+    const deadline = Date.now() + options.timeoutMs;
+    record.executionWindows = [
+      ...(record.executionWindows ?? []),
+      {
+        previousDeadline: record.deadline,
+        deadline,
+        invocation: pending.invocation,
+        recordDigest: proof.recordDigest,
+        proofDigest: proof.proofDigest,
+      },
+    ];
+    record.deadline = deadline;
+    record.state = "running";
+    write();
+    resumeFix = true;
+  }
   const remaining = Math.min(
     options.timeoutMs,
     Math.max(0, record.deadline - Date.now()),
@@ -229,6 +323,9 @@ export async function runNativeReviewLoop(
       revision: record.revision,
       attempt: record.attempts,
       findings: [...record.findings],
+      ...(record.findingsSource
+        ? { findingsSource: record.findingsSource }
+        : {}),
       ...(reason ? { reason } : {}),
     };
     const eventDigest = digest(event);
@@ -274,13 +371,21 @@ export async function runNativeReviewLoop(
     await exactRevision(revision);
     const validation = await wait(options.validate(revision, signal));
     await exactRevision(revision);
+    const checks = z
+      .array(z.object({ state: z.enum(["passed", "failed"]) }))
+      .nonempty()
+      .safeParse(validation?.checks);
     if (
       !validation ||
-      validation.state !== "passed" ||
+      (validation.state !== "passed" &&
+        !(options.repairValidation && validation.state === "failed")) ||
       !Number.isInteger(validation.evaluatedScope) ||
       validation.evaluatedScope <= 0 ||
-      !Array.isArray(validation.checks) ||
-      validation.checks.length === 0
+      !checks.success ||
+      (validation.state === "failed" &&
+        !checks.data.some((check) => check.state === "failed")) ||
+      (validation.state === "passed" &&
+        checks.data.some((check) => check.state !== "passed"))
     )
       throw new Error(
         "Native review requires positive host local validation with evaluated scope",
@@ -288,10 +393,15 @@ export async function runNativeReviewLoop(
     return structuredClone(validation);
   };
   const invoke = async (
-    stage: "review" | "fix",
+    stage: "plan" | "review" | "fix",
     validation: NativeReviewValidation,
   ) => {
     await exactRevision(record.revision);
+    const previous = record.history.at(stage === "fix" && resumeFix ? -2 : -1);
+    const repairPlan =
+      previous?.stage === "plan" && previous.receipt?.kind === "completed"
+        ? previous.receipt.artifact
+        : undefined;
     const request: OrchestrationWorkerRequest = {
       ...structuredClone(original),
       stage,
@@ -301,7 +411,11 @@ export async function runNativeReviewLoop(
           ? {
               brief: `${original.task.brief}\n\nReview instruction: Prefix any finding requiring changes to the approved plan or task scopes with APPROVAL_REQUIRED:. Do not change approved artifacts or widen scopes.`,
             }
-          : {}),
+          : stage === "plan"
+            ? {
+                brief: `${original.task.brief}\n\nPrepare a concrete repair plan for the retained reviewer findings within the unchanged approved plan and literal file scopes. Do not edit files. Any approval or scope expansion must be returned as an amendment; it cannot authorize implementation. Your artifact is a subordinate repair plan, not a replacement for the user-approved plan.`,
+              }
+            : {}),
       },
       revision: record.revision,
       invocation: `native-${stage}-${randomUUID()}`,
@@ -326,10 +440,29 @@ export async function runNativeReviewLoop(
         }),
       },
       failures:
-        stage === "fix"
-          ? [...original.failures, ...record.findings]
+        stage === "fix" || stage === "plan"
+          ? [
+              ...original.failures,
+              ...record.findings,
+              ...(stage === "fix" && repairPlan
+                ? [`Scoped repair plan: ${repairPlan}`]
+                : []),
+            ]
           : [...original.failures],
     };
+    if (stage === "review") {
+      const evidenceBinding = buildInitialReviewEvidence(request, {
+        binding,
+        bindingDigest,
+        initialRevision: record.initialRevision,
+        attempt: record.attempts,
+        originalRequest: original,
+      });
+      request.artifacts.verify = JSON.stringify({
+        ...JSON.parse(request.artifacts.verify!),
+        evidenceBinding,
+      });
+    }
     const entry: NativeReviewRecord["history"][number] = {
       stage,
       attempt: record.attempts,
@@ -344,7 +477,13 @@ export async function runNativeReviewLoop(
     record.history.push(entry);
     record.state = "running";
     write();
-    await notify(stage === "review" ? "reviewing" : "implementing");
+    await notify(
+      stage === "review"
+        ? "reviewing"
+        : stage === "plan"
+          ? "planning"
+          : "implementing",
+    );
     await exactRevision(record.revision);
     write();
     const receipt = workerReceiptSchema.parse(
@@ -360,7 +499,7 @@ export async function runNativeReviewLoop(
     entry.resultingRevision = actual;
     // Retain the completed receipt before comments or any next invocation.
     write();
-    if (stage === "review" && actual !== record.revision)
+    if (stage !== "fix" && actual !== record.revision)
       throw new Error(
         "Native review commit changed; editing reviewer rejected",
       );
@@ -378,7 +517,7 @@ export async function runNativeReviewLoop(
         "failed",
         "Native review binding changed; retained attempt budget cannot reset",
       );
-    if (snapshot.value != null) {
+    if (snapshot.value != null && !resumeFix) {
       if (record.state === "running")
         return await block(
           "unknown",
@@ -408,34 +547,72 @@ export async function runNativeReviewLoop(
     }
     write();
     let validation = await validationFor(record.revision);
-    while (true) {
-      const reviewed = await invoke("review", validation);
-      if (reviewed.receipt.kind !== "completed")
-        return await block(
-          reviewed.receipt.kind,
-          reviewed.receipt.kind === "failed"
-            ? `${reviewed.receipt.signature}: ${reviewed.receipt.evidence}`
-            : reviewed.receipt.reason,
-        );
-      record.findings = [...reviewed.receipt.findings];
-      record.evidence = reviewed.receipt.artifact;
-      write();
-      await notify("reviewing");
-      await exactRevision(record.revision);
+    if (resumeFix) {
+      const fixed = await invoke("fix", validation);
+      resumeFix = false;
       if (
-        Object.keys(reviewed.receipt.amendments ?? {}).length ||
-        record.findings.some((finding) =>
-          finding.trimStart().startsWith("APPROVAL_REQUIRED:"),
-        )
+        fixed.receipt.kind !== "completed" ||
+        Object.keys(fixed.receipt.amendments ?? {}).length ||
+        fixed.actual === record.revision
       )
         return await block(
-          "failed",
-          "Approved plan/scope expansion requires new user approval",
+          "unknown",
+          "Resumed repair lacks a completed unchanged-scope new revision",
         );
-      if (!record.findings.length) {
-        record.state = "clean";
+      record.revision = fixed.actual;
+      write();
+      validation = await validationFor(record.revision);
+    }
+    while (true) {
+      if (validation.state === "failed") {
+        const finding = `Host local validation failed: ${validation.diagnostic ?? ""}`;
+        if (
+          !validation.diagnostic?.trim() ||
+          (record.history.some((entry) => entry.stage === "fix") &&
+            record.findings.some(
+              (previous) =>
+                normalizeOrchestrationFailure(previous) ===
+                normalizeOrchestrationFailure(finding),
+            ))
+        )
+          return await block(
+            "failed",
+            "Missing diagnostic or repeated host validation failure; no further repair",
+          );
+        record.findings = [finding];
+        record.findingsSource = "host-validation";
+        record.evidence = finding;
         write();
-        return result();
+      } else {
+        const reviewed = await invoke("review", validation);
+        if (reviewed.receipt.kind !== "completed")
+          return await block(
+            reviewed.receipt.kind,
+            reviewed.receipt.kind === "failed"
+              ? `${reviewed.receipt.signature}: ${reviewed.receipt.evidence}`
+              : reviewed.receipt.reason,
+          );
+        record.findings = [...reviewed.receipt.findings];
+        record.findingsSource = "review";
+        record.evidence = reviewed.receipt.artifact;
+        write();
+        await notify("reviewing");
+        await exactRevision(record.revision);
+        if (
+          Object.keys(reviewed.receipt.amendments ?? {}).length ||
+          record.findings.some((finding) =>
+            finding.trimStart().startsWith("APPROVAL_REQUIRED:"),
+          )
+        )
+          return await block(
+            "failed",
+            "Approved plan/scope expansion requires new user approval",
+          );
+        if (!record.findings.length) {
+          record.state = "clean";
+          write();
+          return result();
+        }
       }
       if (record.attempts >= record.maxIterations)
         return await block(
@@ -443,6 +620,26 @@ export async function runNativeReviewLoop(
           `Iteration limit reached (${record.maxIterations}); remaining findings require human input. ${record.evidence}`,
         );
       record.attempts++;
+      if (options.planRepairs) {
+        const planned = await invoke("plan", validation);
+        if (planned.receipt.kind !== "completed")
+          return await block(
+            planned.receipt.kind,
+            planned.receipt.kind === "failed"
+              ? `${planned.receipt.signature}: ${planned.receipt.evidence}`
+              : planned.receipt.reason,
+          );
+        if (
+          Object.keys(planned.receipt.amendments ?? {}).length ||
+          planned.receipt.findings.some((finding) =>
+            finding.trimStart().startsWith("APPROVAL_REQUIRED:"),
+          )
+        )
+          return await block(
+            "failed",
+            "Approved plan/scope expansion requires new user approval",
+          );
+      }
       const fixed = await invoke("fix", validation);
       if (fixed.receipt.kind !== "completed")
         return await block(

@@ -184,7 +184,12 @@ export async function runNativeLocalValidation(options: {
       if (state !== "passed") {
         record.state = state;
         record.diagnostic = valid
-          ? `Host check ${check.label} failed with exit ${result.exitCode}`
+          ? `Host check ${check.label} failed with exit ${result.exitCode}\n${result.stderr.slice(-4000)}\n${result.stdout.slice(-2000)}`
+              .replaceAll(snapshot, "<validation-snapshot>")
+              .replaceAll(
+                snapshot.replaceAll("\\", "/"),
+                "<validation-snapshot>",
+              )
           : `Host check ${check.label} returned missing, inconsistent or zero-scope evidence`;
         break;
       }

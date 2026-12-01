@@ -48,10 +48,11 @@ function render(){
   if(q.diagnostic)$('detail').append(el('p',q.diagnostic));
   if(q.effectiveState!==q.state)$('detail').append(el('p','Effective state: '+q.effectiveState+' · stored observation: '+q.state));
   if(q.stageOwner)$('detail').append(el('p','Stage owner: '+q.stageOwner+' · hub synchronization: '+q.workflowSync));
-  if(q.review){$('detail').append(el('h4','Review / fix cycle'),el('p','Iteration '+q.review.iteration+' of '+q.review.limit+' · commit '+q.review.revision),el('p',q.review.trust,'hint'));q.review.findings.forEach(f=>$('detail').append(el('p',f)));if(q.review.reason)$('detail').append(el('p',q.review.reason))}
+  if(q.issueLimits){const limit=q.issueLimits;$('detail').append(el('h4','Cumulative issue limits'),el('p',(limit.limitCredits===undefined?'Budget not established':limit.limitCredits+' AI-credit budget')+' · '+(limit.remainingCredits===undefined?'Remaining unknown':limit.remainingCredits+' credits remaining')),el('p',(limit.knownSpentCredits===undefined?'No usage ledger':limit.knownSpentCredits+' known AI credits used (subtotal if accounting is incomplete)')+' · '+(limit.cyclesUsed===undefined?'Cycle count unknown':limit.cyclesUsed+' of '+limit.maxCycles+' issue cycles used')),el('p',limit.enforceability+' · response overshoot '+(limit.overshootAccepted?'accepted':'not accepted'),'hint'));if(limit.diagnostic)$('detail').append(el('p',limit.diagnostic))}
+  if(q.review){$('detail').append(el('h4','Review / fix run'),el('p','Run iteration '+q.review.iteration+' of '+q.review.limit+' · commit '+q.review.revision),el('p',q.review.trust,'hint'));q.review.findings.forEach(f=>$('detail').append(el('p',f)));if(q.review.reason)$('detail').append(el('p',q.review.reason))}
   $('detail').append(el('h4','Agent phase evidence'));
   if(!p.phases.length)$('detail').append(el('p','No native worker launch recorded for this workspace.'));
-  for(const phase of p.phases)$('detail').append(el('p',phase.agent+' · '+phase.stage+' · '+phase.outcome+' · '+stamp(phase.at)+' (workspace launch history; not necessarily this issue)'));
+  for(const phase of p.phases){$('detail').append(el('p',phase.agent+' · '+phase.stage+' · '+phase.outcome+' · '+stamp(phase.at)+' (workspace launch history; not necessarily this issue)'));if(phase.diagnostic)$('detail').append(el('p',phase.diagnostic))}
   $('detail').append(el('h4','Local validation'));
   if(!p.validations.length)$('detail').append(el('p','No live local validation recorded. Isolated fixture proofs are not shown as task progress.'));
   p.validations.forEach(v=>$('detail').append(el('p',v.state+' · '+v.evaluatedScope+' test evaluations · '+stamp(v.at))));

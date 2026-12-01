@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   nativeReviewKey,
+  expiredUnadmittedNativeFix,
   runNativeReviewLoop,
   type NativeReviewLoopOptions,
   type NativeReviewRecord,
@@ -123,6 +124,444 @@ function fixture() {
 }
 
 describe("bounded native named reviewer/fix loop", () => {
+  it("initial-review evidence binds the actual request before durable reservation with minimal validation", async () => {
+    const f = fixture();
+    f.validate.mockResolvedValue({
+      state: "passed",
+      evaluatedScope: 3,
+      checks: [{ state: "passed" }],
+    });
+    expect((await runNativeReviewLoop(f.options)).state).toBe("clean");
+    const input = f.execute.mock.calls[0]![0];
+    const { evidenceBinding, ...wrapper } = JSON.parse(input.artifacts.verify!);
+    const preBinding = structuredClone(input);
+    preBinding.artifacts.verify = JSON.stringify(wrapper);
+    expect(evidenceBinding).toMatchObject({
+      schemaVersion: 1,
+      producer: "initial-review",
+      invocation: input.invocation,
+      intent: input.intent,
+      revision: revision(1),
+      baseRevision: revision(0),
+      binding: f.record().binding,
+      bindingDigest: f.record().bindingDigest,
+      initialRevision: revision(1),
+      attempt: 1,
+      approvedArtifactsDigest: digest(f.options.request.artifacts),
+      originalImplementationInvocation: f.options.request.invocation,
+      originalImplementationRequestDigest: digest(f.options.request),
+      preBindingRequestDigest: digest(preBinding),
+      artifactsDigest: digest(preBinding.artifacts),
+      contractsDigest: digest(input.contracts),
+      validationDigest: digest(wrapper.validation),
+      validation: {
+        revision: null,
+        configurationRevision: null,
+        commandsDigest: null,
+        checks: [
+          {
+            name: null,
+            state: "passed",
+            exitCode: null,
+            evaluatedScope: null,
+            stdoutDigest: null,
+            stderrDigest: null,
+          },
+        ],
+      },
+      sourceTimestamp: null,
+      trust: "trusted-local",
+      backendAttested: false,
+    });
+    expect(input.task.baseBranch).toBe("main");
+    expect(f.record().history[0]!.requestDigest).toBe(digest(input));
+    expect(input.intent).toBe(
+      digest({
+        bindingDigest: f.record().bindingDigest,
+        revision: revision(1),
+        attempt: 1,
+        stage: "review",
+        validation: wrapper.validation,
+        findings: [],
+      }),
+    );
+  });
+
+  it.each([
+    { revision: revision(2) },
+    { configurationRevision: 8 },
+    { checks: [{ state: "passed", evaluatedScope: 2 }] },
+    { commandsDigest: "malformed" },
+    { checks: [{ state: "passed", exitCode: 1 }] },
+  ])(
+    "initial-review evidence blocks contradictory available validation before review reservation: %j",
+    async (metadata) => {
+      const f = fixture();
+      f.validate.mockResolvedValue({ ...positive, ...metadata });
+      expect((await runNativeReviewLoop(f.options)).state).not.toBe("clean");
+      expect(f.execute).not.toHaveBeenCalled();
+      expect(f.record().history).toEqual([]);
+      await runNativeReviewLoop(f.options);
+      expect(f.execute).not.toHaveBeenCalled();
+    },
+  );
+
+  it("initial-review evidence detects mutation of the final bound dispatched request", async () => {
+    const f = fixture();
+    f.execute.mockImplementation(async (input) => {
+      input.artifacts.verify = JSON.stringify({
+        ...JSON.parse(input.artifacts.verify!),
+        evidenceBinding: { permission: "clean" },
+      });
+      return completed();
+    });
+    expect(await runNativeReviewLoop(f.options)).toMatchObject({
+      state: "unknown",
+      evidence: expect.stringContaining("request binding changed"),
+    });
+    expect(f.record().history[0]!.state).toBe("reserved");
+    await runNativeReviewLoop(f.options);
+    expect(f.execute).toHaveBeenCalledOnce();
+  });
+
+  it.each(["clean", "unknown"] as const)(
+    "initial-review evidence preserves legacy %s records without backfill or replay",
+    async (state) => {
+      const f = fixture();
+      await runNativeReviewLoop(f.options);
+      const legacy = f.record();
+      legacy.state = state;
+      legacy.history[0]!.requestDigest = digest(
+        "legacy request without envelope",
+      );
+      if (state === "unknown") {
+        legacy.blockedNotified = true;
+        legacy.history[0]!.state = "reserved";
+        delete legacy.history[0]!.receipt;
+        delete legacy.history[0]!.resultingRevision;
+      }
+      f.replace(legacy);
+      f.execute.mockClear();
+      f.validate.mockClear();
+      expect((await runNativeReviewLoop(f.options)).state).toBe(state);
+      expect(f.record()).toEqual(legacy);
+      expect(f.execute).not.toHaveBeenCalled();
+      expect(f.validate).not.toHaveBeenCalled();
+    },
+  );
+
+  const interruptedRepair = async () => {
+    const f = fixture();
+    f.options.repairValidation = true;
+    f.options.planRepairs = true;
+    f.validate.mockImplementation(async (current) =>
+      current === revision(1)
+        ? {
+            state: "failed",
+            evaluatedScope: 3,
+            checks: [{ name: "host-unit", state: "failed" }],
+            diagnostic: "FAIL fixture reconciliation",
+          }
+        : positive,
+    );
+    f.onStage.mockImplementation(async (event) => {
+      if (event.stage === "implementing")
+        throw new Error("Fixture stopped before repair admission");
+    });
+    expect((await runNativeReviewLoop(f.options)).state).toBe("unknown");
+    expect(f.execute.mock.calls.map(([input]) => input.stage)).toEqual([
+      "plan",
+    ]);
+    f.replace({ ...f.record(), deadline: Date.now() - 1 });
+    const before = f.record();
+    const pending = expiredUnadmittedNativeFix(before)!;
+    expect(pending.stage).toBe("fix");
+    f.options.resumeUnadmittedFix = {
+      recordDigest: digest(before),
+      invocation: pending.invocation,
+      proofDigest: digest("Host fixture proved fenced pre-admission absence"),
+    };
+    f.onStage.mockResolvedValue(undefined);
+    f.execute.mockClear();
+    f.execute.mockImplementation(async (input) => {
+      if (input.stage === "fix") {
+        expect(input.failures.join("\n")).toContain("Scoped repair plan:");
+        f.setRevision(revision(2));
+      }
+      return completed();
+    });
+    return { ...f, before };
+  };
+  it("rearms only the proved unadmitted fix with an audited bounded window and no plan replay", async () => {
+    const f = await interruptedRepair();
+    expect(await runNativeReviewLoop(f.options)).toMatchObject({
+      state: "clean",
+      revision: revision(2),
+      attempts: 2,
+    });
+    expect(f.execute.mock.calls.map(([input]) => input.stage)).toEqual([
+      "fix",
+      "review",
+    ]);
+    const after = f.record();
+    expect(after.history.slice(0, f.before.history.length)).toEqual(
+      f.before.history,
+    );
+    expect(after.executionWindows).toEqual([
+      expect.objectContaining({
+        previousDeadline: f.before.deadline,
+        deadline: after.deadline,
+        invocation: f.before.history.at(-1)!.invocation,
+      }),
+    ]);
+    expect(after.deadline).toBeLessThanOrEqual(
+      Date.now() + f.options.timeoutMs,
+    );
+    expect(after.history.at(-2)!.invocation).not.toBe(
+      f.before.history.at(-1)!.invocation,
+    );
+  });
+  it("never extends the window again after a crash committing rearm before execution", async () => {
+    const f = await interruptedRepair();
+    f.options.store = {
+      read: f.store.read,
+      compareAndSwap: (...args) => {
+        const written = f.store.compareAndSwap(...args);
+        if (written) throw new Error("Fixture crash after durable rearm");
+        return false;
+      },
+    };
+    await expect(runNativeReviewLoop(f.options)).rejects.toThrow(
+      "Fixture crash",
+    );
+    const retained = f.record();
+    expect(retained.executionWindows).toHaveLength(1);
+    expect(
+      expiredUnadmittedNativeFix(retained, retained.deadline + 1),
+    ).toBeNull();
+    f.options.store = f.store;
+    await expect(runNativeReviewLoop(f.options)).rejects.toThrow(
+      "continuation proof changed",
+    );
+    expect(f.record()).toEqual(retained);
+    expect(f.execute).not.toHaveBeenCalled();
+  });
+  it("fences competing rearm CAS owners before any second repair dispatch", async () => {
+    const f = await interruptedRepair();
+    const key = nativeReviewKey(f.options.namespace, f.options.runKey);
+    const snapshot = f.store.read(key);
+    f.options.store = {
+      read: vi
+        .fn(f.store.read)
+        .mockReturnValueOnce(snapshot)
+        .mockReturnValueOnce(snapshot),
+      compareAndSwap: f.store.compareAndSwap,
+    };
+    const results = await Promise.allSettled([
+      runNativeReviewLoop(f.options),
+      runNativeReviewLoop(f.options),
+    ]);
+    expect(
+      results.filter((result) => result.status === "rejected"),
+    ).toHaveLength(1);
+    expect(f.execute.mock.calls.map(([input]) => input.stage)).toEqual([
+      "fix",
+      "review",
+    ]);
+    expect(f.record().executionWindows).toHaveLength(1);
+  });
+  it.each(["receipt", "unexpired", "completed-plan", "binding"] as const)(
+    "rejects ambiguous or changed repair continuation: %s",
+    async (mode) => {
+      const f = await interruptedRepair();
+      const changed = f.record();
+      if (mode === "receipt") changed.history.at(-1)!.receipt = completed();
+      if (mode === "unexpired") changed.deadline = Date.now() + 30_000;
+      if (mode === "completed-plan") changed.history.at(-2)!.state = "unknown";
+      if (mode === "binding") changed.binding.configurationRevision++;
+      f.replace(changed);
+      f.options.resumeUnadmittedFix!.recordDigest = digest(changed);
+      await expect(runNativeReviewLoop(f.options)).rejects.toThrow(
+        "continuation proof changed",
+      );
+      expect(f.record()).toEqual(changed);
+      expect(f.execute).not.toHaveBeenCalled();
+    },
+  );
+  it("plans and repairs known failing acceptance before invoking the separate reviewer", async () => {
+    const f = fixture();
+    f.options.repairValidation = true;
+    f.options.planRepairs = true;
+    f.validate.mockImplementation(async (current) =>
+      current === revision(1)
+        ? {
+            state: "failed",
+            evaluatedScope: 3,
+            checks: [{ name: "host-unit", state: "failed" }],
+            diagnostic: "FAIL original reservation must reconcile after drift",
+          }
+        : positive,
+    );
+    f.execute.mockImplementation(async (input) => {
+      if (input.stage === "fix") f.setRevision(revision(2));
+      if (input.stage === "plan" || input.stage === "fix") {
+        expect(input.failures.join("\n")).toContain(
+          "original reservation must reconcile after drift",
+        );
+        expect(JSON.parse(input.artifacts.verify!)).not.toHaveProperty(
+          "evidenceBinding",
+        );
+      }
+      if (input.stage === "review") {
+        expect(JSON.parse(input.artifacts.verify!)).toMatchObject({
+          validation: { state: "passed" },
+          evidenceBinding: {
+            producer: "initial-review",
+            revision: revision(2),
+            initialRevision: revision(1),
+            attempt: 2,
+          },
+        });
+      }
+      return completed();
+    });
+    expect(await runNativeReviewLoop(f.options)).toMatchObject({
+      state: "clean",
+      attempts: 2,
+      revision: revision(2),
+    });
+    expect(f.execute.mock.calls.map(([input]) => input.stage)).toEqual([
+      "plan",
+      "fix",
+      "review",
+    ]);
+    expect(f.onStage.mock.calls[0]?.[0]).toMatchObject({
+      stage: "planning",
+      findingsSource: "host-validation",
+    });
+    expect(f.onStage.mock.calls.at(-1)?.[0]).toMatchObject({
+      stage: "reviewing",
+      findingsSource: "review",
+    });
+    await runNativeReviewLoop({ ...f.options, revision: revision(2) });
+    expect(f.execute).toHaveBeenCalledTimes(3);
+  });
+  it("stops a repeated host acceptance failure without invoking the reviewer or another repair", async () => {
+    const f = fixture();
+    f.options.repairValidation = true;
+    f.options.planRepairs = true;
+    f.validate.mockResolvedValue({
+      state: "failed",
+      evaluatedScope: 3,
+      checks: [{ name: "host-unit", state: "failed" }],
+      diagnostic: "FAIL original reservation must reconcile",
+    });
+    f.execute.mockImplementation(async (input) => {
+      if (input.stage === "fix") f.setRevision(revision(2));
+      return completed();
+    });
+    expect(await runNativeReviewLoop(f.options)).toMatchObject({
+      state: "failed",
+      evidence: expect.stringContaining("repeated host validation"),
+    });
+    expect(f.execute.mock.calls.map(([input]) => input.stage)).toEqual([
+      "plan",
+      "fix",
+    ]);
+  });
+  it.each([
+    {
+      state: "unknown",
+      evaluatedScope: 3,
+      checks: [{ state: "failed" }],
+      diagnostic: "Unavailable",
+    },
+    {
+      state: "failed",
+      evaluatedScope: 0,
+      checks: [{ state: "failed" }],
+      diagnostic: "No tests",
+    },
+    {
+      state: "failed",
+      evaluatedScope: 3,
+      checks: [{ state: "unknown" }],
+      diagnostic: "Unknown check",
+    },
+    { state: "failed", evaluatedScope: 3, checks: [{ state: "failed" }] },
+  ] as const)(
+    "never repairs unproved or unactionable validation $diagnostic",
+    async (validation) => {
+      const f = fixture();
+      f.options.repairValidation = true;
+      f.validate.mockResolvedValue(
+        structuredClone({ ...validation, checks: [...validation.checks] }),
+      );
+      expect((await runNativeReviewLoop(f.options)).state).not.toBe("clean");
+      expect(f.execute).not.toHaveBeenCalled();
+    },
+  );
+  it("plans a scoped repair before the next implementation and separate review without replacing approval", async () => {
+    const f = fixture();
+    f.options.planRepairs = true;
+    let reviews = 0;
+    f.execute.mockImplementation(async (input) => {
+      expect(input.artifacts.plan).toBe(f.options.request.artifacts.plan);
+      if (input.stage === "review")
+        return completed(
+          ++reviews === 1 ? ["Handle the actual edge case"] : [],
+        );
+      if (input.stage === "plan") {
+        expect(input.failures).toContain("Handle the actual edge case");
+        return {
+          ...completed(),
+          artifact: "Add the missing guard and its focused regression",
+        };
+      }
+      expect(input.stage).toBe("fix");
+      expect(input.failures).toContain(
+        "Scoped repair plan: Add the missing guard and its focused regression",
+      );
+      f.setRevision(revision(2));
+      return completed();
+    });
+    expect(await runNativeReviewLoop(f.options)).toMatchObject({
+      state: "clean",
+      attempts: 2,
+    });
+    expect(f.execute.mock.calls.map(([input]) => input.stage)).toEqual([
+      "review",
+      "plan",
+      "fix",
+      "review",
+    ]);
+    expect(f.record().history.map((entry) => entry.stage)).toEqual([
+      "review",
+      "plan",
+      "fix",
+      "review",
+    ]);
+  });
+  it("never implements a repair plan that widens the approved plan", async () => {
+    const f = fixture();
+    f.options.planRepairs = true;
+    f.execute.mockImplementation(async (input) =>
+      input.stage === "review"
+        ? completed(["Actual problem"])
+        : {
+            ...completed(),
+            amendments: { plan: "Widen authorization" },
+          },
+    );
+    expect(await runNativeReviewLoop(f.options)).toMatchObject({
+      state: "failed",
+      evidence: "Approved plan/scope expansion requires new user approval",
+    });
+    expect(f.execute.mock.calls.map(([input]) => input.stage)).toEqual([
+      "review",
+      "plan",
+    ]);
+  });
   it("reserves a separate exact review invocation only after positive host validation", async () => {
     const f = fixture();
     f.execute.mockImplementation(async (input, signal) => {

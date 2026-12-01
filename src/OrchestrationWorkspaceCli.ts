@@ -47,6 +47,13 @@ import {
 import { runLocalOrchestrationPass } from "./LocalOrchestrationService.js";
 import { retryOrchestrationDiscovery } from "./OrchestrationNativeHost.js";
 import { reconcileUnstartedWorkspacePlanning } from "./OrchestrationPlanningRecovery.js";
+import {
+  reconcileIssueAccounting,
+  resetHistoricalIssueCycles,
+} from "./OrchestrationIssueHistory.js";
+import { retainInterruptedWorkspaceImplementation } from "./OrchestrationImplementationRetention.js";
+import { publishReviewedWorkspaceImplementation } from "./OrchestrationReviewedPublication.js";
+import { runWorkspacePrFollowup } from "./OrchestrationPrFollowup.js";
 
 const database = Options.text("database").pipe(
   Options.withDescription(
@@ -103,6 +110,19 @@ const init = Command.make(
 const list = Command.make("list", { database }, (args) =>
   withWorkspace(args.database, readWorkspaceConfiguration),
 );
+const configure = Command.make(
+  "configure",
+  { database, revision: Options.integer("revision"), file },
+  (args) =>
+    withWorkspace(args.database, (store) => {
+      const next = parseWorkspaceConfiguration(readJson(args.file));
+      if (next.revision !== args.revision)
+        throw new Error(
+          "configuration file revision must match the expected current revision",
+        );
+      return updateWorkspaceConfiguration(store, args.revision, () => next);
+    }),
+);
 const reconcilePlanning = Command.make(
   "reconcile-planning",
   { database, file },
@@ -117,6 +137,35 @@ const reconcilePlanning = Command.make(
         status: result.status,
         planningSettlement: result.planningSettlement,
       };
+    }),
+);
+const reconcileUsage = Command.make(
+  "reconcile-issue-usage",
+  { database, file },
+  (args) =>
+    withWorkspace(args.database, (store) =>
+      reconcileIssueAccounting(store, readJson(args.file)),
+    ),
+);
+const resetHistoricalCycles = Command.make(
+  "reset-historical-issue-cycles",
+  { database, file },
+  (args) =>
+    withWorkspace(args.database, (store) =>
+      resetHistoricalIssueCycles(store, readJson(args.file)),
+    ),
+);
+const retainImplementation = Command.make(
+  "retain-interrupted-implementation",
+  { database, file },
+  (args) =>
+    Effect.tryPromise(async (signal) => {
+      const result = await retainInterruptedWorkspaceImplementation(
+        path.resolve(args.database),
+        readJson(args.file),
+        signal,
+      );
+      console.log(JSON.stringify(result, null, 2));
     }),
 );
 const migrate = Command.make("migrate", { database }, (args) =>
@@ -492,6 +541,7 @@ export const orchestrationWorkspaceCommand = Command.make("workspace").pipe(
     add,
     remove,
     list,
+    configure,
     routeAdd,
     routeRemove,
     routes,
@@ -509,6 +559,37 @@ export const orchestrationWorkspaceCommand = Command.make("workspace").pipe(
     proposal,
     review,
     reconcilePlanning,
+    reconcileUsage,
+    resetHistoricalCycles,
+    retainImplementation,
+    Command.make("pr-followup", { database, file }, (args) =>
+      Effect.tryPromise(async () => {
+        console.log(
+          JSON.stringify(
+            await runWorkspacePrFollowup(
+              path.resolve(args.database),
+              readJson(args.file),
+            ),
+            null,
+            2,
+          ),
+        );
+      }),
+    ),
+    Command.make("publish-reviewed", { database, file }, (args) =>
+      Effect.tryPromise(async () => {
+        console.log(
+          JSON.stringify(
+            await publishReviewedWorkspaceImplementation(
+              path.resolve(args.database),
+              readJson(args.file),
+            ),
+            null,
+            2,
+          ),
+        );
+      }),
+    ),
     ...createWorkspaceServiceCommands(runWorkspaceNativeTick),
   ]),
 );

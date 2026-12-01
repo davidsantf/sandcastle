@@ -18,6 +18,12 @@ import { createOrchestrationProposalQueue } from "./OrchestrationProposal.js";
 import { orchestrationServiceDigest } from "./OrchestrationOperations.js";
 import { nativePollKey } from "./OrchestrationNativeHost.js";
 import { githubWorkflowKey } from "./OrchestrationGithubWorkflow.js";
+import {
+  issueLimitsKey,
+  nativeIssueIdentity,
+  type IssueLimitsPolicy,
+} from "./OrchestrationIssueLimits.js";
+import { digest } from "./MultiProjectProtocol.js";
 
 const folders: string[] = [];
 afterEach(() =>
@@ -25,7 +31,7 @@ afterEach(() =>
     .splice(0)
     .forEach((f) => fs.rmSync(f, { recursive: true, force: true })),
 );
-function fixture() {
+function fixture(issueLimits?: IssueLimitsPolicy) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "dashboard-"));
   folders.push(directory);
   const database = path.join(directory, "workspace.sqlite");
@@ -48,6 +54,7 @@ function fixture() {
   };
   const config = updateWorkspaceConfiguration(store, 1, (c) => ({
     ...c,
+    runtime: { ...c.runtime, ...(issueLimits ? { issueLimits } : {}) },
     projects: [
       {
         id: "api",
@@ -65,6 +72,130 @@ function fixture() {
     });
   return { database, store, config, source, put };
 }
+it("shows cumulative issue limits without inventing spending, a remaining balance or cycle counts before accounting", async () => {
+  const policy: IssueLimitsPolicy = {
+    account: "approved-account",
+    monthlyAllowance: {
+      credits: 1_000_000,
+      evidence: "Approved account allowance",
+      verifiedAt: "2026-01-01T00:00:00Z",
+    },
+    acceptResponseOvershoot: false,
+    maxCycles: 10,
+  };
+  const f = fixture(policy);
+  try {
+    createOrchestrationProposalQueue({
+      store: f.store,
+      namespace: f.config.id,
+    }).ingest(
+      {
+        sourceId: "github",
+        projectId: "api",
+        id: "306",
+        kind: "issue",
+        title: "Scoped correction",
+        body: "not public",
+        updatedAt: "2026-11-11T20:00:00Z",
+        url: "https://github.com/fixture/api/issues/306",
+        revision: "a".repeat(64),
+        feedback: [],
+        dependencies: [],
+      },
+      f.config.revision,
+    );
+    const read = async () =>
+      (
+        await readDashboardWorkspace({
+          name: "Fixture",
+          database: f.database,
+        })
+      ).proposals[0]!.issueLimits;
+    expect(await read()).toMatchObject({
+      overshootAccepted: false,
+      remainingCredits: undefined,
+      knownSpentCredits: undefined,
+      cyclesUsed: undefined,
+      diagnostic: expect.stringContaining("not initialized"),
+    });
+    const issue = nativeIssueIdentity(f.source.hub, "306");
+    const ledger = {
+      schemaVersion: 1,
+      issue,
+      account: policy.account,
+      allowanceDigest: digest(policy.monthlyAllowance),
+      limitNanoAiu: 100_000 * 1e9,
+      historicalUsageKnown: false,
+      historicalNanoAiu: 0,
+      historicalCycles: 0,
+      cycles: [],
+      invocations: [],
+    };
+    f.put(issueLimitsKey(f.config.id, issue), ledger);
+    expect(await read()).toMatchObject({
+      limitCredits: 100_000,
+      knownSpentCredits: 0,
+      remainingCredits: undefined,
+      cyclesUsed: undefined,
+      diagnostic: expect.stringContaining("Historical"),
+    });
+    f.put(issueLimitsKey(f.config.id, issue), {
+      ...ledger,
+      historicalUsageKnown: true,
+      historicalNanoAiu: 130_168_916_000,
+      historicalCycles: 6,
+    });
+    expect(await read()).toMatchObject({
+      overshootAccepted: false,
+      knownSpentCredits: 130.168916,
+      remainingCredits: 99_869.831084,
+      cyclesUsed: 6,
+      maxCycles: 10,
+    });
+    updateWorkspaceConfiguration(f.store, f.config.revision, (config) => ({
+      ...config,
+      runtime: {
+        ...config.runtime,
+        issueLimits: {
+          ...policy,
+          monthlyAllowance: {
+            ...policy.monthlyAllowance!,
+            credits: 2_000_000,
+          },
+        },
+      },
+    }));
+    expect(await read()).toMatchObject({
+      remainingCredits: undefined,
+      knownSpentCredits: 130.168916,
+      cyclesUsed: 6,
+      diagnostic: expect.stringContaining("does not match"),
+    });
+    updateWorkspaceConfiguration(f.store, f.config.revision + 1, (config) => ({
+      ...config,
+      runtime: {
+        ...config.runtime,
+        issueLimits: {
+          account: policy.account,
+          creditEnforcement: "none",
+          acceptResponseOvershoot: false,
+          maxCycles: 10,
+        },
+      },
+    }));
+    expect(await read()).toMatchObject({
+      creditEnforcement: "none",
+      enforceability: "no credit ceiling",
+      limitCredits: undefined,
+      remainingCredits: undefined,
+      knownSpentCredits: 130.168916,
+      cyclesUsed: 6,
+      diagnostic: "",
+    });
+  } finally {
+    f.store.close();
+  }
+});
 it("shows an earlier unknown hold across source revisions without changing observed state, then exposes actual review findings", async () => {
   const f = fixture();
   const queue = createOrchestrationProposalQueue({
@@ -136,6 +267,63 @@ it("shows an earlier unknown hold across source revisions without changing obser
     review: { iteration: 10, limit: 10, findings: ["Handle empty input"] },
   });
 });
+it("shows verified catalog settlement ahead of retained hub status without unblocking or hiding synchronization evidence", async () => {
+  const f = fixture();
+  try {
+    const queue = createOrchestrationProposalQueue({
+      store: f.store,
+      namespace: f.config.id,
+    });
+    const proposal = queue.ingest(
+      {
+        sourceId: "github",
+        projectId: "api",
+        id: "306",
+        kind: "issue",
+        title: "Scoped investigation",
+        body: "not public",
+        updatedAt: "2026-11-11T20:00:00Z",
+        url: "https://github.com/fixture/api/issues/306",
+        revision: "a".repeat(64),
+        feedback: [],
+        dependencies: [],
+      },
+      f.config.revision,
+    );
+    await queue.plan(
+      proposal.id,
+      async () => {
+        throw new Error("uncertain");
+      },
+      new AbortController().signal,
+    );
+    queue.settlePlanningOutcome(
+      proposal.id,
+      "b".repeat(64),
+      "pre-model-catalog-authentication",
+    );
+    f.put(githubWorkflowKey(f.config.id, "github", "306"), {
+      proposalId: proposal.id,
+      stage: "orchestration-planning",
+      sync: "blocked",
+      diagnostic: "Earlier uncertain outcome",
+    });
+    const result = await readDashboardWorkspace({
+      name: "Fixture",
+      database: f.database,
+    });
+    expect(result.proposals[0]).toMatchObject({
+      state: "unknown",
+      effectiveState: "blocked",
+      workflowSync: "blocked",
+      diagnostic: expect.stringMatching(
+        /^Planning terminated before model execution.*Microsoft 365 catalog authentication.*Hub status: Earlier uncertain outcome$/,
+      ),
+    });
+  } finally {
+    f.store.close();
+  }
+});
 it("maps real proposal and launch shapes; keeps unknown outcomes and local-proof boundaries without bodies or paths", async () => {
   const f = fixture();
   const queue = createOrchestrationProposalQueue({
@@ -168,6 +356,8 @@ it("maps real proposal and launch shapes; keeps unknown outcomes and local-proof
   f.put("local-execution/fixture", {
     stage: "specify",
     outcome: "unknown",
+    diagnostic:
+      "Copilot session credit limit exhausted (30.20648 AI credits used); token=abc C:\\private\\path",
     requestedAgent: "devsquad:devsquad.specify",
     taskId: "fixture-task",
     configurationRevision: f.config.revision,
@@ -207,6 +397,8 @@ it("maps real proposal and launch shapes; keeps unknown outcomes and local-proof
   expect(result.phases[0]).toMatchObject({
     stage: "specify",
     outcome: "unknown",
+    diagnostic:
+      "Copilot session credit limit exhausted (30.20648 AI credits used); [redacted] [local path]",
   });
   expect(result.validations[0]).toMatchObject({
     state: "failed",
