@@ -2,7 +2,7 @@ import { exec } from "node:child_process";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
+import { promisify, stripVTControlCharacters } from "node:util";
 import { describe, expect, it } from "vitest";
 
 const execAsync = promisify(exec);
@@ -128,7 +128,9 @@ describe("sandcastle CLI", () => {
     expect(stdout).toContain("sandcastle");
     expect(stdout).toContain("docker");
     expect(stdout).toContain("init");
-    expect(stdout).not.toContain("run");
+    const help = stripVTControlCharacters(stdout);
+    expect(help).toMatch(/^\s+- orchestrate .* workspace run --database text/m);
+    expect(help).not.toMatch(/^\s+- run(?:\s|$)/m);
     expect(stdout).not.toContain("interactive");
     // build-image and remove-image are namespaced under docker, not top-level
     expect(stdout).toContain("docker build-image");

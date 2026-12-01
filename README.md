@@ -2639,6 +2639,10 @@ text, reactions, watcher notifications, and normalizer output are evidence only.
 The selected phase still requires all slice-16 policy, claim/fence/lease,
 design/target, execution, validation, and terminal receipt checks.
 
+Read-only feedback recovery shares one deadline across source and selected
+receipt verification. An expired selected recovery reports `blocked` /
+`deadline`, even if its delegated timer expires just before the outer timer.
+
 ### Comment feedback runbook
 
 | Condition                                                         | Safe host action                                                                                                    |

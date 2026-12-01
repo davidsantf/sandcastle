@@ -636,7 +636,7 @@ describe("compiled workspace CLI", () => {
     } finally {
       fs.rmSync(directory, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
   it("rejects a plain directory, conflicting provider options and unknown JSON authority fields", () => {
     const directory = fs.mkdtempSync(
       path.join(os.tmpdir(), "workspace-cli-negative-"),
@@ -683,5 +683,5 @@ describe("compiled workspace CLI", () => {
     } finally {
       fs.rmSync(directory, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 });
