@@ -27,18 +27,31 @@ jobs:
           $probe = Join-Path $env:TEMP ("sandcastle-privacy-probe-" + [guid]::NewGuid().ToString('N'))
           New-Item -ItemType Directory -Path $probe | Out-Null
           try {
-            $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+            $me = $identity.User.Value
+            $tokenOwner = $identity.Owner.Value
             $acl = [System.IO.Directory]::GetAccessControl($probe)
+            $probeFile = Join-Path $probe 'probe.txt'
+            [System.IO.File]::WriteAllText($probeFile, 'fixture')
+            $fileAcl = [System.IO.File]::GetAccessControl($probeFile)
             $allowed = @($me, 'S-1-5-18', 'S-1-5-32-544')
             $broad = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object {
               $_.AccessControlType -eq 'Allow' -and ($_.PropagationFlags -band 2) -eq 0 -and $allowed -notcontains $_.IdentityReference.Value
             })
             [pscustomobject]@{
               OwnerIsCurrentUser = ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -eq $me)
+              TokenOwnerIsCurrentUser = ($tokenOwner -eq $me)
+              TokenOwnerIsAdministrators = ($tokenOwner -eq 'S-1-5-32-544')
+              DirectoryOwnerMatchesTokenOwner = ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -eq $tokenOwner)
+              FileOwnerIsCurrentUser = ($fileAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -eq $me)
+              FileOwnerMatchesTokenOwner = ($fileAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -eq $tokenOwner)
+              WorkspaceOwnerIsCurrentUser = ([System.IO.Directory]::GetAccessControl($env:GITHUB_WORKSPACE).GetOwner([System.Security.Principal.SecurityIdentifier]).Value -eq $me)
               BroadAllowRuleCount = $broad.Count
               PowerShellVersion = $PSVersionTable.PSVersion.ToString()
             } | ConvertTo-Json
           } finally {
+            if ($identity) { $identity.Dispose() }
+            if ($probeFile -and [System.IO.File]::Exists($probeFile)) { Remove-Item -LiteralPath $probeFile }
             Remove-Item -LiteralPath $probe
           }
       # pretest builds compiled entries and templates once before the full suite.
