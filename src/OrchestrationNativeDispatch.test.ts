@@ -447,7 +447,8 @@ async function fixture(
     pass,
   };
 }
-describe("built-in native implementation lifecycle (fixture runner and hub)", () => {
+// These scenarios execute multiple real Git/check/review subprocess stages.
+describe("built-in native implementation lifecycle (fixture runner and hub)", { timeout: 30_000 }, () => {
   const controls: CopilotExecutionControls = {
     profile: "local-files",
     maxAiCredits: 30,

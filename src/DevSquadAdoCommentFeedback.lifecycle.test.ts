@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { runDevSquadAdoCommentFeedback } from "./DevSquadAdoCommentFeedback.js";
+import {
+  recoverDevSquadAdoCommentFeedback,
+  runDevSquadAdoCommentFeedback,
+} from "./DevSquadAdoCommentFeedback.js";
 import { makeCommentFeedbackFixture } from "./DevSquadAdoCommentFeedbackTestSupport.js";
 
 const clean: Array<() => Promise<void>> = [];
@@ -213,6 +216,40 @@ describe("DevSquad ADO comment feedback bounds and retirement", () => {
         },
       ),
     ).toMatchObject({ state: "blocked", reason: "deadline" });
+  });
+
+  it("surfaces a selected recovery deadline before the outer timer expires", async () => {
+    const f = await fixture();
+    expect(
+      await runDevSquadAdoCommentFeedback(f.request, f.dependencies),
+    ).toMatchObject({ phase: { state: "completed" } });
+    const selectedPhase = f.authorizeRoute.mock.calls[0]![0].selectedPhase;
+    let elapsed = 0;
+    const result = await recoverDevSquadAdoCommentFeedback(
+      {
+        workItemId: f.request.workItemId,
+        source: f.request.source,
+        selectedPhase,
+        timeoutMs: 50,
+      },
+      {
+        monotonicNow: () => elapsed,
+        verifySourceReceipt: async (request, context) => {
+          elapsed = 0.5;
+          return f.verifyTerminalReceipt(request, context);
+        },
+        phase: {
+          ledger: f.ledger,
+          utcNow: f.dependencies.utcNow,
+          verifyTerminalReceipt: async (request, context) => {
+            // The delegated integer budget is 49ms; the outer budget is 49.5ms.
+            elapsed = 49.75;
+            return f.verifyTerminalReceipt(request, context);
+          },
+        },
+      },
+    );
+    expect(result).toMatchObject({ state: "blocked", reason: "deadline" });
   });
 });
 

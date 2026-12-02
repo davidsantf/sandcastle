@@ -388,6 +388,11 @@ fails closed, preserves corrupt evidence, and never promotes a temporary file
 or falls back from a corrupt highest generation. Use `inspectRecoveryErrors()`
 for a bounded, deterministic read-only scan.
 
+If concurrent publication removes an enumerated generation, a reader
+re-enumerates once and accepts only a strictly newer generation after the same
+identity, permission, and integrity checks. Unexplained deletion still fails
+closed; a corrupt latest generation never permits fallback to an older one.
+
 The ledger records structurally valid phase and status strings but defines no
 phase order, transition policy, terminal state, merge readiness, or resumability
 policy. DevSquad/the host remains responsible for lifecycle decisions and all
@@ -2638,6 +2643,10 @@ verification, content normalization, and a fresh exact route grant. Command-like
 text, reactions, watcher notifications, and normalizer output are evidence only.
 The selected phase still requires all slice-16 policy, claim/fence/lease,
 design/target, execution, validation, and terminal receipt checks.
+
+Read-only feedback recovery shares one deadline across source and selected
+receipt verification. An expired selected recovery reports `blocked` /
+`deadline`, even if its delegated timer expires just before the outer timer.
 
 ### Comment feedback runbook
 

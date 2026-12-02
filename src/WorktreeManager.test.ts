@@ -12,7 +12,6 @@ import {
   stat,
   symlink,
   writeFile,
-  rm,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -916,7 +915,12 @@ describe("WorktreeManager git locale", () => {
       expect(await run(getCurrentBranch(repoDir))).toBe("main");
       expect(spawn).toHaveBeenCalledWith(
         "git",
-        ["rev-parse", "--abbrev-ref", "HEAD"],
+        [
+          ...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []),
+          "rev-parse",
+          "--abbrev-ref",
+          "HEAD",
+        ],
         expect.objectContaining({
           env: expect.objectContaining({ LC_ALL: "C" }),
         }),

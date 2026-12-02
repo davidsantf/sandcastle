@@ -59,6 +59,12 @@ export class LedgerPlatformFailure extends Error {
   }
 }
 
+export class LedgerFileMissingFailure extends LedgerPlatformFailure {
+  constructor(artifact: string) {
+    super("storage", artifact);
+  }
+}
+
 class LedgerPersistenceInterruption extends LedgerPlatformFailure {
   readonly interrupted = true;
 
@@ -340,7 +346,9 @@ const makeNodeLedgerPlatform = (
     let before: Stats;
     try {
       before = await lstat(path);
-    } catch {
+    } catch (error) {
+      if (errorCode(error) === "ENOENT")
+        throw new LedgerFileMissingFailure(artifact);
       throw new LedgerPlatformFailure("storage", artifact);
     }
     if (before.isSymbolicLink() || !before.isFile()) {
@@ -372,6 +380,8 @@ const makeNodeLedgerPlatform = (
       return { bytes, stats: after };
     } catch (error) {
       if (error instanceof LedgerPlatformFailure) throw error;
+      if (errorCode(error) === "ENOENT")
+        throw new LedgerFileMissingFailure(artifact);
       throw new LedgerPlatformFailure("storage", artifact);
     } finally {
       await handle?.close().catch(() => undefined);
