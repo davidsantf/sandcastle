@@ -11,9 +11,12 @@ import type {
   DevSquadAdoWorkflowLedger,
 } from "./DevSquadAdoWorkflowLedger.js";
 import {
+  makeLedgerTestRuntime,
   openTestDevSquadAdoWorkflowLedger,
   openTestDevSquadAdoWorkflowLedgerWithClock,
 } from "./DevSquadAdoWorkflowLedgerTestSupport.js";
+import { noLedgerPersistenceFaults } from "./DevSquadAdoWorkflowLedgerPlatform.js";
+import { openDevSquadAdoWorkflowLedgerWithRuntime } from "./DevSquadAdoWorkflowLedgerStorage.js";
 import {
   RECORD_KIND,
   SCHEMA_VERSION,
@@ -94,6 +97,76 @@ afterEach(async () => {
 });
 
 describe("DevSquadAdoWorkflowLedger claims", () => {
+  it.each(["publication", "deletion"] as const)(
+    "handles %s of the enumerated generation without accepting stale authority",
+    async (change) => {
+      const repositoryRoot = await mkdtemp(join(tmpdir(), "ledger-read-race-"));
+      roots.push(repositoryRoot);
+      const runtime = makeLedgerTestRuntime(
+        () => new Date("2026-09-08T17:00:00.000Z"),
+        noLedgerPersistenceFaults,
+      );
+      const writer = valueOf(
+        await openDevSquadAdoWorkflowLedgerWithRuntime(
+          { repositoryRoot },
+          runtime,
+        ),
+      );
+      valueOf(
+        await writer.initializeRecord({
+          workItemId: 137,
+          operationId: "initialize-read-race",
+          phase: "implement",
+          status: "ready",
+        }),
+      );
+      let publishDuringRead = false;
+      const reader = valueOf(
+        await openDevSquadAdoWorkflowLedgerWithRuntime(
+          { repositoryRoot },
+          {
+            ...runtime,
+            platform: {
+              ...runtime.platform,
+              listDirectory: async (...args) => {
+                const entries = await runtime.platform.listDirectory(...args);
+                if (
+                  publishDuringRead &&
+                  entries.some(
+                    (entry) => entry.name === "0000000000000001.json",
+                  )
+                ) {
+                  publishDuringRead = false;
+                  if (change === "publication")
+                    valueOf(await acquire(writer, "winner", tokenA));
+                  else await rm(join(args[0], "0000000000000001.json"));
+                }
+                return entries;
+              },
+            },
+          },
+        ),
+      );
+      publishDuringRead = true;
+      const result = await acquire(reader, "loser", tokenB);
+      if (change === "publication") {
+        expect(result).toMatchObject({
+          ok: false,
+          error: {
+            kind: "claim-conflict",
+            claim: { ownerId: "winner", fencingValue: 1 },
+          },
+        });
+        expect(valueOf(await reader.readRecord(137)).revision).toBe(2);
+      } else {
+        expect(result).toEqual({
+          ok: false,
+          error: { kind: "storage", outcome: "unchanged" },
+        });
+      }
+    },
+  );
+
   it("publishes exactly one authority for simultaneous acquisitions", async () => {
     const { ledger } = await setup();
     const [left, right] = await Promise.all([

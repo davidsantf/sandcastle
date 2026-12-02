@@ -19,5 +19,27 @@ jobs:
         with:
           node-version: 22
       - run: npm ci
+      - name: Inspect Windows fixture privacy prerequisites
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $probe = Join-Path $env:TEMP ("sandcastle-privacy-probe-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $probe | Out-Null
+          try {
+            $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $acl = [System.IO.Directory]::GetAccessControl($probe)
+            $allowed = @($me, 'S-1-5-18', 'S-1-5-32-544')
+            $broad = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object {
+              $_.AccessControlType -eq 'Allow' -and ($_.PropagationFlags -band 2) -eq 0 -and $allowed -notcontains $_.IdentityReference.Value
+            })
+            [pscustomobject]@{
+              OwnerIsCurrentUser = ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -eq $me)
+              BroadAllowRuleCount = $broad.Count
+              PowerShellVersion = $PSVersionTable.PSVersion.ToString()
+            } | ConvertTo-Json
+          } finally {
+            Remove-Item -LiteralPath $probe
+          }
       # pretest builds compiled entries and templates once before the full suite.
-      - run: npm test
+      - run: npm test -- --maxWorkers=1
