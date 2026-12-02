@@ -371,18 +371,6 @@ required by ADR-0025, and core deliberately does not fall back to shell or CLI
 ACL tools. Stored Windows and UNC _worktree reference strings_ remain valid
 opaque metadata; that does not imply Windows ledger-storage support.
 
-The Windows CI validation launcher (`scripts/validation/Invoke-WindowsValidation.ps1`)
-is separate from that production storage boundary. It requires an already-enabled
-launch privilege, independently duplicates the current token, changes only the
-duplicate's default owner to its existing user, and verifies unchanged user,
-groups, privileges, and security settings. A suspended validation child is
-contained in a job before execution; cleanup waits for all owned descendants.
-Missing rights or failed ownership checks stop validation without elevation,
-account changes, ACL repair, or production guard overrides. Its `targeted` mode
-checks the real control-channel guards before `full` runs typecheck and the
-ordinary build/test pipeline. This is test infrastructure, not permission to
-change a host's security configuration or a production Windows ledger guarantee.
-
 Claim tokens are capabilities: retain them only in the coordinator that owns
 the claim, do not log them, and reuse the original token plus operation ID when
 retrying an ambiguous acquisition. Sandcastle persists only a SHA-256 verifier;

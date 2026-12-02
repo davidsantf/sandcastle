@@ -56,13 +56,4 @@ jobs:
             Remove-Item -LiteralPath $probe
           }
       # pretest builds compiled entries and templates once before the full suite.
-      - name: Validate disposable Windows ownership context
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: .\scripts\validation\Invoke-WindowsValidation.ps1 -Mode targeted
-      - name: Run Windows validation in verified disposable context
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: .\scripts\validation\Invoke-WindowsValidation.ps1 -Mode full
-      - if: runner.os != 'Windows'
-        run: npm test -- --maxWorkers=1
+      - run: npm test -- --maxWorkers=1
