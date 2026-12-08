@@ -19,6 +19,7 @@ import type {
 } from "./DevSquadAdoWorkflowLedger.js";
 import {
   LedgerDirectoryLimitFailure,
+  LedgerFileMissingFailure,
   LedgerPlatformFailure,
   systemLedgerPlatform,
 } from "./DevSquadAdoWorkflowLedgerPlatform.js";
@@ -497,6 +498,7 @@ const loadRecordDirectory = async (
   context: LedgerContext,
   recordKey: string,
   expectedWorkItemId?: string,
+  supersededRevision?: number,
 ): Promise<LoadedRecord> => {
   await ensureLedgerPaths(context);
   if (!recordDirectoryPattern.test(recordKey)) {
@@ -560,38 +562,62 @@ const loadRecordDirectory = async (
       artifact: entryArtifact,
     });
   }
+  if (committed.length === 0 && supersededRevision !== undefined)
+    throw new LedgerFileMissingFailure(directoryArtifact);
   if (committed.length === 0)
     throw new DomainFailure({ kind: "record-not-found" });
   committed.sort((left, right) => left.revision - right.revision);
   const highest = committed.at(-1)!;
   const artifact = directoryArtifact;
-  const final = await context.runtime.platform.readRegularFile(
-    join(directory, highest.name),
-    artifact,
-    MAX_GENERATION_BYTES,
-    2,
-  );
-  await verifyRecognizedPublicationLink(
-    context.runtime.platform,
-    join(directory, highest.name),
-    artifact,
-    MAX_GENERATION_BYTES,
-    final,
-    directory,
-    candidates,
-    () => directoryArtifact,
-    async () =>
-      (
-        await context.runtime.platform.listDirectory(
-          directory,
-          directoryArtifact,
-          MAX_RECORD_DIRECTORY_ENTRIES,
+  if (
+    supersededRevision !== undefined &&
+    highest.revision <= supersededRevision
+  )
+    throw new LedgerFileMissingFailure(artifact);
+  let final: Awaited<ReturnType<LedgerPlatformService["readRegularFile"]>>;
+  try {
+    final = await context.runtime.platform.readRegularFile(
+      join(directory, highest.name),
+      artifact,
+      MAX_GENERATION_BYTES,
+      2,
+    );
+    await verifyRecognizedPublicationLink(
+      context.runtime.platform,
+      join(directory, highest.name),
+      artifact,
+      MAX_GENERATION_BYTES,
+      final,
+      directory,
+      candidates,
+      () => directoryArtifact,
+      async () =>
+        (
+          await context.runtime.platform.listDirectory(
+            directory,
+            directoryArtifact,
+            MAX_RECORD_DIRECTORY_ENTRIES,
+          )
         )
-      )
-        .map((entry) => entry.name)
-        .filter((name) => candidatePattern.test(name))
-        .sort((left, right) => left.localeCompare(right)),
-  );
+          .map((entry) => entry.name)
+          .filter((name) => candidatePattern.test(name))
+          .sort((left, right) => left.localeCompare(right)),
+    );
+  } catch (error) {
+    if (
+      !(error instanceof LedgerFileMissingFailure) ||
+      supersededRevision !== undefined
+    )
+      throw error;
+    // Publication removes superseded generations. Re-enumerate once, accepting
+    // only a newer generation through the same identity and integrity checks.
+    return loadRecordDirectory(
+      context,
+      recordKey,
+      expectedWorkItemId,
+      highest.revision,
+    );
+  }
   const workItemId =
     expectedWorkItemId ?? peekWorkItemId(final.bytes, recordKey, artifact);
   if (workItemStorageKey(workItemId) !== recordKey)

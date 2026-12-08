@@ -1106,7 +1106,9 @@ sandcastle orchestrate workspace startup --database C:\work\orchestration.sqlite
 `restart` is a new attached service process: it first authenticates and drains the
 previous same-host owner, then starts. It does not kill a noncooperative worker.
 The default control directory is `.<workspace-id>-control` beside the database;
-it must be private to the current user. Control descriptors contain a secret:
+it must be private to the current user. Missing Windows control paths are created
+with current-user ownership and a protected user-only DACL; existing unsafe
+paths are rejected, not repaired. Control descriptors contain a secret:
 do not print, share or commit them. Startup returns OS-specific artifact content
 only; it does not write or register startup.
 

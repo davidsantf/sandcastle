@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
 import {
   mkdtempSync,
   readFileSync,
@@ -9,6 +10,11 @@ import {
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import {
+  createControlDirectory,
+  writeNewControlFile,
+} from "./LocalOrchestrationControlFiles.js";
+import { orchestrationServiceDigest } from "./OrchestrationOperations.js";
 import {
   startLocalOrchestrationControlChannel,
   sendLocalOrchestrationControl,
@@ -38,10 +44,148 @@ afterEach(async () => {
 const folder = () => {
   const directory = mkdtempSync(path.join(os.tmpdir(), "sandcastle-control-"));
   folders.push(directory);
-  return directory;
+  const controls = path.join(directory, "controls");
+  createControlDirectory(controls);
+  return controls;
 };
 
+function windowsScript(filename: string, script: string): string {
+  return execFileSync(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `$ErrorActionPreference='Stop'; ${script}`,
+    ],
+    {
+      env: { ...process.env, CONTROL_TEST_PATH: filename },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
+    },
+  ).trim();
+}
+
+function windowsSecurity(filename: string): {
+  descriptor: string;
+  ownerIsUser: boolean;
+  protected: boolean;
+  onlyUserAllow: boolean;
+} {
+  return JSON.parse(
+    windowsScript(
+      filename,
+      [
+        "$identity=[System.Security.Principal.WindowsIdentity]::GetCurrent()",
+        "try {",
+        "$acl=if([System.IO.Directory]::Exists($env:CONTROL_TEST_PATH)){[System.IO.Directory]::GetAccessControl($env:CONTROL_TEST_PATH)}else{[System.IO.File]::GetAccessControl($env:CONTROL_TEST_PATH)}",
+        "$rules=@($acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq 'Allow' })",
+        "[pscustomobject]@{",
+        "descriptor=$acl.GetSecurityDescriptorSddlForm('Owner,Group,Access');",
+        "ownerIsUser=($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -eq $identity.User.Value);",
+        "protected=$acl.AreAccessRulesProtected;",
+        "onlyUserAllow=($rules.Count -eq 1 -and $rules[0].IdentityReference.Value -eq $identity.User.Value)",
+        "} | ConvertTo-Json -Compress",
+        "} finally { $identity.Dispose() }",
+      ].join("\n"),
+    ),
+  );
+}
+
 describe("private authenticated local controls", () => {
+  it.runIf(process.platform === "win32")(
+    "creates private current-user-owned controls without changing the existing parent",
+    async () => {
+      const parent = folder();
+      const before = windowsSecurity(parent).descriptor;
+      const directory = path.join(parent, "new controls");
+      const configuration = localServiceConfiguration();
+      const handle = await startLocalOrchestrationService({
+        configuration,
+        store: memoryServiceStore(),
+        tick: async () => undefined,
+      });
+      handles.push(handle);
+      const options = { directory, workspaceId: configuration.id };
+      channels.push(
+        await startLocalOrchestrationControlChannel(handle, options),
+      );
+      const descriptor = path.join(
+        directory,
+        `${orchestrationServiceDigest(options.workspaceId)}.control.json`,
+      );
+      for (const filename of [directory, descriptor]) {
+        const observed = windowsSecurity(filename);
+        expect(observed.ownerIsUser).toBe(true);
+        expect(observed.protected).toBe(true);
+        expect(observed.onlyUserAllow).toBe(true);
+      }
+      expect(windowsSecurity(parent).descriptor === before).toBe(true);
+      const content = readFileSync(descriptor, "utf8");
+      expect(() =>
+        writeNewControlFile(descriptor, "must not overwrite"),
+      ).toThrow("creation-failed");
+      expect(readFileSync(descriptor, "utf8") === content).toBe(true);
+      expect(
+        (await sendLocalOrchestrationControl(options, { action: "status" }))
+          .ownerId,
+      ).toBe(handle.status().ownerId);
+    },
+    30_000,
+  );
+
+  it
+    .runIf(process.platform === "win32")
+    .each(["directory", "descriptor"] as const)(
+    "rejects an existing broad Windows %s without repairing its security",
+    async (kind) => {
+      const root = folder();
+      const directory = kind === "directory" ? path.join(root, "broad") : root;
+      const configuration = localServiceConfiguration();
+      const filename =
+        kind === "directory"
+          ? directory
+          : path.join(
+              directory,
+              `${orchestrationServiceDigest(configuration.id)}.control.json`,
+            );
+      // Deliberately unsafe disposable fixture, initialized at creation only.
+      windowsScript(
+        filename,
+        [
+          "$identity=[System.Security.Principal.WindowsIdentity]::GetCurrent()",
+          "try {",
+          `$security=New-Object System.Security.AccessControl.${kind === "directory" ? "DirectorySecurity" : "FileSecurity"}`,
+          "$security.SetOwner($identity.User)",
+          "$security.SetAccessRuleProtection($true,$false)",
+          "$security.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($identity.User,'FullControl','Allow')))",
+          "$everyone=New-Object System.Security.Principal.SecurityIdentifier('S-1-1-0')",
+          "$security.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($everyone,'Read','Allow')))",
+          kind === "directory"
+            ? "[System.IO.Directory]::CreateDirectory($env:CONTROL_TEST_PATH,$security) | Out-Null"
+            : "$stream=New-Object System.IO.FileStream($env:CONTROL_TEST_PATH,[System.IO.FileMode]::CreateNew,[System.Security.AccessControl.FileSystemRights]::Write,[System.IO.FileShare]::None,4096,[System.IO.FileOptions]::None,$security); $stream.Dispose()",
+          "} finally { $identity.Dispose() }",
+        ].join("; "),
+      );
+      const before = windowsSecurity(filename).descriptor;
+      const handle = await startLocalOrchestrationService({
+        configuration,
+        store: memoryServiceStore(),
+        tick: async () => undefined,
+      });
+      handles.push(handle);
+      await expect(
+        startLocalOrchestrationControlChannel(handle, {
+          directory,
+          workspaceId: configuration.id,
+        }),
+      ).rejects.toThrow("control-path-privacy-unverified");
+      expect(windowsSecurity(filename).descriptor === before).toBe(true);
+    },
+    30_000,
+  );
+
   it("uses the real OS channel for status, pause, narrow focus, resume, and stop", async () => {
     const configuration = localServiceConfiguration();
     const options = { directory: folder(), workspaceId: configuration.id };

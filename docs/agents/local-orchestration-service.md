@@ -184,7 +184,11 @@ Requests are bounded to 64 KiB, 16 connections, and five-second idle timeouts.
 The descriptor directory must be canonical, owned by the current user, and
 private. POSIX requires owner-only permissions; Windows read-only .NET ACL
 inspection permits the current user, SYSTEM, and Administrators and rejects other
-allow grants. No ACL is changed. Privileged administrators are outside the
+allow grants. New Windows control directories and exclusive descriptor files
+are created with an explicit current-user owner and protected, user-only DACL
+using .NET creation-time security descriptors. Existing objects' ownership and
+ACLs are never repaired or changed; verification still rejects unsafe paths.
+This does not change process tokens, privileges, or accounts. Privileged administrators are outside the
 same-machine user isolation boundary. If privacy cannot be verified, select an
 already-private user-owned directory or fix permissions explicitly outside the
 service. Do not turn verification off. Channel `close()` drains admitted control

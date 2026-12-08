@@ -6,7 +6,6 @@ import {
   renameSync,
   rmSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -25,6 +24,10 @@ import {
   memoryServiceStore,
 } from "./LocalOrchestrationServiceTestSupport.js";
 import { orchestrationServiceDigest } from "./OrchestrationOperations.js";
+import {
+  createControlDirectory,
+  writeNewControlFile,
+} from "./LocalOrchestrationControlFiles.js";
 
 const hooks = vi.hoisted(() => ({
   afterStat: undefined as ((filename: string) => void) | undefined,
@@ -64,8 +67,10 @@ afterEach(async () => {
 
 async function fixture() {
   const configuration = localServiceConfiguration();
-  const directory = mkdtempSync(path.join(os.tmpdir(), "control-race-"));
-  folders.push(directory);
+  const root = mkdtempSync(path.join(os.tmpdir(), "control-race-"));
+  folders.push(root);
+  const directory = path.join(root, "controls");
+  createControlDirectory(directory);
   const options = { directory, workspaceId: configuration.id };
   const descriptor = path.join(
     directory,
@@ -96,10 +101,7 @@ function onceAt(
 function replaceDescriptor(descriptor: string) {
   const replacement = { ownerId: randomUUID(), endpoint: "successor" };
   const temporary = `${descriptor}.replacement`;
-  writeFileSync(temporary, JSON.stringify(replacement), {
-    flag: "wx",
-    mode: 0o600,
-  });
+  writeNewControlFile(temporary, JSON.stringify(replacement));
   renameSync(temporary, descriptor);
   return replacement;
 }
@@ -107,7 +109,7 @@ function replaceDescriptor(descriptor: string) {
 describe("control descriptor lifecycle races", () => {
   it("starts when the old descriptor disappears between stat and privacy inspection", async () => {
     const { handle, options, descriptor } = await fixture();
-    writeFileSync(descriptor, '{"ownerId":"old"}', { mode: 0o600 });
+    writeNewControlFile(descriptor, '{"ownerId":"old"}');
     onceAt("afterStat", descriptor, () => unlinkSync(descriptor));
     channels.push(await startLocalOrchestrationControlChannel(handle, options));
     expect(
@@ -120,7 +122,7 @@ describe("control descriptor lifecycle races", () => {
     "does not suppress privacy failure when a descriptor remains (replacement=%s)",
     async (replace) => {
       const { handle, options, descriptor } = await fixture();
-      writeFileSync(descriptor, '{"ownerId":"old"}', { mode: 0o600 });
+      writeNewControlFile(descriptor, '{"ownerId":"old"}');
       onceAt("afterStat", descriptor, () => {
         if (replace) replaceDescriptor(descriptor);
         throw new Error("control-path-privacy-unverified");
