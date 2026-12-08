@@ -625,7 +625,11 @@ describe("DevSquadAdoWorkflowLedger production durability", () => {
       expect(acquired.ok).toBe(true);
       if (!acquired.ok) return;
 
-      const authority = acquired.value.outcome.authority;
+      const authority = {
+        ownerId: acquired.value.outcome.authority.ownerId,
+        claimToken,
+        fencingValue: acquired.value.outcome.authority.fencingValue,
+      };
       const checkpointed = await opened.value.checkpoint({
         workItemId: "linux-production-e2e",
         operationId: "checkpoint-linux-production-e2e",
@@ -637,7 +641,10 @@ describe("DevSquadAdoWorkflowLedger production durability", () => {
         },
         patch: { status: "checkpointed" },
       });
-      expect(checkpointed.ok).toBe(true);
+      expect(
+        checkpointed.ok,
+        checkpointed.ok ? undefined : JSON.stringify(checkpointed.error),
+      ).toBe(true);
       if (!checkpointed.ok) return;
 
       const reopened = await openSystemDevSquadAdoWorkflowLedger({

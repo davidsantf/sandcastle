@@ -392,6 +392,8 @@ export async function recoverDevSquadAdoCommentFeedback(
         monotonicNow,
       }),
     );
+    if (selectedResult.reason === "deadline")
+      throw new CommentFeedbackFault("deadline");
     return {
       state: "delegated",
       reason: "delegated",

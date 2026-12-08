@@ -302,7 +302,26 @@ describe("host-owned native execution controls", () => {
       }),
     ).rejects.toThrow(/deadline|canceled/);
     const pid = Number(fs.readFileSync(childPid, "utf8"));
-    expect(() => process.kill(pid, 0)).toThrow();
+    // Killing the process group does not synchronously reap an orphaned child.
+    await expect
+      .poll(
+        () => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch (error) {
+            if (
+              error instanceof Error &&
+              "code" in error &&
+              error.code === "ESRCH"
+            )
+              return false;
+            throw error;
+          }
+        },
+        { timeout: 5000 },
+      )
+      .toBe(false);
     await handle.close();
   }, 15000);
   it("rejects unrepresentable root approvals before spawning", async () => {

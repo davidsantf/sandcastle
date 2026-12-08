@@ -227,6 +227,11 @@ test scope. Actual pass/fail/unknown evidence is journaled without automatic
 replay; passing local tests never substitutes for independent review or permits
 publication. See [local code validation](docs/agents/orchestration-workspace.md#trusted-local-code-validation).
 
+Local service controls create new Windows control directories and descriptors
+with explicit current-user ownership and private creation-time permissions.
+Existing unsafe paths still fail verification without ACL repair or token changes.
+See [private local controls](docs/agents/local-orchestration-service.md#private-control-channel).
+
 For bounded native local editing, configure the optional revision-bound
 `runtime.executionControls` **local-files** profile. It propagates credit and
 continuation limits, file-only tools, named MCP disables and a host process
@@ -387,6 +392,11 @@ have happened: retry the exact request with the same operation ID. Recovery
 fails closed, preserves corrupt evidence, and never promotes a temporary file
 or falls back from a corrupt highest generation. Use `inspectRecoveryErrors()`
 for a bounded, deterministic read-only scan.
+
+If concurrent publication removes an enumerated generation, a reader
+re-enumerates once and accepts only a strictly newer generation after the same
+identity, permission, and integrity checks. Unexplained deletion still fails
+closed; a corrupt latest generation never permits fallback to an older one.
 
 The ledger records structurally valid phase and status strings but defines no
 phase order, transition policy, terminal state, merge readiness, or resumability
@@ -2638,6 +2648,10 @@ verification, content normalization, and a fresh exact route grant. Command-like
 text, reactions, watcher notifications, and normalizer output are evidence only.
 The selected phase still requires all slice-16 policy, claim/fence/lease,
 design/target, execution, validation, and terminal receipt checks.
+
+Read-only feedback recovery shares one deadline across source and selected
+receipt verification. An expired selected recovery reports `blocked` /
+`deadline`, even if its delegated timer expires just before the outer timer.
 
 ### Comment feedback runbook
 
