@@ -1,5 +1,263 @@
 # @ai-hero/sandcastle
 
+## 0.13.0
+
+### Minor Changes
+
+- f371e01: Add revision-fenced atomic workspace configuration so investigation can advance to a scoped coding and review plan with matching trusted validation and fresh user approval, without resetting retained execution evidence.
+- 71403c7: Add a bounded single-source assigned-to-user OR exact opt-in selector for GitHub
+  and Azure DevOps, retaining one item/proposal identity across overlapping lanes.
+  Intersect optional exact ADO work-item types with native project/team-area scope
+  and recheck eligibility and type before planning or dispatch. Preserve legacy
+  selectors and all separate execution/publication approval gates.
+- df3225d: Add opt-in GitHub issue label stages with journaled plan/status/findings comments,
+  exact attributed user approval, and separate read-only DevSquad review/fix cycles.
+  Default to ten durable implementation/review iterations, preserving uncertainty,
+  scope, validation and independent-proof gates. Show effective cross-revision holds
+  and review findings in the local dashboard. Add evidence-backed reconciliation
+  for proven never-started Windows long-path planning failures.
+- 4f4ce27: Add opt-in bounded-local automatic investigation, specification, planning and
+  implementation using exact configured sources/templates and durable
+  revision-bound policy decisions, without fabricating human approval or bypassing
+  independent review, critical-change and publication gates. Refresh current
+  eligibility before effects and retain older uncertain/admitted execution holds.
+  Support explicit process-local loading of existing named DevSquad plugins with
+  pinned manifest/definition bindings and required native execution controls.
+- c519844: Run host-registered local checks on pinned implementation snapshots with
+  nonzero test receipts, durable no-repeat outcomes and independent review gates.
+  Add revision-bound request exclusions for bounded-local policies.
+- 86e1b43: Add an opt-in installed-worker post-publication loop sharing the original issue iteration ledger: native observation, scoped planning/conflict and comment fixes, host validation, separate native review, ordinary same-PR updates, attributed replies and acknowledgment/reobservation. Preserve native feedback tokens, uncertain-effect recovery and single-owner cursors without authorizing PR merge or treating publication as final proof.
+
+  Preserve Windows long-path and merge identity prerequisites, capture complete native actionable-thread batches, and support one proof-bound stopped-service recovery when host preparation demonstrably failed before any fix admission, without replaying the completed plan or resetting accounting.
+
+  Give separate reviewers exact scoped Git provenance and the current fix receipt. Separate native admitted-phase settlement from pause admission fencing, retaining owner/configuration/phase guards and stop/deadline cancellation without changing ordinary operation cancellation.
+
+  Support explicit stopped-service quarantine of an exactly bound interrupted read-only plan under uncapped policy, retaining unknown billing and a nonreplay tombstone across partial writes. A new counted operation can reuse a previously accepted candidate while rerunning acceptance and separate review; capped or mutable work cannot use this recovery.
+
+- 79fcbec: Add a bounded host-selected DevSquad/ADO phase runner with fenced reservations,
+  explicit runtime authorization, Sandcastle execution, validation, and read-only
+  recovery.
+- a217f4a: Add explicit fenced operator recovery for failed read-only discovery without clearing cursors or failure evidence or increasing automatic retry limits. Correct Windows Azure CLI launcher selection when an extensionless shell script precedes the supported MSI launcher.
+- 1731773: Add injectable deterministic engineering-signal and cross-project compatibility factories, host-approved GitHub/ADO publication with uncertain-write recovery, executed negative-control and measured quality gates, and read-only release correlation. External effects remain preview-default; production persistence and provider execution require trusted host integration.
+- 496daf5: Add host-side staged review policy and scoped instruction and TypeScript dependency
+  governance evaluators. Critical human approval and canonical reviewer-family checks
+  remain host-owned; scheduler and public export integration are separate.
+- 81e18bf: Add revisioned cumulative per-issue AI-credit accounting and ten-cycle lifecycle
+  limits for native orchestration. Require verified account allowance, explicit
+  soft-cap acceptance, complete session billing and exact historical accounting;
+  preserve causal credit-limit diagnostics and block unknown usage without replay.
+  Review fixes get an in-scope repair plan instead of resetting issue budgets.
+  The read-only dashboard exposes sanitized retained phase failure diagnostics
+  without changing unknown execution outcomes or releasing their holds.
+  It distinguishes cumulative issue spending/cycles from a single review run,
+  withholding available balances when history, billing or policy binding is unknown.
+- f544863: Allow the configured GitHub approver to approve the current published plan with
+  an exact new, unedited `plan approved` comment. Bind provider timestamps and comment
+  identity to the existing revision-bound approval audit, reject stale/replayed
+  approval, and synchronize exclusive workflow stages without widening scope,
+  granting write authority or enabling Azure DevOps Observe execution.
+- 05cee5e: Add explicit revisioned cycle-only issue control with credit enforcement disabled.
+  Preserve cumulative usage, audited historical cycles, exclusive reservations and
+  unknown-outcome holds without requiring an allowance or inventing a financial
+  ceiling. Session credit limits are optional; configured limits remain enforced.
+  Provide stopped-service, issue-bound historical-cycle baseline maintenance that
+  preserves original history and requires exact revision/evidence, with no reset of
+  new cycles or other issues.
+- 479daa9: Add an offline immutable design approval gate with host-injected publication,
+  receipt verification, complete immutable decision-prefix evidence and event-specific
+  human authorization. Reserve one durable publication attempt per occurrence;
+  uncertainty, replay and restart never grant a retry, accepting permanent publication
+  loss. Bind approval or changes requested to one immutable design, preserve exact
+  ledger capability/CAS boundaries, and return independent descriptive current-target
+  verification without execution authority. Include bounded cancellation/deadline
+  handling, minimized recovery outcomes, public typed APIs and an uncertainty runbook.
+  No live tracker transport, phase runner, ledger schema change or production Windows
+  durability support is introduced.
+- 98722a5: Add a bounded offline DevSquad/ADO workflow watch pass that turns injected read-only observations into durably checkpointed intake signals. Candidate ordering is deterministic; checkpoint operation identifiers are scoped to the cursor advance they publish so a retry replays instead of duplicating, while claim-lifecycle identifiers are scoped to a random per-acquisition epoch so the same `passId` always stays retryable and capability tokens stay independently random. An observation invalidated between its record read and its claim is abandoned rather than written, so a cursor never moves backwards. Injected ledger faults resolve as typed, redacted candidate failures with truthful cleanup evidence. Delivery is at-most-once and may lose signals after durable unacknowledged writes or host crashes. Budgets cover poll count, poll-start elapsed time, per-observation timeouts, and cooperative cancellation; ledger recovery categories stay fail-closed and every result projection is token-free.
+
+  Add explicit host-injected discovery while preserving supplied-mode inference and runtime shapes. Evaluate complete exact matching over bounded normalized facts and resolved teams; pause excluded/missing-fact items without effects and resume from durable anchors, failing closed on explicit retention loss. Admit authorized missing records without comments or claims only after fresh acknowledged initialization; replay reconciles acceptance without redelivery and uncertainty or crashes can permanently lose admission intake. Traverse bounded stable pages at most once per poll, with invocation-local continuation, truthful terminal-versus-retry accounting, acknowledgement-preserving cancellation and no eventual tail-progress guarantee from prefix rescans. Publish typed offline examples, documented inclusive defaults/byte ceilings and host responsibilities, minimized policy-versioned evidence, and guardians for all watcher production modules. No live transport, lifecycle authority, durable continuation, outbox or ledger schema change is added; liveness still requires cooperating, settling dependencies.
+
+  Fix discovery admission routing to require initial validated missing-read evidence, preserving existing-record checkpoint failures and failed or indeterminate claim cleanup.
+
+  Contain executable signal-listener failures in both modes without losing earlier acknowledgements or bypassing retained claim finalization.
+
+  Snapshot supplied-mode clock timestamps so mutable caller Dates cannot bypass elapsed poll-start limits or rewrite pass metadata.
+
+  Restore the approved minimized discovery validation summary by keeping prepared policy and authorization context private, without changing supplied validation types or adding preflight effects. These are bugfixes within the unreleased discovery feature; its existing minor release entry is retained.
+
+- cd9a5a8: Add a typed DevSquad Sandcastle execution adapter API for running one selected implementation task through fakeable Sandcastle execution and validation seams, including structured status, validation, commit, log, session, and failure result types.
+- 3562d38: Add a durable DevSquad multi-project orchestration host, transactional SQLite
+  reservations and recovery, dependency/contract scheduling, normalized read-only
+  GitHub/ADO evidence adapters, Sandcastle worker integration, a CLI entrypoint,
+  and an offline multi-project demonstration.
+
+  Add fenced same-database host record CAS and append-only evidence, transactional
+  schema upgrades, and atomic catalog generations that preserve original config
+  and running intents while scheduling appended tasks after restart.
+
+  Add explicit installed DevSquad phase routing through Copilot CLI named agents,
+  host-bound capability authorization and execution attestation, without generic
+  fallback. Allow independent and qualified cross-project contract review contexts.
+
+  Compose fenced Cowork critic/review history and governance with the same-DB
+  factory, deterministic signal intake, verified downstream compatibility tasks,
+  independent issue-to-PR registration, measured-loop and read-only release hooks.
+  Export native GitHub/ADO item JSON mapping and a runnable `--cowork-demo` fixture.
+  Declare the TypeScript compiler required by component dependency gates as a
+  runtime dependency, preserving native ESM/CJS interoperability and public types.
+
+- 26aa015: Bind initial native reviews, including after repair, to captured host request, run identity, revision, scopes and validation evidence. Reject contradictory supplied metadata before review reservation while preserving minimal validation, legacy nonreplay and independent publication gates.
+- 26aa015: Bind post-PR native reviews to captured host request, revision, scope, validation and full merge provenance evidence. Reject missing or contradictory evidence before dispatch without changing review or publication authority.
+- 8c03291: Add an offline, provenance-bound DevSquad ADO comment feedback coordinator that
+  delegates explicitly authorized phase re-entry to the existing phase runner.
+- 03ee91e: Link native GitHub discovery and workflow requests to a configured allowed
+  account. Verify its existing named credential before repository operations,
+  reject identity mismatches and access failures without account fallback, and
+  update source authentication through a revision-fenced CLI command.
+- 1e777e0: Add a current-user polling service with journal-fenced manual/service ownership,
+  immutable focus and exact action authorization, durable at-most-once operation
+  admission, conservative interrupted-effect accounting, cooperative shutdown,
+  authenticated local controls, and preview-only login-startup artifacts.
+- f369498: Add opt-in native GitHub/ADO discovery and durable, revision-bound proposal intake
+  with fenced workspace storage, explicit focus authorization, review actions,
+  priority-ordered replay-safe intake budgets, independently verified ADO iteration,
+  team-area and saved-query scope mappings, and fail-closed installed DevSquad setup
+  controls.
+- 9ff6e8e: Add an offline repository-local DevSquad/ADO workflow ledger with durable checkpoints, idempotent fenced claims, strict recovery, and token-free public projections.
+- ce16380: Support explicit identity-bound Azure CLI Bearer authentication for native ADO workspace discovery, with expiry-aware in-memory refresh and redacted fail-closed errors. Preserve the existing PAT default and all scope and operation gates.
+- 9fa9c0f: Add offline human-authorized workflow controls, bounded status and audit
+  projections, and explicit uncertain phase adjudication.
+- 1a38b2c: Connect embedded native workspace lifecycles to gated host-owned branch and linked-PR publication before remote verification. Require explicit scoped permission, identity-bound account, target/draft policy, current validation, separate review and independent host proof; preserve durable no-replay publication and final completion gates.
+
+  Include a real GitHub/ADO publisher in the stock workspace host, using installed Git and existing identity-bound GitHub/Azure CLI credentials, with independently verified remote branch/PR/source linkage and a durable fence before each write. Keep missing independent execution/critic proof separate from publisher availability; neither policy configuration nor plan approval grants publication permission.
+
+  Add a disabled-by-default, per-source revisioned trusted-local publication-only option. After fresh human approval, actual host acceptance and separate clean review, the stock CLI can register the linked PR without an injected lifecycle host, then explicitly hold for independent phase/final proof and remote checks. Preserve the unchanged strict default, record readiness separately from independent policy, and never label local evidence backend-attested or publication finished.
+
+- 1205e7f: Add a loopback-only read-only orchestration activity dashboard with canonical journal inspection, scoped proposal history, native phase evidence, local validation and stale/offline states.
+- 90746a7: Add evidence-bound retention of a closed credit-stopped implementation's scoped edits and fresh-plan continuation from its pinned local commit. Preserve unknown execution history, require fresh human approval without broadening identity or tool/file scope, and retain cumulative spending and independent-completion gates.
+- 3c650f0: Add an injected, allowlisted, bounded host-side Azure DevOps MCP control-plane
+  adapter with separate read-only and write-capable surfaces.
+- 052dfdc: Add opt-in Windows current-user sign-in startup for the read-only dashboard,
+  with a standalone user-local runtime, least-privilege registration, persistent
+  logs, singleton ownership and bounded crash recovery. Agent execution services
+  are not started or reconfigured.
+- f544863: Add opt-in current-user Windows sign-in tasks for canonical orchestration workers
+  with standalone runtimes, private logs, exclusive ownership, bounded crash
+  recovery and intentional-stop controls. Preserve existing workspace modes,
+  approval gates and unknown-outcome reservations.
+
+  Add a dashboard-owned worker watchdog with persistent bounded restart counts,
+  canonical dead-owner fences, backoff and intentional-stop/disable controls.
+
+- 940a41d: Add typed Azure DevOps team orchestration foundations, including a host-side control-plane factory seam for fake and injected adapters, a deterministic one-work-item demo helper flow, a PR publishing helper, bounded CI/review feedback-loop plumbing, and a bounded ADO agent-team runner over typed local-execution and control-plane seams. Add an `azure-devops` init issue-tracker template that uses Azure CLI plus the Azure DevOps extension for CLI-only list, view, and close commands with sandbox install and environment scaffolding.
+- cbc03dd: Add versioned user-local orchestration workspace configuration, repository and
+  contract-route registration, guarded same-database state, CLI onboarding,
+  attached service/control commands and revision-bound local proposal review.
+  Expose native discovery and explicit configuration/capability readiness through
+  the public host path; block unavailable execution before effect reservation.
+  Allow project discovery without an unrelated pre-existing pull request while
+  retaining host-owned change-request registration and fail-closed verification.
+  Add opt-in trusted-local proposal execution with atomic, fenced host launch
+  provenance and explicit no-sandbox warnings, without claiming backend attestation
+  or weakening independent review and publication gates.
+  Register approved, revision/source/configuration-bound native implementation
+  through public run/service commands using the existing fenced core lifecycle.
+  Retain atomic admission, recoverable pre-invocation checkpoints, uncertain
+  invocations and unresolved file-scope holds without granting publication or
+  fabricating independent review and acceptance evidence.
+  Add opt-in revision-bound native local-file execution controls with soft CLI
+  credit/continuation bounds, scoped tool approvals, configured/builtin MCP
+  disables and shell-free hard process deadlines/tree cancellation. Reject
+  unsupported controls instead of falling back to an uncontrolled launch.
+  Allow the host to record exact scoped local model edits without granting
+  publication or claiming independent acceptance, review or sandbox isolation.
+
+### Patch Changes
+
+- eb626ba: Pipe Copilot print-mode prompts over stdin without truncation, shell interpolation
+  or temporary prompt files. Preserve execution controls and report pipe failures
+  explicitly. Support narrowly verified settlement of bound Windows PLAN launches
+  that failed before process creation with ENAMETOOLONG, retaining the original
+  unknown journal and requiring separately revisioned planning and fresh approval.
+- e1a9cf9: Route known failing host acceptance through bounded scoped repair before separate
+  read-only review. Retain actionable failure diagnostics, report the repaired
+  revision's validation, and recover exactly evidenced completed local phases
+  without replaying implementation or bypassing independent proof/publication gates.
+  Persist an explicit unknown hold if post-assessment revision verification is
+  interrupted, rather than leaving a stale running state.
+  Recover an expired repair only with fenced proof that it was never admitted,
+  preserving its completed plan and expired reservation in a one-time bounded
+  execution-window audit. Keep admitted/ambiguous work non-replayable.
+- e77ed38: Re-enumerate ledger generations once when concurrent publication removes the
+  generation selected by a reader. Require a strictly newer, fully validated
+  generation and retain failure on unexplained deletion or unsafe storage.
+- 998db98: Allow complete multi-phase orchestration plans up to62,000 characters before the binding marker to publish without truncation, while retaining pre-write size and secret checks, exact plan approval binding, and headroom below GitHub's issue-comment limit.
+- 97b411e: Report an expired selected feedback recovery consistently as blocked by its
+  shared deadline, regardless of which nested timer settles first.
+- 38443f2: Persist bounded, redacted local-service failure causes in the canonical journal.
+  Retain the latest cause across restart, expose offline failure evidence and useful
+  CLI diagnostics, and report unacknowledged failure persistence explicitly.
+  Accept exact grants for currently inactive projects without authorizing effects
+  outside the active focus.
+  Handle disappearing old control descriptors during restart without suppressing
+  privacy failures or deleting a successor owner's descriptor.
+- f544863: Remove previous orchestration stage labels, including ready, on verified GitHub
+  workflow transitions while preserving unrelated labels. Retain journal-backed
+  label-only admission without weakening fresh scope, approval, write-authority or
+  uncertain-effect guards.
+  Preserve verified legacy published-plan bindings through stage-only revision
+  churn without replanning, granting approval or replaying uncertain effects.
+- fdaf8f5: Add an explicit publication-only handoff for a retained, accepted implementation
+  with clean separate review when a newly authorized configuration enables PR
+  publication. Preserve original evidence and accounting, rerun host acceptance,
+  fence current source/account/head authority, and never replay uncertain effects
+  or imply independent backend attestation or final completion.
+- 2303113: Omit absent proposal diagnostics from native workspace pass summaries so
+  successful Observe discovery can persist through the strict SQLite JSON journal.
+- 9b98f51: Fix native filesystem identity checks for safe worktree reuse and pruning,
+  portable recursive copying on Windows, and POSIX sandbox destination paths,
+  including parent git directory alias mount remapping. Package CLI templates
+  with a portable Node filesystem build step so `init` can scaffold from the
+  compiled distribution without Unix `rm` or `cp` commands. Production Windows
+  ledger-storage support remains unchanged.
+- 850a5f4: Preserve configured native session credit ceilings instead of replacing them
+  with the entire remaining issue allowance. Retain the exact selected session
+  ceiling in cumulative reservations and identify unsupported hard metered caps
+  as a runtime-enforcement limitation rather than a missing user approval.
+- a5e8a46: Create new Windows local-control directories and descriptor files with explicit
+  current-user ownership and a protected user-only DACL. Preserve strict
+  verification and reject existing unsafe paths without repairing their
+  permissions or changing process tokens, privileges, or accounts.
+- 8d24a56: Connect freshly approved retained partial implementations to proof-bound native
+  scope/concurrency admission without reopening their unknown invocation or
+  releasing unrelated reservations. Preserve durable pending lifecycle results by
+  omitting absent diagnostic fields.
+- 8a4b1cb: Add narrowly verified reconciliation for planning invocations that terminate
+  before model execution because Microsoft 365 catalog authentication is unavailable.
+  Require bound original host and completed CLI diagnostics, a stopped owner and
+  original process, and unchanged task branch/worktree evidence. Preserve unknown
+  launches and approval gates; never automatically replay an uncertain invocation.
+  Show the verified settlement diagnostic in the dashboard while retaining distinct
+  hub synchronization evidence and execution holds.
+
+  Admit the Windows extended-path alias of the existing controlled worktree so
+  long, already-scoped file reads do not request unattended outside-path approval.
+  Retain literal file grants; do not add another directory or allow-all access.
+
+- 5391a54: Request Azure DevOps tokens using the verified tenant without the mutually exclusive subscription selector. Distinguish redacted CLI invocation and network errors from interactive reauthentication failures.
+- ad280d5: Check both rename sources and destinations when verifying orchestration file
+  scopes and recording local edits, so Git rename detection cannot hide an
+  out-of-scope source deletion.
+- d5aecf0: Fix the offline workflow watcher's runtime ledger validation, bounded unique observation windows, and cooperative cancellation. Report mandatory claim-cleanup evidence and independent cleanup counts without retracting acknowledged cursor changes or intake signals. Preserve original replay revisions, fail closed on malformed acknowledgements, and document at-most-once delivery and host reconciliation.
+
+  Isolate adapter requests from validation and pending cursors, reject contradictory replay acknowledgements, sanitize observation accessor failures as invalid windows, and report cancellation even after the final acknowledged checkpoint or during cleanup.
+
+  Enforce array ceilings during indexed traversal despite accessor mutation, ignore custom iterators, sanitize signal/configuration getters before side effects while preserving live cancellation, and snapshot only public ledger response fields without touching unrelated payload getters.
+
+  Validate ambiguous checkpoint history with the same acknowledgement guard against the original submitted request. Reject contradictory accepted revisions and same-revision cursors, state, timestamps, or authority while preserving valid historical acceptance after later mutations and renewal-aware retries.
+
+- 27e09de: Fix checkpoint ID collisions when a work item switches pull requests and the same pass observes identical PR-local thread/comment IDs. Newly prepared checkpoints involving PR observation now include the observed PR destination, even for work-item-only cursor advances. Add a checkpoint-only namespace overload while preserving the legacy one-argument helper, no-PR and claim-lifecycle IDs, discovery initialization, and original-ID recovery. No ledger or receipt migration is required.
+
 ## 0.12.0
 
 ### Minor Changes
