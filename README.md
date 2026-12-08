@@ -227,6 +227,11 @@ test scope. Actual pass/fail/unknown evidence is journaled without automatic
 replay; passing local tests never substitutes for independent review or permits
 publication. See [local code validation](docs/agents/orchestration-workspace.md#trusted-local-code-validation).
 
+Local service controls create new Windows control directories and descriptors
+with explicit current-user ownership and private creation-time permissions.
+Existing unsafe paths still fail verification without ACL repair or token changes.
+See [private local controls](docs/agents/local-orchestration-service.md#private-control-channel).
+
 For bounded native local editing, configure the optional revision-bound
 `runtime.executionControls` **local-files** profile. It propagates credit and
 continuation limits, file-only tools, named MCP disables and a host process

@@ -8,12 +8,10 @@ import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   lstatSync,
-  mkdirSync,
   readFileSync,
   realpathSync,
   renameSync,
   unlinkSync,
-  writeFileSync,
   type Stats,
 } from "node:fs";
 import net from "node:net";
@@ -24,6 +22,10 @@ import type {
   LocalOrchestrationServiceStatus,
 } from "./LocalOrchestrationService.js";
 import { orchestrationServiceDigest } from "./OrchestrationOperations.js";
+import {
+  createControlDirectory,
+  writeNewControlFile,
+} from "./LocalOrchestrationControlFiles.js";
 
 export type LocalOrchestrationControlCommand =
   | { action: "status" | "pause" | "resume" | "stop" }
@@ -106,7 +108,7 @@ function isMissing(error: unknown): boolean {
 function controlFile(directory: string, workspaceId: string): string {
   if (!path.isAbsolute(directory) || directory.startsWith("\\\\"))
     throw new Error("control-directory-must-be-absolute-and-machine-local");
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  createControlDirectory(directory);
   if (
     realpathSync(directory).toLowerCase() !==
     path.resolve(directory).toLowerCase()
@@ -244,22 +246,20 @@ export async function startLocalOrchestrationControlChannel(
       resolve();
     });
   });
+  let temporaryCreated = false;
   try {
     if (process.platform !== "win32") chmodSync(endpoint, 0o600);
     privateControlFileIfPresent(descriptor);
-    writeFileSync(
+    writeNewControlFile(
       temporary,
       JSON.stringify({ endpoint, secret, ownerId: handle.status().ownerId }),
-      {
-        mode: 0o600,
-        flag: "wx",
-      },
     );
+    temporaryCreated = true;
     assertPrivate(temporary);
     renameSync(temporary, descriptor);
   } catch (error) {
     server.close();
-    if (lstatExists(temporary)) unlinkSync(temporary);
+    if (temporaryCreated && lstatExists(temporary)) unlinkSync(temporary);
     throw error;
   }
   return {

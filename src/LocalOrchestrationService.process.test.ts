@@ -38,6 +38,7 @@ function fixture() {
   folders.push(directory);
   const filename = path.join(directory, "orchestration.sqlite");
   const marker = path.join(directory, "fixture-effects.txt");
+  const controls = path.join(directory, "controls");
   const store = new OrchestrationWorkspaceStore(filename);
   stores.push(store);
   initializeWorkspace(store);
@@ -71,7 +72,7 @@ function fixture() {
           ),
         ),
         filename,
-        directory,
+        controls,
         marker,
         mode,
       ],
@@ -95,7 +96,7 @@ function fixture() {
     };
     return { child, ready, output: () => output, errors: () => errors };
   };
-  return { directory, filename, marker, store, configuration, start };
+  return { directory, controls, filename, marker, store, configuration, start };
 }
 
 describe("real subprocess ownership, controls, and restart", () => {
@@ -126,7 +127,7 @@ describe("real subprocess ownership, controls, and restart", () => {
       second.output().includes("pass-blocked"),
     );
     expect(readFileSync(f.marker, "utf8")).toBe("effect\n");
-    const control = { directory: f.directory, workspaceId: f.configuration.id };
+    const control = { directory: f.controls, workspaceId: f.configuration.id };
     expect(
       (await sendLocalOrchestrationControl(control, { action: "status" }))
         .operations.reserved,
@@ -152,7 +153,7 @@ describe("real subprocess ownership, controls, and restart", () => {
     expect(competing.errors()).toContain("service-already-owned");
     expect(existsSync(f.marker)).toBe(true);
     await sendLocalOrchestrationControl(
-      { directory: f.directory, workspaceId: f.configuration.id },
+      { directory: f.controls, workspaceId: f.configuration.id },
       { action: "stop" },
     );
     await waitForServiceCondition(() => first.child.exitCode !== null);
