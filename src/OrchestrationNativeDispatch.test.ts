@@ -23,6 +23,7 @@ import {
 import {
   runWorkspacePrFollowup,
   prFollowupKey,
+  prFollowupRecordSchema,
 } from "./OrchestrationPrFollowup.js";
 import { prWorkerKey, runWorkspacePrWorker } from "./OrchestrationPrWorker.js";
 import * as nativePublisher from "./OrchestrationNativePublisher.js";
@@ -69,9 +70,28 @@ const controlledHelp =
 let nativeHelp = controlledHelp;
 let failFixtureTargetFetch = false;
 
+function postPrVerdict(
+  request: OrchestrationWorkerRequest,
+  findings: string[] = [],
+  overrides: Record<string, unknown> = {},
+) {
+  const { evidenceBinding } = JSON.parse(request.artifacts.implement!);
+  const envelopeDigest = digest(evidenceBinding);
+  return {
+    schemaVersion: 1,
+    outcome: "assessed",
+    envelopeDigest,
+    coverage: "complete",
+    summary: "Injected complete scoped assessment, not live model evidence.",
+    findings: findings.map((text) => ({ text, envelopeDigest })),
+    refutations: [],
+    ...overrides,
+  };
+}
+
 /** Reconstruct the explicitly pre-binding inputs, not a self-referential hash. */
 function assertPostPrEvidence(request: OrchestrationWorkerRequest) {
-  const { evidenceBinding, ...implementation } = JSON.parse(
+  const { evidenceBinding, reviewContract, ...implementation } = JSON.parse(
     request.artifacts.implement!,
   );
   const artifacts = {
@@ -95,6 +115,11 @@ function assertPostPrEvidence(request: OrchestrationWorkerRequest) {
     validation: JSON.parse(request.artifacts.verify!),
     provenance: implementation.provenance,
   });
+  expect(reviewContract).toEqual({
+    schemaVersion: 1,
+    envelopeDigest: digest(evidenceBinding),
+  });
+  expect(request.task.brief).toContain("TYPED POST-PR REVIEW CONTRACT");
   expect(implementation).toHaveProperty("retainedImplementation");
   return { evidenceBinding, implementation };
 }
@@ -521,8 +546,9 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", { 
         commits: [],
         output: {
           kind: "completed",
-          artifact:
-            "Fixture separate read-only review of the exact source and actual checks.",
+          artifact: request.invocation.startsWith("pr-review-")
+            ? JSON.stringify(postPrVerdict(request))
+            : "Fixture separate read-only review of the exact source and actual checks.",
           contracts: {},
           findings:
             repair && request.stage === "review" && reviewed === 1
@@ -722,6 +748,23 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", { 
     "worker-preparation",
     "worker-preparation-admitted",
     "worker-pause",
+    "E2a typed post-PR verdict legacy-empty",
+    "E2a typed post-PR verdict truncated",
+    "E2a typed post-PR verdict duplicate",
+    "E2a typed post-PR verdict stale",
+    "E2a typed post-PR verdict not_assessed",
+    "E2a typed post-PR verdict execution_error",
+    "E2a typed post-PR verdict unknown",
+    "E2a typed post-PR verdict outer-failed",
+    "E2a typed post-PR verdict outer-unknown",
+    "E2a typed post-PR verdict interrupted",
+    "E2a typed post-PR verdict unknown-usage",
+    "E2a typed post-PR verdict reserved",
+    "E2a typed post-PR verdict findings",
+    "E2a typed post-PR verdict mismatch",
+    "E2a typed post-PR verdict amendment",
+    "E2a typed post-PR verdict retained",
+    "E2a typed post-PR verdict legacy-record",
   ] as const)(
     "admits actual published lifecycle feedback without a second cycle or ambiguous replay: %s (injected transport)",
     async (mode) => {
@@ -1017,7 +1060,11 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", { 
                   ...result,
                   output: {
                     kind: "completed",
-                    artifact: "Injected separate review finding.",
+                    artifact: JSON.stringify(
+                      postPrVerdict(request, [
+                        "Scoped off-by-one fixture regression requires correction",
+                      ]),
+                    ),
                     contracts: {},
                     findings: [
                       "Scoped off-by-one fixture regression requires correction",
@@ -1642,6 +1689,317 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", { 
             ["plan", "quarantined", 3],
             ["review", "settled", 4],
           ]);
+          return;
+        }
+        if (mode.startsWith("E2a typed post-PR verdict")) {
+          const variant = mode.slice("E2a typed post-PR verdict ".length);
+          vi.spyOn(
+            nativeUsage,
+            "createCopilotUsageCollector",
+          ).mockImplementation((request) => ({
+            capture: () => {},
+            finish: async () =>
+              variant === "unknown-usage"
+                ? {
+                    state: "unknown",
+                    diagnostic: "Injected unavailable billing evidence",
+                  }
+                : {
+                    state: "complete",
+                    sessionId: randomUUID(),
+                    sessionDigest: digest(request),
+                    totalNanoAiu: 123,
+                  },
+          }));
+          const nonAssessed = [
+            "not_assessed",
+            "execution_error",
+            "unknown",
+          ].includes(variant);
+          const previousInvoke = vi.mocked(run).getMockImplementation()!;
+          let rawReceipt: unknown;
+          let expectedDigest: string | undefined;
+          vi.mocked(run).mockImplementation(async (options) => {
+            const request: OrchestrationWorkerRequest = JSON.parse(
+              String(options.prompt)
+                .split("Host request (JSON data):\n")[1]!
+                .split("\n\nReturn exactly")[0]!,
+            );
+            const { evidenceBinding } = assertPostPrEvidence(request);
+            expectedDigest = digest(evidenceBinding);
+            // Reservation and contract must be durable before invoking the transport.
+            expect(f.store.read(begun.key).value).toMatchObject({
+              state: "review-reserved",
+              reviewContract: {
+                schemaVersion: 1,
+                envelopeDigest: expectedDigest,
+              },
+            });
+            if (variant === "interrupted")
+              throw new Error("Injected review interruption");
+            const findings = ["Concrete actionable scoped finding"];
+            const verdict = nonAssessed
+              ? {
+                  schemaVersion: 1,
+                  outcome: variant,
+                  envelopeDigest: expectedDigest,
+                  reason: "Injected concrete reason",
+                }
+              : postPrVerdict(
+                  request,
+                  ["findings", "mismatch"].includes(variant) ? findings : [],
+                  {
+                    refutations: [
+                      {
+                        text: "Captured claim refuted by scoped diff",
+                        envelopeDigest: expectedDigest,
+                      },
+                    ],
+                  },
+                );
+            let artifact = JSON.stringify(verdict);
+            if (variant === "legacy-empty") artifact = "Legacy prose review";
+            if (variant === "truncated") artifact = artifact.slice(0, -1);
+            if (variant === "duplicate")
+              artifact = artifact.replace(
+                '"schemaVersion":1',
+                '"schemaVersion":9,"\\u0073chemaVersion":1',
+              );
+            if (variant === "stale")
+              artifact = JSON.stringify({
+                ...verdict,
+                envelopeDigest: "f".repeat(64),
+              });
+            rawReceipt =
+              variant === "outer-failed"
+                ? {
+                    kind: "failed",
+                    signature: "fixture",
+                    evidence: "Known injected failure",
+                  }
+                : variant === "outer-unknown"
+                  ? { kind: "unknown", reason: "Injected uncertainty" }
+                  : {
+                      kind: "completed",
+                      artifact,
+                      contracts: {},
+                      findings: variant === "findings" ? findings : [],
+                      ...(variant === "amendment"
+                        ? { amendments: { plan: "Plan correction needed" } }
+                        : {}),
+                    };
+            const result = await previousInvoke(options);
+            return { ...result, output: rawReceipt };
+          });
+          const reviewCommand = {
+            action: "review",
+            proposalId: command.proposalId,
+            operationId: command.operationId,
+            revision: head,
+          };
+          if (variant === "reserved") {
+            const held = f.store.read(begun.key);
+            f.store.compareAndSwap(
+              begun.key,
+              held.version,
+              {
+                ...held.value!,
+                state: "review-reserved",
+                revision: head,
+                reviewContract: {
+                  schemaVersion: 1,
+                  envelopeDigest: digest("admitted before interruption"),
+                },
+              },
+              {
+                kind: "fixture-crash-after-typed-reservation",
+                at: new Date().toISOString(),
+              },
+            );
+            const count = vi.mocked(run).mock.calls.length;
+            const accounting = f.store.read(limitsKey);
+            await expect(
+              runWorkspacePrFollowup(f.filename, reviewCommand, { github }),
+            ).rejects.toThrow("do not replay");
+            expect(vi.mocked(run).mock.calls).toHaveLength(count);
+            expect(f.store.read(limitsKey)).toEqual(accounting);
+            return;
+          }
+          const reviewed = await runWorkspacePrFollowup(
+            f.filename,
+            reviewCommand,
+            { github },
+          );
+          const clean = ["retained", "legacy-record"].includes(variant);
+          const blocked = [
+            "not_assessed",
+            "execution_error",
+            "outer-failed",
+            "findings",
+            "amendment",
+          ].includes(variant);
+          expect(reviewed).toMatchObject({
+            state: clean ? "reviewed" : blocked ? "blocked" : "review-reserved",
+          });
+          const retained = prFollowupRecordSchema.parse(
+            f.store.read(begun.key).value,
+          );
+          expect(retained).toMatchObject({
+            reviewContract: {
+              schemaVersion: 1,
+              envelopeDigest: expectedDigest,
+            },
+            reviewVerdict: {
+              outcome:
+                clean || ["findings", "amendment"].includes(variant)
+                  ? "assessed"
+                  : variant === "outer-failed"
+                    ? "execution_error"
+                    : nonAssessed
+                      ? variant
+                      : "unknown",
+              envelopeDigest: expectedDigest,
+            },
+          });
+          if (!["interrupted", "unknown-usage"].includes(variant))
+            expect(retained.review).toEqual(rawReceipt);
+          const count = vi.mocked(run).mock.calls.length;
+          const accounting = f.store.read(limitsKey);
+          await expect(
+            runWorkspacePrFollowup(f.filename, reviewCommand, { github }),
+          ).rejects.toThrow("do not replay");
+          expect(vi.mocked(run).mock.calls).toHaveLength(count);
+          expect(f.store.read(limitsKey)).toEqual(accounting);
+          expect(
+            issueLimitsRecordSchema.parse(accounting.value).cycles,
+          ).toHaveLength(1);
+          expect(
+            issueLimitsRecordSchema.parse(accounting.value).historicalNanoAiu,
+          ).toBe(17e9);
+          if (variant === "unknown-usage") {
+            expect(retained.review).toMatchObject({ kind: "unknown" });
+            expect(
+              issueLimitsRecordSchema.parse(accounting.value).invocations,
+            ).toMatchObject([{ usage: { state: "unknown" } }]);
+          }
+          const push = vi.fn(async () => {});
+          const checkFeedback = vi.fn(async () => ({
+            conflictingThreadIds: [],
+          }));
+          const pushCommand = { ...reviewCommand, action: "push" };
+          if (!clean) {
+            await expect(
+              runWorkspacePrFollowup(f.filename, pushCommand, {
+                github,
+                push,
+                checkFeedback,
+              }),
+            ).rejects.toThrow();
+          } else if (variant === "retained") {
+            const typed = retained.reviewVerdict as Record<string, unknown>;
+            const receipt = retained.review as Record<string, unknown>;
+            for (const corruption of [
+              { reviewVerdict: undefined },
+              { review: undefined },
+              { reviewContract: null },
+              {
+                reviewContract: {
+                  schemaVersion: 1,
+                  envelopeDigest: "f".repeat(64),
+                },
+              },
+              {
+                reviewVerdict: {
+                  ...typed,
+                  summary: "Contradictory retained summary",
+                },
+              },
+              { review: { ...receipt, artifact: "legacy" } },
+              {
+                review: {
+                  ...receipt,
+                  findings: ["Contradictory retained finding"],
+                },
+              },
+              {
+                review: {
+                  ...receipt,
+                  amendments: { plan: "Unresolved amendment" },
+                },
+              },
+            ]) {
+              const held = f.store.read(begun.key);
+              // Omit undefined fields to model missing persisted evidence in plain JSON.
+              f.store.compareAndSwap(
+                begun.key,
+                held.version,
+                JSON.parse(JSON.stringify({ ...retained, ...corruption })),
+                {
+                  kind: "fixture-corrupt-retained-review",
+                  at: new Date().toISOString(),
+                },
+              );
+              await expect(
+                runWorkspacePrFollowup(f.filename, pushCommand, {
+                  github,
+                  push,
+                  checkFeedback,
+                }),
+              ).rejects.toThrow("typed review evidence");
+            }
+            const held = f.store.read(begun.key);
+            f.store.compareAndSwap(begun.key, held.version, retained, {
+              kind: "fixture-restore-retained-review",
+              at: new Date().toISOString(),
+            });
+            expect(push).not.toHaveBeenCalled();
+            expect(checkFeedback).not.toHaveBeenCalled();
+            await expect(
+              runWorkspacePrFollowup(f.filename, pushCommand, {
+                github,
+                push,
+                checkFeedback,
+              }),
+            ).resolves.toMatchObject({ state: "pushed" });
+          } else {
+            // Read an old unmarked record in its original mode; no typed backfill.
+            const {
+              reviewContract: _contract,
+              reviewVerdict: _verdict,
+              ...legacy
+            } = retained;
+            const oldRecord = {
+              ...legacy,
+              review: {
+                kind: "completed",
+                artifact: "Historical legacy review",
+                contracts: {},
+                findings: [],
+              },
+            };
+            const held = f.store.read(begun.key);
+            f.store.compareAndSwap(begun.key, held.version, oldRecord, {
+              kind: "fixture-legacy-review",
+              at: new Date().toISOString(),
+            });
+            await expect(
+              runWorkspacePrFollowup(f.filename, pushCommand, {
+                github,
+                push,
+                checkFeedback,
+              }),
+            ).resolves.toMatchObject({ state: "pushed" });
+            expect(f.store.read(begun.key).value).not.toHaveProperty(
+              "reviewContract",
+            );
+            expect(f.store.read(begun.key).value).not.toHaveProperty(
+              "reviewVerdict",
+            );
+          }
+          expect(push).not.toHaveBeenCalled(); // Exact already-published head; never remote push.
+          expect(checkFeedback).not.toHaveBeenCalled();
+          expect(vi.mocked(run).mock.calls).toHaveLength(count);
+          expect(f.store.read(limitsKey)).toEqual(accounting);
           return;
         }
         if (mode.startsWith("evidence-")) {

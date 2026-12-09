@@ -181,10 +181,20 @@ Post-PR reviewers receive a strict version-1 host evidence binding for the exact
 request, revisions, literal scopes, captured artifact/contract digests, acceptance
 and full merge provenance. Missing or contradictory evidence blocks dispatch;
 the binding is not a clean verdict, remote freshness proof or authorization.
+New post-PR review dispatches also require a strict version-1 JSON assessment
+bound to that envelope's digest. Complete assessments separate actionable findings
+from refutations; empty legacy findings alone cannot make a new review clean.
+Missing, duplicate-key, truncated or stale verdicts remain unknown and nonreplayable;
+not-assessed results, known execution errors, findings and amendments block.
+The host retains the raw receipt and typed outcome and rechecks marked evidence
+before push. Historical unmarked post-PR records retain their legacy mode without
+regrading or new attestation. A typed completeness claim is not independent proof
+of review correctness or backend execution.
 Initial-loop reviewers also receive a producer-specific version-1 binding in
 the host verification artifact, including after repair. It captures the actual
 request and host validation; unavailable optional metadata stays explicitly
 `null`, without inventing post-PR merge provenance or changing publication gates.
+Typed initial-loop verdicts are not yet enabled.
 See the [worker lifecycle configuration](docs/agents/orchestration-workspace.md#post-publication-conflict-and-feedback-handoff).
 
 Optional revisioned `runtime.issueLimits` adds cumulative **per-issue** AI-credit
