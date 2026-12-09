@@ -506,6 +506,670 @@ describe.sequential("R1c conversation reply", () => {
 });
 
 describe("worker-owned native PR feedback effects (injected provider)", () => {
+  describe.sequential("R1d durable review-thread lifecycle", () => {
+    const cases = [
+      "settled",
+      "absent-window",
+      "wrong-actor",
+      "wrong-body",
+      "ambiguous",
+      "query-unavailable",
+      "wrong-node",
+      "wrong-repository",
+      "wrong-pr",
+      "revision",
+      "account",
+      "handoff",
+      "initial-head",
+      "resolution-head",
+      "snapshot-conflict",
+    ] as const;
+    type Case = (typeof cases)[number];
+    const schema = z.strictObject({
+      bindingDigest: z.string().regex(/^[a-f0-9]{64}$/),
+      threads: z
+        .array(
+          z.strictObject({
+            threadId: z.literal("PRRT_original"),
+            disposition: z.literal("fix"),
+            body: z.string(),
+            state: z.enum([
+              "pending",
+              "reply-reserved",
+              "replied",
+              "resolution-reserved",
+              "settled",
+            ]),
+            reply: z
+              .strictObject({
+                threadId: z.string(),
+                commentId: z.string(),
+              })
+              .optional(),
+          }),
+        )
+        .length(1),
+    });
+    const ownReply = { threadId: "PRRT_original", commentId: "PRRC_reply" };
+    const expectedResult = {
+      snapshotToken: "opaque-token",
+      completedThreadIds: ["PRRT_original"],
+      deferredThreadIds: [],
+      ownReplies: [ownReply],
+    };
+    // Independent wire contracts, deliberately not imported production helpers.
+    const query =
+      "query($id:ID!){node(id:$id){... on PullRequestReviewThread{id isResolved pullRequest{number repository{nameWithOwner}} root:comments(first:1){nodes{databaseId}} comments(last:100){nodes{id databaseId body author{login}}}}}}";
+    const mutation =
+      "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}";
+    type Accepted = Readonly<{
+      kind: "reply" | "resolve";
+      id: string;
+      body: string;
+      actor: string;
+    }>;
+    type Observation = {
+      scenario: Case;
+      events: string[];
+      accepted: Accepted[];
+      retained: z.infer<typeof schema>;
+      states: string[];
+      version: number;
+      historyLength: number;
+      reopens: number;
+      result?: Awaited<ReturnType<typeof settleNativePrFeedback>>;
+    };
+    const observations: Observation[] = [];
+    const initial = ["query", "check-empty", "head", "reply"];
+    const resolution = ["query", "check-own", "head", "query", "resolve"];
+    const recovered = ["query", "check-own", "head", "query"];
+    const bindingCases: readonly Case[] = ["revision", "account", "handoff"];
+    const repliedCases: readonly Case[] = [
+      "resolution-head",
+      "snapshot-conflict",
+    ];
+    const assertObservations = (rows: Observation[], denominator: number) => {
+      expect(denominator).toBeGreaterThan(0);
+      expect(rows).toHaveLength(denominator);
+      for (const row of rows) {
+        const success = row.scenario === "settled";
+        const pending = row.scenario === "initial-head";
+        const replied = repliedCases.includes(row.scenario);
+        const binding = bindingCases.includes(row.scenario);
+        const continuation = binding
+          ? []
+          : row.scenario === "resolution-head"
+            ? ["query", "check-own", "head"]
+            : row.scenario === "snapshot-conflict"
+              ? ["query", "check-own"]
+              : ["query"];
+        expect(row.events).toEqual(
+          success
+            ? [...initial, ...resolution, ...recovered]
+            : pending
+              ? ["query", "check-empty", "head", "query", "check-empty", "head"]
+              : [...initial, ...continuation, ...continuation],
+        );
+        expect(
+          row.accepted.filter((event) => event.kind === "reply"),
+        ).toHaveLength(pending ? 0 : 1);
+        expect(
+          row.accepted.filter((event) => event.kind === "resolve"),
+        ).toHaveLength(success ? 1 : 0);
+        const thread = row.retained.threads[0]!;
+        expect(thread.threadId).toBe("PRRT_original");
+        expect(thread.disposition).toBe("fix");
+        expect(thread.state).toBe(
+          success
+            ? "settled"
+            : pending
+              ? "pending"
+              : replied
+                ? "replied"
+                : "reply-reserved",
+        );
+        expect(thread.body).toMatch(
+          /<!-- sandcastle-pr-feedback:[a-f0-9]{64} -->/,
+        );
+        const marker = /<!-- sandcastle-pr-feedback:[a-f0-9]{64} -->/.exec(
+          thread.body,
+        )![0];
+        expect(thread.body).toBe(
+          `Reviewed on candidate \`${"a".repeat(40)}\`.\n\nThe scoped condition is corrected and its host checks pass.\n\n${marker}\n\n<sub>🤖 AI-authored reply via <a href="https://eng.ms/docs/agency/cli/agency-finish-pr">Agency Finish PR</a>.</sub>`,
+        );
+        if (!pending) {
+          expect(row.accepted[0]).toEqual({
+            kind: "reply",
+            id: "PRRC_reply",
+            body: thread.body,
+            actor: "fixture-account",
+          });
+        }
+        if (success)
+          expect(row.accepted[1]).toEqual({
+            kind: "resolve",
+            id: "PRRT_original",
+            body: mutation,
+            actor: "fixture-account",
+          });
+        expect(thread.reply).toEqual(success || replied ? ownReply : undefined);
+        expect(row.result).toEqual(success ? expectedResult : undefined);
+        expect(row.states).toEqual(
+          success
+            ? [
+                "pending",
+                "reply-reserved",
+                "replied",
+                "resolution-reserved",
+                "settled",
+              ]
+            : pending
+              ? ["pending"]
+              : replied
+                ? ["pending", "reply-reserved", "replied"]
+                : ["pending", "reply-reserved"],
+        );
+        // Includes the consumer's no-op reentry CAS writes, not just compressed states.
+        expect(row.version).toBe(
+          success ? 8 : pending ? 2 : binding ? 2 : replied ? 5 : 4,
+        );
+        expect(row.historyLength).toBe(row.version);
+        expect(row.reopens).toBe(success ? 3 : pending ? 1 : 2);
+      }
+    };
+    const durableFixture = (scenario: Case) => {
+      const folder = realpathSync(
+        mkdtempSync(path.join(os.tmpdir(), "sandcastle-r1d-")),
+      );
+      const filename = path.join(folder, "workspace.sqlite");
+      let store = new OrchestrationWorkspaceStore(filename);
+      const configuration = defaultWorkspaceConfiguration(
+        "review-thread-fixture",
+      );
+      const context = (): WorkspaceNativeTickContext => ({
+        configuration,
+        store,
+        signal: new AbortController().signal,
+        ownerId: randomUUID(),
+        passId: randomUUID(),
+        operations: {
+          perform: async () => ({ state: "blocked", diagnostic: "unused" }),
+          evidence: () => [],
+          settle: async () => {},
+        },
+      });
+      const account = {
+        kind: "github-cli" as const,
+        account: "fixture-account",
+        allowedAccounts: ["fixture-account"],
+      };
+      const events: string[] = [];
+      // Only transport acceptance appends here; journal reads never manufacture receipts.
+      const accepted: Accepted[] = [];
+      let resolved = false;
+      let reopens = 0;
+      const record = () => {
+        const records = store.inspectRecords("native-pr-feedback-effects/", 2);
+        expect(records).toHaveLength(1);
+        const key = records[0]!.key;
+        const retained = store.read(key);
+        return {
+          key,
+          version: retained.version,
+          value: schema.parse(retained.value),
+        };
+      };
+      const root = {
+        id: "PRRC_root",
+        databaseId: 7,
+        body: "Actual scoped finding",
+        author: { login: "reviewer" },
+      };
+      const api = vi.fn<GithubWorkflowTransport>(
+        async (endpoint, method, body, signal, authentication) => {
+          expect(authentication).toBe(account);
+          expect(authentication?.allowedAccounts).toBe(account.allowedAccounts);
+          expect(signal).toBe(options.context.signal);
+          expect(signal.aborted).toBe(false);
+          if (endpoint === "repos/fixture/repo/pulls/91" && method === "GET") {
+            expect(body).toBeUndefined();
+            events.push("head");
+            return {
+              state: "open",
+              merged: false,
+              draft: true,
+              head: {
+                sha: (scenario === "initial-head" ||
+                (scenario === "resolution-head" && accepted.length > 0)
+                  ? "b"
+                  : "a"
+                ).repeat(40),
+              },
+            };
+          }
+          if (
+            endpoint === "repos/fixture/repo/pulls/91/comments/7/replies" &&
+            method === "POST"
+          ) {
+            events.push("reply");
+            const reserved = record().value.threads[0]!;
+            expect(reserved.state).toBe("reply-reserved");
+            expect(reserved.reply).toBeUndefined();
+            expect(body).toEqual({ body: reserved.body });
+            const payload = z.strictObject({ body: z.string() }).parse(body);
+            accepted.push(
+              Object.freeze({
+                kind: "reply",
+                id: "PRRC_reply",
+                body: payload.body,
+                actor: account.account,
+              }),
+            );
+            throw new Error("R1d accepted reply response lost");
+          }
+          if (endpoint === "graphql" && method === "POST") {
+            const payload = z
+              .strictObject({
+                query: z.string(),
+                variables: z.strictObject({ id: z.literal("PRRT_original") }),
+              })
+              .parse(body);
+            if (payload.query === mutation) {
+              events.push("resolve");
+              const reserved = record().value.threads[0]!;
+              expect(reserved.state).toBe("resolution-reserved");
+              expect(reserved.reply).toEqual(ownReply);
+              expect(reserved.body).toBe(accepted[0]!.body);
+              accepted.push(
+                Object.freeze({
+                  kind: "resolve",
+                  id: "PRRT_original",
+                  body: payload.query,
+                  actor: account.account,
+                }),
+              );
+              resolved = true;
+              throw new Error("R1d accepted resolution response lost");
+            }
+            expect(payload.query).toBe(query);
+            events.push("query");
+            const recovering = accepted.length > 0;
+            if (recovering && scenario === "query-unavailable")
+              throw new Error("R1d thread query unavailable");
+            const reply = {
+              id: "PRRC_reply",
+              databaseId: 8,
+              body: accepted[0]?.body ?? "",
+              author: { login: "FIXTURE-ACCOUNT" },
+            };
+            let comments = [root];
+            if (recovering) {
+              switch (scenario) {
+                case "absent-window":
+                  comments = Array.from({ length: 100 }, (_, index) => ({
+                    id: `PRRC_unrelated_${index}`,
+                    databaseId: 100 + index,
+                    body: `Unrelated ${index}`,
+                    author: { login: "reviewer" },
+                  }));
+                  break;
+                case "wrong-actor":
+                  comments = [
+                    root,
+                    { ...reply, author: { login: "other-account" } },
+                  ];
+                  break;
+                case "wrong-body":
+                  comments = [
+                    root,
+                    {
+                      ...reply,
+                      body: reply.body.replace(
+                        "sandcastle-pr-feedback:",
+                        "altered-marker:",
+                      ),
+                    },
+                  ];
+                  break;
+                case "ambiguous":
+                  comments = [
+                    root,
+                    reply,
+                    { ...reply, id: "PRRC_duplicate", databaseId: 9 },
+                  ];
+                  break;
+                default:
+                  comments = [root, reply];
+              }
+            }
+            return {
+              data: {
+                node: {
+                  id:
+                    recovering && scenario === "wrong-node"
+                      ? "PRRT_other"
+                      : "PRRT_original",
+                  isResolved: resolved,
+                  pullRequest: {
+                    number: recovering && scenario === "wrong-pr" ? 92 : 91,
+                    repository: {
+                      nameWithOwner:
+                        recovering && scenario === "wrong-repository"
+                          ? "fixture/other"
+                          : "fixture/repo",
+                    },
+                  },
+                  root: { nodes: [{ databaseId: 7 }] },
+                  comments: { nodes: comments },
+                },
+              },
+            };
+          }
+          throw new Error(`Unexpected R1d transport: ${method} ${endpoint}`);
+        },
+      );
+      const check = vi.fn(
+        async (
+          ...args: Parameters<
+            NonNullable<Parameters<typeof settleNativePrFeedback>[0]["check"]>
+          >
+        ) => {
+          const ownsReply = record().value.threads[0]!.reply !== undefined;
+          expect(args).toEqual([
+            "https://github.com/fixture/repo/pull/91",
+            "fixture-account",
+            "opaque-token",
+            options.context.signal,
+            ["PRRT_original"],
+            ownsReply ? [ownReply] : [],
+          ]);
+          expect(options.context.signal.aborted).toBe(false);
+          events.push(ownsReply ? "check-own" : "check-empty");
+          return {
+            conflictingThreadIds:
+              ownsReply && scenario === "snapshot-conflict"
+                ? ["PRRT_original"]
+                : [],
+          };
+        },
+      );
+      const options = {
+        context: context(),
+        proposalId: "review-thread-proposal",
+        operationId: randomUUID(),
+        repository: "fixture/repo",
+        pullRequest: 91,
+        revision: "a".repeat(40),
+        account,
+        handoff: {
+          feedback: {
+            snapshotToken: "opaque-token",
+            newComments: [
+              { threadId: "PRRT_original", commentId: "PRRC_root" },
+            ],
+          },
+        },
+        nativePlan: {
+          kind: "completed",
+          artifact: JSON.stringify({
+            repairPlan: "Scoped correction",
+            threads: [
+              {
+                threadId: "PRRT_original",
+                disposition: "fix",
+                response:
+                  "The scoped condition is corrected and its host checks pass.",
+              },
+            ],
+          }),
+        },
+        api,
+        check,
+      };
+      expect(store.inspectRecords("native-pr-feedback-effects/", 2)).toEqual(
+        [],
+      );
+      return {
+        options,
+        api,
+        check,
+        record,
+        reopen: () => {
+          const before = record();
+          const history = store.inspectRecordHistory(before.key);
+          const previousContext = options.context;
+          store.close();
+          store = new OrchestrationWorkspaceStore(filename);
+          options.context = context();
+          reopens++;
+          expect(options.context.ownerId).not.toBe(previousContext.ownerId);
+          expect(options.context.passId).not.toBe(previousContext.passId);
+          expect(options.context.signal).not.toBe(previousContext.signal);
+          expect(record()).toEqual(before);
+          expect(store.inspectRecordHistory(before.key)).toEqual(history);
+        },
+        observe: (result?: Observation["result"]): Observation => {
+          const retained = record();
+          const history = store.inspectRecordHistory(retained.key).reverse();
+          const states = history
+            .map((entry) => schema.parse(entry.value).threads[0]!.state)
+            .filter(
+              (state, index, all) => index === 0 || state !== all[index - 1],
+            );
+          // All historical writes retain the original body/marker and binding.
+          for (const entry of history) {
+            const value = schema.parse(entry.value);
+            expect(value.bindingDigest).toBe(retained.value.bindingDigest);
+            expect(value.threads[0]!.body).toBe(
+              retained.value.threads[0]!.body,
+            );
+          }
+          return {
+            scenario,
+            events: [...events],
+            accepted: [...accepted],
+            retained: retained.value,
+            states,
+            version: retained.version,
+            historyLength: history.length,
+            reopens,
+            result,
+          };
+        },
+        close: () => {
+          store.close();
+          rmSync(folder, { recursive: true, force: true });
+        },
+      };
+    };
+    it.each(cases)("R1d consumer scenario: %s", async (scenario) => {
+      const f = durableFixture(scenario);
+      try {
+        if (scenario !== "initial-head") {
+          await expect(settleNativePrFeedback(f.options)).rejects.toThrow(
+            "R1d accepted reply response lost",
+          );
+          expect(f.record().value.threads[0]!.state).toBe("reply-reserved");
+          expect(f.record().value.threads[0]!.reply).toBeUndefined();
+          f.reopen();
+        }
+        if (scenario === "settled") {
+          await expect(settleNativePrFeedback(f.options)).rejects.toThrow(
+            "R1d accepted resolution response lost",
+          );
+          expect(f.record().value.threads[0]!.state).toBe(
+            "resolution-reserved",
+          );
+          expect(f.record().value.threads[0]!.reply).toEqual(ownReply);
+          f.reopen();
+          const result = await settleNativePrFeedback(f.options);
+          expect(result).toEqual(expectedResult);
+          f.reopen();
+          const calls = f.api.mock.calls.length;
+          const checks = f.check.mock.calls.length;
+          expect(await settleNativePrFeedback(f.options)).toEqual(
+            expectedResult,
+          );
+          expect(f.api).toHaveBeenCalledTimes(calls);
+          expect(f.check).toHaveBeenCalledTimes(checks);
+          const observation = f.observe(result);
+          assertObservations([observation], 1);
+          observations.push(observation);
+          return;
+        }
+        const changed = () => {
+          const options = { ...f.options };
+          if (scenario === "revision") options.revision = "b".repeat(40);
+          if (scenario === "account")
+            options.account = { ...options.account, account: "other-account" };
+          if (scenario === "handoff") {
+            options.handoff = {
+              feedback: {
+                ...options.handoff.feedback,
+                newComments: [
+                  { threadId: "PRRT_changed", commentId: "PRRC_changed" },
+                ],
+              },
+            };
+            options.nativePlan = {
+              ...options.nativePlan,
+              artifact: options.nativePlan.artifact.replace(
+                "PRRT_original",
+                "PRRT_changed",
+              ),
+            };
+          }
+          return options;
+        };
+        const before = scenario === "initial-head" ? undefined : f.record();
+        // No successful acknowledgment is synthesized for any rejecting continuation.
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const rejection = expect(settleNativePrFeedback(changed())).rejects;
+          if (bindingCases.includes(scenario)) {
+            await rejection.toThrow("Retained feedback effect binding changed");
+            expect(f.record()).toEqual(before);
+          } else if (
+            scenario === "initial-head" ||
+            scenario === "resolution-head"
+          ) {
+            await rejection.toMatchObject({
+              issues: [
+                {
+                  code: "invalid_value",
+                  values: ["a".repeat(40)],
+                  path: ["head", "sha"],
+                },
+              ],
+            });
+          } else if (
+            scenario === "wrong-node" ||
+            scenario === "wrong-repository" ||
+            scenario === "wrong-pr"
+          ) {
+            await rejection.toMatchObject({
+              issues: [
+                expect.objectContaining({
+                  code: "invalid_value",
+                  path:
+                    scenario === "wrong-node"
+                      ? ["data", "node", "id"]
+                      : scenario === "wrong-pr"
+                        ? ["data", "node", "pullRequest", "number"]
+                        : [
+                            "data",
+                            "node",
+                            "pullRequest",
+                            "repository",
+                            "nameWithOwner",
+                          ],
+                }),
+              ],
+            });
+          } else
+            await rejection.toThrow(
+              scenario === "query-unavailable"
+                ? "R1d thread query unavailable"
+                : scenario === "snapshot-conflict"
+                  ? "Native feedback changed"
+                  : "Prior reply outcome unknown",
+            );
+          expect(f.observe().accepted).toHaveLength(
+            scenario === "initial-head" ? 0 : 1,
+          );
+          if (attempt === 0) f.reopen();
+        }
+        const observation = f.observe();
+        assertObservations([observation], 1);
+        observations.push(observation);
+      } finally {
+        f.close();
+      }
+    });
+    it("R1d oracle rejects six altered controls from actual consumer observations", () => {
+      expect(observations.map((row) => row.scenario)).toEqual(cases);
+      assertObservations(observations, 15);
+      expect(
+        observations
+          .flatMap((row) => row.accepted)
+          .filter((event) => event.kind === "reply"),
+      ).toHaveLength(14);
+      expect(
+        observations
+          .flatMap((row) => row.accepted)
+          .filter((event) => event.kind === "resolve"),
+      ).toHaveLength(1);
+      expect(
+        ["settled", "reply-reserved", "replied", "pending"].map(
+          (state) =>
+            observations.filter(
+              (row) => row.retained.threads[0]!.state === state,
+            ).length,
+        ),
+      ).toEqual([1, 11, 2, 1]);
+      const success = observations[0]!;
+      const reserved = observations[1]!;
+      const controls: Observation[] = [
+        { ...success, events: [...success.events, "reply"] },
+        {
+          ...success,
+          result: {
+            ...expectedResult,
+            ownReplies: [
+              {
+                threadId: "PRRC_reply",
+                commentId: "PRRT_original",
+              },
+            ],
+          },
+        },
+        {
+          ...reserved,
+          retained: {
+            ...reserved.retained,
+            threads: [
+              {
+                ...reserved.retained.threads[0]!,
+                state: "settled",
+              },
+            ],
+          },
+        },
+        { ...success, accepted: [...success.accepted, success.accepted[1]!] },
+        {
+          ...success,
+          events: success.events.filter((_, index) => index !== 6),
+        },
+      ];
+      let rejected = 0;
+      for (const control of controls) {
+        expect(() => assertObservations([control], 1)).toThrow();
+        rejected++;
+      }
+      expect(() => assertObservations([], 0)).toThrow();
+      rejected++;
+      expect(rejected).toBe(6);
+    });
+  });
   const fixture = () => {
     const store = new OrchestrationWorkspaceStore(":memory:");
     const context: WorkspaceNativeTickContext = {
