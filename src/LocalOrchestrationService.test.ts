@@ -13,8 +13,57 @@ import {
 } from "./LocalOrchestrationServiceTestSupport.js";
 import {
   orchestrationServiceDigest,
+  readOrchestrationOperationSummary,
   reconcileOrchestrationOperation,
+  type OrchestrationOperations,
 } from "./OrchestrationOperations.js";
+
+type R1bResult = Awaited<ReturnType<OrchestrationOperations["perform"]>>;
+interface R1bObservation {
+  entries: number;
+  completions: number;
+  forbiddenCalls: number;
+  ownerHeldWhilePending: boolean;
+  settlementAbortedBeforeRelease: boolean | undefined;
+  settlementAbortedAtCompletion: boolean | undefined;
+  outcome: R1bResult | undefined;
+  operations: { reserved: number; completed: number };
+  tombstoneState: unknown;
+  eventKinds: string[];
+}
+
+// Independent fixture expectations, not projections of the service status.
+function assertR1bObservation(
+  observed: R1bObservation,
+  boundary: "pause" | "drain",
+) {
+  const paused = boundary === "pause";
+  expect(observed).toEqual({
+    entries: 1,
+    completions: 1,
+    forbiddenCalls: 0,
+    ownerHeldWhilePending: true,
+    settlementAbortedBeforeRelease: !paused,
+    settlementAbortedAtCompletion: !paused,
+    outcome: paused
+      ? {
+          state: "blocked",
+          diagnostic: "host-action-unacknowledged: reconcile; do not retry",
+        }
+      : { state: "ready", value: "drained-fixture" },
+    operations: paused
+      ? { reserved: 1, completed: 0 }
+      : { reserved: 0, completed: 1 },
+    tombstoneState: paused ? "reserved" : "completed",
+    eventKinds: [
+      "service-operation-admitted",
+      "service-operation-reserved",
+      ...(paused
+        ? []
+        : ["service-operation-completed", "service-operation-settled"]),
+    ],
+  });
+}
 
 const handles: LocalOrchestrationServiceHandle[] = [];
 afterEach(async () => {
@@ -205,35 +254,160 @@ describe("user-local service lifecycle", () => {
     },
   );
 
-  it("waits for admitted fire-and-forget operations before releasing ownership", async () => {
+  it("R1b drain waits for admitted fire-and-forget operations before releasing ownership", async () => {
+    expect.assertions(35);
     const configuration = localServiceConfiguration();
     const store = memoryServiceStore();
+    const namespace = orchestrationServiceDigest(configuration.id);
+    const ownerKey = `service-owner/${namespace}`;
+    const ledgerKey = `service-operations/${namespace}`;
+    const id = orchestrationServiceDigest("pending");
+    const operationKey = `service-operation/${orchestrationServiceDigest([configuration.id, id])}`;
     let release!: () => void;
     const pending = new Promise<void>((resolve) => {
       release = resolve;
     });
+    let entries = 0;
+    let completions = 0;
+    let competingTicks = 0;
+    let tickReturned = false;
+    let context!: LocalOrchestrationTickContext;
+    let admittedReservation: unknown;
+    let admittedSignalAborted: boolean | undefined;
+    let settlementAbortedAtCompletion: boolean | undefined;
+    let operation: Promise<R1bResult> | undefined;
     const handle = await startLocalOrchestrationService({
       configuration,
       store,
-      tick: async (context) => {
-        void context.operations.perform(
+      tick: async (captured) => {
+        context = captured;
+        operation = captured.operations.perform(
           { id: "pending", intent: {}, projectId: "app", action: "discover" },
-          async () => pending,
+          async (signal) => {
+            entries++;
+            admittedSignalAborted = signal.aborted;
+            admittedReservation = store.read(operationKey);
+            await pending;
+            settlementAbortedAtCompletion = captured.settlementSignal?.aborted;
+            completions++;
+            return "drained-fixture";
+          },
         );
+        tickReturned = true;
       },
     });
     handles.push(handle);
-    const stopped = handle.stop();
-    await expect(
-      runLocalOrchestrationPass({
-        configuration,
-        store,
-        tick: async () => undefined,
-      }),
-    ).rejects.toThrow("service-already-owned");
-    release();
-    await stopped;
-    expect(handle.status().operations.completed).toBe(1);
+    try {
+      await waitForServiceCondition(() => entries === 1 && tickReturned);
+      expect(admittedSignalAborted).toBe(false);
+      expect(context.ownerId).not.toBe("");
+      expect(context.passId).not.toBe("");
+      expect(admittedReservation).toMatchObject({
+        version: 1,
+        value: { id, passId: context.passId, state: "reserved" },
+      });
+      expect(
+        readOrchestrationOperationSummary(store, configuration.id),
+      ).toEqual({
+        reserved: 1,
+        completed: 0,
+      });
+      expect(handle.status().passes).toBe(0);
+      let stopCompleted = false;
+      const stopped = handle.stop().then(() => {
+        stopCompleted = true;
+      });
+      expect(context.signal.aborted).toBe(true);
+      expect(context.settlementSignal?.aborted).toBe(true);
+      const settlementAbortedBeforeRelease = context.settlementSignal?.aborted;
+      const pendingOwner = store.read(ownerKey);
+      expect(pendingOwner).toMatchObject({
+        version: 1,
+        value: { state: "active", ownerId: context.ownerId },
+      });
+      await expect(
+        runLocalOrchestrationPass({
+          configuration,
+          store,
+          tick: async () => {
+            competingTicks++;
+          },
+        }),
+      ).rejects.toThrow("service-already-owned");
+      expect(competingTicks).toBe(0);
+      expect(stopCompleted).toBe(false);
+      expect(store.read(ownerKey)).toEqual(pendingOwner);
+      expect(completions).toBe(0);
+      release();
+      const outcome = await operation;
+      await stopped;
+      expect(stopCompleted).toBe(true);
+      expect(handle.status().state).toBe("stopped");
+      expect(store.read(ownerKey)).toMatchObject({
+        version: 2,
+        value: { state: "released", ownerId: context.ownerId },
+      });
+      const tombstone = store.read(operationKey);
+      expect(tombstone).toMatchObject({
+        version: 2,
+        value: { id, passId: context.passId, state: "completed" },
+      });
+      expect(store.read(ledgerKey)).toEqual({
+        version: 2,
+        value: { active: [], completed: 1 },
+      });
+      const events = store
+        .events()
+        .filter((event) => [ledgerKey, operationKey].includes(event.key));
+      expect(events.map(({ key, version }) => ({ key, version }))).toEqual([
+        { key: ledgerKey, version: 1 },
+        { key: operationKey, version: 1 },
+        { key: operationKey, version: 2 },
+        { key: ledgerKey, version: 2 },
+      ]);
+      const releases = store
+        .events()
+        .filter((event) => event.kind === "service-released");
+      expect(releases).toHaveLength(1);
+      for (let index = 1; index < events.length; index++)
+        expect(events[index]!.sequence).toBeGreaterThan(
+          events[index - 1]!.sequence,
+        );
+      expect(releases[0]!.sequence).toBeGreaterThan(events[3]!.sequence);
+      const observed: R1bObservation = {
+        entries,
+        completions,
+        forbiddenCalls: competingTicks,
+        ownerHeldWhilePending:
+          (pendingOwner.value as { state: unknown } | null)?.state === "active",
+        settlementAbortedBeforeRelease,
+        settlementAbortedAtCompletion,
+        outcome,
+        operations: readOrchestrationOperationSummary(store, configuration.id),
+        tombstoneState: (tombstone.value as { state: unknown }).state,
+        eventKinds: events.map((event) => event.kind),
+      };
+      assertR1bObservation(observed, "drain");
+      let rejectedControls = 0;
+      for (const kind of [
+        "service-operation-completed",
+        "service-operation-settled",
+      ]) {
+        for (const eventKinds of [
+          observed.eventKinds.filter((item) => item !== kind),
+          [...observed.eventKinds, kind],
+        ]) {
+          expect(() =>
+            assertR1bObservation({ ...observed, eventKinds }, "drain"),
+          ).toThrow();
+          rejectedControls++;
+        }
+      }
+      expect(rejectedControls).toBe(4);
+    } finally {
+      release();
+      await handle.stop();
+    }
   });
 
   it("returns credential-free blocked diagnostics rather than pretending a failed pass succeeded", async () => {
@@ -250,87 +424,248 @@ describe("user-local service lifecycle", () => {
     expect(result.passes).toBe(0);
   });
 
-  it("invalidates admission immediately on pause and keeps already admitted outcomes uncertain", async () => {
+  it("R1b pause fences admission while admitted phases drain with uncertain acknowledgements", async () => {
+    expect.assertions(54);
     const configuration = localServiceConfiguration();
     const store = memoryServiceStore();
+    const namespace = orchestrationServiceDigest(configuration.id);
+    const ownerKey = `service-owner/${namespace}`;
+    const ledgerKey = `service-operations/${namespace}`;
+    const id = orchestrationServiceDigest("admitted-before-pause");
+    const operationKey = `service-operation/${orchestrationServiceDigest([configuration.id, id])}`;
+    const afterPauseKey = `service-operation/${orchestrationServiceDigest([configuration.id, orchestrationServiceDigest("after-pause")])}`;
+    const request = {
+      id: "admitted-before-pause",
+      projectId: "app",
+      action: "discover" as const,
+      intent: {},
+    };
     let release!: () => void;
     const waiting = new Promise<void>((resolve) => {
       release = resolve;
     });
     let context!: LocalOrchestrationTickContext;
+    let entries = 0;
+    let completions = 0;
+    let ticks = 0;
+    let calls = 0;
+    let competingTicks = 0;
+    let admittedReservation: unknown;
+    let admittedSignalAborted: boolean | undefined;
+    let settlementAbortedAtCompletion: boolean | undefined;
+    let outcome: R1bResult | undefined;
     const handle = await startLocalOrchestrationService({
       configuration,
       store,
       tick: async (captured) => {
+        ticks++;
         context = captured;
-        await captured.operations.perform(
-          {
-            id: "admitted-before-pause",
-            projectId: "app",
-            action: "discover",
-            intent: {},
-          },
-          async () => waiting,
-        );
+        outcome = await captured.operations.perform(request, async (signal) => {
+          entries++;
+          admittedSignalAborted = signal.aborted;
+          admittedReservation = store.read(operationKey);
+          await waiting;
+          settlementAbortedAtCompletion = captured.settlementSignal?.aborted;
+          completions++;
+        });
       },
     });
     handles.push(handle);
-    handle.pause();
-    expect(context.signal.aborted).toBe(true);
-    expect(() =>
-      context.store.compareAndSwap(
-        "stale-after-pause",
-        0,
-        {},
-        { kind: "fixture", at: new Date().toISOString() },
-      ),
-    ).toThrow("guard is stale");
-    let calls = 0;
-    expect(
-      await context.operations.perform(
-        {
-          id: "after-pause",
-          projectId: "app",
-          action: "discover",
-          intent: {},
-        },
-        async () => calls++,
-      ),
-    ).toMatchObject({ state: "blocked", diagnostic: "pass-cancelled" });
-    expect(calls).toBe(0);
-    release();
-    await handle.stop();
-    expect(handle.status().operations.reserved).toBe(1);
-    expect(
-      handle.status().evidence.some((item) => item.state === "blocked"),
-    ).toBe(true);
-    reconcileOrchestrationOperation({
-      store,
-      workspaceId: configuration.id,
-      operationId: "admitted-before-pause",
-      evidenceDigest: "a".repeat(64),
-    });
-    expect(handle.status().operations).toEqual({ reserved: 0, completed: 1 });
-    await expect(
-      runLocalOrchestrationPass({
+    let successor: LocalOrchestrationServiceHandle | undefined;
+    try {
+      await waitForServiceCondition(() => entries === 1);
+      expect(admittedSignalAborted).toBe(false);
+      expect(context.ownerId).not.toBe("");
+      expect(context.passId).not.toBe("");
+      expect(admittedReservation).toMatchObject({
+        version: 1,
+        value: { id, passId: context.passId, state: "reserved" },
+      });
+      expect(
+        readOrchestrationOperationSummary(store, configuration.id),
+      ).toEqual({
+        reserved: 1,
+        completed: 0,
+      });
+      handle.pause();
+      expect(context.signal.aborted).toBe(true);
+      const settlementAbortedBeforeRelease = context.settlementSignal?.aborted;
+      expect(settlementAbortedBeforeRelease).toBe(false);
+      const beforeStaleWrite = store.read("stale-after-pause");
+      const beforeStaleEvents = store.events();
+      expect(() =>
+        context.store.compareAndSwap(
+          "stale-after-pause",
+          0,
+          {},
+          { kind: "fixture", at: new Date().toISOString() },
+        ),
+      ).toThrow("guard is stale");
+      expect(store.read("stale-after-pause")).toEqual(beforeStaleWrite);
+      expect(store.events()).toEqual(beforeStaleEvents);
+      expect(
+        await context.operations.perform(
+          { ...request, id: "after-pause" },
+          async () => calls++,
+        ),
+      ).toEqual({ state: "blocked", diagnostic: "pass-cancelled" });
+      expect(calls).toBe(0);
+      expect(store.read(afterPauseKey)).toEqual({ version: 0, value: null });
+      expect(store.events()).toEqual(beforeStaleEvents);
+      const pendingOwner = store.read(ownerKey);
+      expect(pendingOwner).toMatchObject({
+        version: 1,
+        value: { state: "active", ownerId: context.ownerId },
+      });
+      await expect(
+        runLocalOrchestrationPass({
+          configuration,
+          store,
+          tick: async () => {
+            competingTicks++;
+          },
+        }),
+      ).rejects.toThrow("service-already-owned");
+      expect(competingTicks).toBe(0);
+      expect(store.read(ownerKey)).toEqual(pendingOwner);
+      expect(completions).toBe(0);
+      release();
+      await waitForServiceCondition(() => handle.status().passes === 1);
+      expect(context.settlementSignal?.aborted).toBe(true);
+      expect(handle.status().state).toBe("paused");
+      expect(store.read(ownerKey)).toEqual(pendingOwner);
+      expect(store.read(operationKey)).toEqual(admittedReservation);
+      expect(store.read(ledgerKey)).toMatchObject({
+        version: 1,
+        value: { active: [{ id, passId: context.passId }], completed: 0 },
+      });
+      const events = store
+        .events()
+        .filter((event) => [ledgerKey, operationKey].includes(event.key));
+      expect(events.map(({ key, version }) => ({ key, version }))).toEqual([
+        { key: ledgerKey, version: 1 },
+        { key: operationKey, version: 1 },
+      ]);
+      expect(events[1]!.sequence).toBeGreaterThan(events[0]!.sequence);
+      const observed: R1bObservation = {
+        entries,
+        completions,
+        forbiddenCalls: calls + competingTicks,
+        ownerHeldWhilePending:
+          (pendingOwner.value as { state: unknown } | null)?.state === "active",
+        settlementAbortedBeforeRelease,
+        settlementAbortedAtCompletion,
+        outcome,
+        operations: readOrchestrationOperationSummary(store, configuration.id),
+        tombstoneState: (store.read(operationKey).value as { state: unknown })
+          .state,
+        eventKinds: events.map((event) => event.kind),
+      };
+      assertR1bObservation(observed, "pause");
+      let rejectedControls = 0;
+      for (const altered of [
+        { ...observed, entries: 0 },
+        { ...observed, forbiddenCalls: 1 },
+        { ...observed, ownerHeldWhilePending: false },
+        { ...observed, settlementAbortedBeforeRelease: true },
+        { ...observed, outcome: { state: "ready" as const, value: undefined } },
+      ]) {
+        expect(() => assertR1bObservation(altered, "pause")).toThrow();
+        rejectedControls++;
+      }
+      expect(rejectedControls).toBe(5);
+      await new Promise((resolve) =>
+        setTimeout(resolve, configuration.pollIntervalMs),
+      );
+      expect(ticks).toBe(1);
+      expect(handle.status().passes).toBe(1);
+      expect(() =>
+        reconcileOrchestrationOperation({
+          store,
+          workspaceId: configuration.id,
+          operationId: request.id,
+          evidenceDigest: "a".repeat(64),
+        }),
+      ).toThrow("stop-service-before-host-reconciliation");
+      expect(store.read(operationKey)).toEqual(admittedReservation);
+      await handle.stop();
+      expect(store.read(ownerKey)).toMatchObject({
+        version: 2,
+        value: { state: "released", ownerId: context.ownerId },
+      });
+      reconcileOrchestrationOperation({
+        store,
+        workspaceId: configuration.id,
+        operationId: request.id,
+        evidenceDigest: "a".repeat(64),
+      });
+      expect(
+        readOrchestrationOperationSummary(store, configuration.id),
+      ).toEqual({
+        reserved: 0,
+        completed: 1,
+      });
+      expect(store.read(operationKey)).toMatchObject({
+        version: 2,
+        value: { state: "reconciled", evidenceDigest: "a".repeat(64) },
+      });
+      const replayResults: R1bResult[] = [];
+      let replayEvaluations = 0;
+      successor = await startLocalOrchestrationService({
         configuration,
         store,
         tick: async (next) => {
-          expect(
-            await next.operations.perform(
-              {
-                id: "admitted-before-pause",
-                projectId: "app",
-                action: "discover",
-                intent: {},
-              },
-              async () => calls++,
-            ),
-          ).toMatchObject({ state: "blocked" });
+          for (const intent of [{}, { changed: true }]) {
+            replayResults.push(
+              await next.operations.perform(
+                { ...request, intent },
+                async () => calls++,
+              ),
+            );
+            replayEvaluations++;
+          }
         },
-      }),
-    ).resolves.toMatchObject({ state: "stopped" });
-    expect(calls).toBe(0);
+      });
+      handles.push(successor);
+      expect(successor.status().state).toBe("idle");
+      expect(store.read(`service-control/${namespace}`).value).toMatchObject({
+        paused: true,
+      });
+      await new Promise((resolve) =>
+        setTimeout(resolve, configuration.pollIntervalMs),
+      );
+      expect(replayEvaluations).toBe(0);
+      const beforeReplayEvents = store
+        .events()
+        .filter((event) => [ledgerKey, operationKey].includes(event.key));
+      successor.resume();
+      await waitForServiceCondition(() => replayEvaluations === 2);
+      await successor.stop();
+      expect(replayResults).toEqual([
+        {
+          state: "blocked",
+          diagnostic:
+            "reserved-outcome: reconcile canonical evidence; do not retry",
+        },
+        {
+          state: "blocked",
+          diagnostic: "operation-identity-conflicts-with-reserved-intent",
+        },
+      ]);
+      expect(replayEvaluations).toBe(2);
+      expect(calls).toBe(0);
+      expect(entries).toBe(1);
+      expect(completions).toBe(1);
+      expect(
+        store
+          .events()
+          .filter((event) => [ledgerKey, operationKey].includes(event.key)),
+      ).toEqual(beforeReplayEvents);
+    } finally {
+      release();
+      await handle.stop();
+      await successor?.stop();
+    }
   });
 
   it("refuses a foreign-host ownership record rather than stealing it on timeout", async () => {
