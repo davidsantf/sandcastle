@@ -1,0 +1,198 @@
+{
+  "schemaVersion": 1,
+  "evidenceKind": "synthetic-local-contract",
+  "policy": {
+    "revision": "1111111111111111111111111111111111111111111111111111111111111111",
+    "evaluatorDigest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "requiredLocalChecks": [
+      {
+        "id": "candidate-contract",
+        "command": [
+          "npx",
+          "--no-install",
+          "vitest",
+          "run",
+          "src/OrchestrationUpdateCoverage.test.ts"
+        ]
+      },
+      {
+        "id": "e-q1-regression",
+        "command": [
+          "npx",
+          "--no-install",
+          "vitest",
+          "run",
+          "src/InstructionEvaluation.test.ts",
+          "src/OrchestrationReviewEvidence.test.ts",
+          "src/MultiProjectHubs.test.ts"
+        ]
+      },
+      {
+        "id": "typecheck",
+        "command": ["npm", "run", "typecheck"]
+      }
+    ]
+  },
+  "baseline": {
+    "account": "fixture-account",
+    "projectId": "fixture-project",
+    "repository": "fixture/repository",
+    "scopes": ["src"],
+    "sourceRevision": "1b8899ed7523f4bb66b14b52501718df2f727e32",
+    "upstreamRevision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "contentDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "policyRevision": "1111111111111111111111111111111111111111111111111111111111111111",
+    "evaluatorDigest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "runtimeDefinitionDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "pluginManifestDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "candidate": {
+    "identity": {
+      "account": "fixture-account",
+      "projectId": "fixture-project",
+      "repository": "fixture/repository",
+      "scopes": ["src"],
+      "sourceRevision": "2222222222222222222222222222222222222222",
+      "upstreamRevision": "dddddddddddddddddddddddddddddddddddddddd",
+      "contentDigest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "policyRevision": "1111111111111111111111111111111111111111111111111111111111111111",
+      "evaluatorDigest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "runtimeDefinitionDigest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "pluginManifestDigest": "9999999999999999999999999999999999999999999999999999999999999999"
+    },
+    "owner": { "state": "known", "value": "fixture-maintainer" },
+    "license": { "state": "known", "value": "MIT (synthetic declaration)" },
+    "provenance": {
+      "state": "known",
+      "value": "Synthetic upstream/content pins; no fetch or attestation"
+    },
+    "permissionDelta": { "state": "known", "added": [], "removed": [] },
+    "requiredLocalCheckIds": [
+      "candidate-contract",
+      "e-q1-regression",
+      "typecheck"
+    ]
+  },
+  "cases": [
+    {
+      "id": "matched",
+      "mutation": "none",
+      "expected": "eligible-for-human-review"
+    },
+    {
+      "id": "missing-requirement",
+      "mutation": "missing-requirement",
+      "expected": "blocked"
+    },
+    {
+      "id": "duplicate-requirement",
+      "mutation": "duplicate-requirement",
+      "expected": "blocked"
+    },
+    {
+      "id": "missing-receipt",
+      "mutation": "missing-receipt",
+      "expected": "blocked"
+    },
+    {
+      "id": "duplicate-receipt",
+      "mutation": "duplicate-receipt",
+      "expected": "blocked"
+    },
+    {
+      "id": "unexpected-receipt",
+      "mutation": "unexpected-receipt",
+      "expected": "blocked"
+    },
+    { "id": "stale-source", "mutation": "stale-source", "expected": "blocked" },
+    { "id": "stale-policy", "mutation": "stale-policy", "expected": "blocked" },
+    {
+      "id": "evaluator-substitution",
+      "mutation": "evaluator-substitution",
+      "expected": "blocked"
+    },
+    {
+      "id": "runtime-mismatch",
+      "mutation": "runtime-mismatch",
+      "expected": "blocked"
+    },
+    {
+      "id": "manifest-mismatch",
+      "mutation": "manifest-mismatch",
+      "expected": "blocked"
+    },
+    {
+      "id": "scope-mismatch",
+      "mutation": "scope-mismatch",
+      "expected": "blocked"
+    },
+    {
+      "id": "account-mismatch",
+      "mutation": "account-mismatch",
+      "expected": "blocked"
+    },
+    {
+      "id": "content-mismatch",
+      "mutation": "content-mismatch",
+      "expected": "blocked"
+    },
+    {
+      "id": "upstream-mismatch",
+      "mutation": "upstream-mismatch",
+      "expected": "blocked"
+    },
+    { "id": "failed", "mutation": "failed", "expected": "blocked" },
+    { "id": "pending", "mutation": "pending", "expected": "blocked" },
+    { "id": "neutral", "mutation": "neutral", "expected": "blocked" },
+    {
+      "id": "unknown-result",
+      "mutation": "unknown-result",
+      "expected": "blocked"
+    },
+    {
+      "id": "unknown-coverage",
+      "mutation": "unknown-coverage",
+      "expected": "blocked"
+    },
+    {
+      "id": "zero-coverage",
+      "mutation": "zero-coverage",
+      "expected": "blocked"
+    },
+    {
+      "id": "missing-output",
+      "mutation": "missing-output",
+      "expected": "blocked"
+    },
+    {
+      "id": "wrong-command",
+      "mutation": "wrong-command",
+      "expected": "blocked"
+    },
+    {
+      "id": "unknown-owner",
+      "mutation": "unknown-owner",
+      "expected": "blocked"
+    },
+    {
+      "id": "unknown-license",
+      "mutation": "unknown-license",
+      "expected": "blocked"
+    },
+    {
+      "id": "unknown-provenance",
+      "mutation": "unknown-provenance",
+      "expected": "blocked"
+    },
+    {
+      "id": "unknown-permissions",
+      "mutation": "unknown-permissions",
+      "expected": "blocked"
+    },
+    {
+      "id": "expanded-permissions",
+      "mutation": "expanded-permissions",
+      "expected": "blocked"
+    }
+  ]
+}
