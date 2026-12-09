@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { get as httpGet } from "node:http";
 import { afterEach, expect, it } from "vitest";
+import { z } from "zod";
 import {
   dashboardHealth,
   readDashboardWorkspace,
@@ -17,7 +18,10 @@ import {
 import { createOrchestrationProposalQueue } from "./OrchestrationProposal.js";
 import { orchestrationServiceDigest } from "./OrchestrationOperations.js";
 import { nativePollKey } from "./OrchestrationNativeHost.js";
-import { githubWorkflowKey } from "./OrchestrationGithubWorkflow.js";
+import {
+  createGithubWorkflow,
+  githubWorkflowKey,
+} from "./OrchestrationGithubWorkflow.js";
 import {
   issueLimitsKey,
   nativeIssueIdentity,
@@ -225,6 +229,8 @@ it("shows an earlier unknown hold across source revisions without changing obser
   );
   f.put(githubWorkflowKey(f.config.id, "github", "306"), {
     proposalId: original.id,
+    configurationRevision: f.config.revision,
+    sourceRevision: original.sourceRevision,
     stage: "orchestration-planning",
     sync: "confirmed",
   });
@@ -244,6 +250,8 @@ it("shows an earlier unknown hold across source revisions without changing obser
   );
   f.put(githubWorkflowKey(f.config.id, "github", "306"), {
     proposalId: current.id,
+    configurationRevision: f.config.revision,
+    sourceRevision: current.sourceRevision,
     stage: "orchestration-reviewing",
     sync: "confirmed",
     review: {
@@ -304,6 +312,8 @@ it("shows verified catalog settlement ahead of retained hub status without unblo
     );
     f.put(githubWorkflowKey(f.config.id, "github", "306"), {
       proposalId: proposal.id,
+      configurationRevision: f.config.revision,
+      sourceRevision: proposal.sourceRevision,
       stage: "orchestration-planning",
       sync: "blocked",
       diagnostic: "Earlier uncertain outcome",
@@ -564,4 +574,547 @@ it("does not create directories or a ledger when a configured journal is missing
     }),
   ).rejects.toThrow();
   expect(fs.existsSync(parent)).toBe(false);
+});
+
+it("V1a isolates same-number issues by registered project/source and retains unknown accounting without effects", async () => {
+  const f = fixture({
+    account: "approved-account",
+    creditEnforcement: "none",
+    acceptResponseOvershoot: false,
+    maxCycles: 10,
+  });
+  try {
+    const config = updateWorkspaceConfiguration(
+      f.store,
+      f.config.revision,
+      (c) => ({
+        ...c,
+        projects: [
+          ...c.projects,
+          {
+            ...c.projects[0]!,
+            id: "web",
+            repositoryRoot: path.join(path.dirname(f.database), "web"),
+            hub: { kind: "github", repository: "fixture/web" },
+          },
+        ],
+        discovery: [
+          ...c.discovery,
+          {
+            ...f.source,
+            id: "web-source",
+            projectId: "web",
+            hub: { kind: "github", repository: "fixture/web" },
+          },
+        ],
+      }),
+    );
+    const queue = createOrchestrationProposalQueue({
+      store: f.store,
+      namespace: config.id,
+    });
+    for (const [sourceId, projectId] of [
+      ["github", "api"],
+      ["web-source", "web"],
+    ] as const) {
+      queue.ingest(
+        {
+          sourceId,
+          projectId,
+          id: "306",
+          kind: "issue",
+          title: `Issue ${projectId}`,
+          body: "private-body",
+          updatedAt: "2026-11-11T20:00:00Z",
+          url: `https://github.com/fixture/${projectId}/issues/306`,
+          revision: "a".repeat(64),
+          feedback: [],
+          dependencies: [],
+        },
+        config.revision,
+      );
+    }
+    const api = queue
+      .list()
+      .find(({ proposal }) => proposal.source.projectId === "api")!.proposal;
+    f.put(githubWorkflowKey(config.id, "github", "306"), {
+      proposalId: api.id,
+      configurationRevision: config.revision,
+      sourceRevision: api.sourceRevision,
+      stage: "orchestration-reviewing",
+      sync: "blocked",
+      diagnostic: "token=abc C:\\private\\path needs reconciliation",
+    });
+    const issue = nativeIssueIdentity(f.source.hub, "306");
+    f.put(issueLimitsKey(config.id, issue), {
+      schemaVersion: 1,
+      issue,
+      account: "approved-account",
+      creditEnforcement: "none",
+      historicalUsageKnown: false,
+      historicalNanoAiu: 0,
+      historicalCycles: 0,
+      cycles: [],
+      invocations: [],
+    });
+    const before = f.store.events();
+    const result = await readDashboardWorkspace({
+      name: "Same name",
+      database: f.database,
+    });
+    expect(result.proposals).toHaveLength(2);
+    expect(result.proposals[0]).toMatchObject({
+      summary: {
+        identity: {
+          workspace: config.id,
+          project: "api",
+          source: "github",
+          issue: "306",
+          configuration: config.revision,
+        },
+        stage: "orchestration-reviewing",
+        blocker: "[redacted] [local path] needs reconciliation",
+        cycles: undefined,
+        knownSpentCredits: 0,
+        usage: "unknown",
+        sourceUpdatedAt: "2026-11-11T20:00:00Z",
+        sourceRevision: "a".repeat(64),
+        freshness: "retained; provider freshness not checked",
+      },
+    });
+    expect(result.proposals[1]).toMatchObject({
+      summary: {
+        identity: { project: "web", source: "web-source" },
+        stage: "unknown",
+        cycles: undefined,
+        knownSpentCredits: undefined,
+        usage: "missing",
+        blocker: "No revision-bound workflow evidence recorded",
+      },
+    });
+    const summaries = result.proposals.map((p) => p.summary);
+    expect(new Set(summaries.map((s) => s.key)).size).toBe(2);
+    const renamed = await readDashboardWorkspace({
+      name: "Renamed",
+      database: f.database,
+    });
+    expect(renamed.proposals.map((p) => p.summary.key)).toEqual(
+      summaries.map((s) => s.key),
+    );
+    expect(JSON.stringify(result)).not.toMatch(
+      /private-body|token=abc|C:\\\\private/,
+    );
+    expect(f.store.events()).toEqual(before);
+  } finally {
+    f.store.close();
+  }
+});
+
+it("V1a refuses a journal changed during collection rather than combining old configuration with new evidence", async () => {
+  const f = fixture();
+  try {
+    f.put(`service-owner/${orchestrationServiceDigest(f.config.id)}`, {
+      state: "active",
+      pid: 12345,
+    });
+    const before = f.store.events().length;
+    await expect(
+      readDashboardWorkspace(
+        { name: "Fixture", database: f.database },
+        {
+          control: async () => {
+            updateWorkspaceConfiguration(f.store, f.config.revision, (c) => ({
+              ...c,
+              pollIntervalMs: c.pollIntervalMs + 1,
+            }));
+            return {
+              state: "idle",
+              ownerId: "fixture",
+              passes: 1,
+              diagnostic: "",
+              focus: f.config.focus,
+              operations: { reserved: 0, completed: 0 },
+              evidence: [],
+              lastFailure: null,
+              failureEvidence: "none",
+            };
+          },
+        },
+      ),
+    ).rejects.toThrow(
+      "Journal changed during collection; mixed evidence refused. Refresh to retry.",
+    );
+    expect(f.store.events()).toHaveLength(before + 1);
+    const service = await startOrchestrationDashboard({
+      workspaces: [{ name: "Fixture", database: f.database }],
+      port: 0,
+      read: (workspace) =>
+        readDashboardWorkspace(workspace, {
+          control: async () => {
+            f.put("fixture:changed-review", { revision: "new", findings: [] });
+            return {
+              state: "idle",
+              ownerId: "fixture",
+              passes: 1,
+              diagnostic: "",
+              focus: f.config.focus,
+              operations: { reserved: 0, completed: 0 },
+              evidence: [],
+              lastFailure: null,
+              failureEvidence: "none",
+            };
+          },
+        }),
+    });
+    try {
+      const payload = z
+        .object({
+          projects: z.array(z.record(z.string(), z.unknown())),
+        })
+        .parse(await (await fetch(service.url + "/api/state")).json());
+      expect(payload.projects[0]).toEqual({
+        name: "Fixture",
+        health: "error",
+        error:
+          "Journal changed during collection; mixed evidence refused. Refresh to retry.",
+      });
+    } finally {
+      await service.close();
+    }
+  } finally {
+    f.store.close();
+  }
+});
+
+it("V1a withholds a stale or cross-revision workflow and rejects unregistered issue scope", async () => {
+  const f = fixture();
+  try {
+    const queue = createOrchestrationProposalQueue({
+      store: f.store,
+      namespace: f.config.id,
+    });
+    const item = {
+      sourceId: "github",
+      projectId: "api",
+      id: "306",
+      kind: "issue" as const,
+      title: "Scoped correction",
+      body: "private",
+      updatedAt: "2026-11-11T20:00:00Z",
+      url: "https://github.com/fixture/api/issues/306",
+      revision: "a".repeat(64),
+      feedback: [],
+      dependencies: [],
+    };
+    const proposal = queue.ingest(item, f.config.revision);
+    const workflowKey = githubWorkflowKey(f.config.id, "github", "306");
+    for (const mismatch of [
+      {
+        sourceRevision: "b".repeat(64),
+        configurationRevision: f.config.revision,
+      },
+      { sourceRevision: proposal.sourceRevision, configurationRevision: 999 },
+    ]) {
+      f.put(workflowKey, {
+        proposalId: proposal.id,
+        stage: "orchestration-done",
+        sync: "confirmed",
+        ...mismatch,
+        review: { findings: [], revision: "c".repeat(40) },
+      });
+      const read = await readDashboardWorkspace({
+        name: "Fixture",
+        database: f.database,
+      });
+      expect(read.proposals[0]).toMatchObject({
+        effectiveState: "observed",
+        review: undefined,
+        summary: {
+          stage: "unknown",
+          blocker: "Workflow identity/revision does not match this observation",
+        },
+      });
+    }
+    updateWorkspaceConfiguration(f.store, f.config.revision, (c) => ({
+      ...c,
+      pollIntervalMs: c.pollIntervalMs + 1,
+    }));
+    const stale = await readDashboardWorkspace({
+      name: "Fixture",
+      database: f.database,
+    });
+    expect(stale.proposals[0]).toMatchObject({
+      summary: {
+        freshness: "stale configuration; retained history only",
+        stage: "unknown",
+      },
+    });
+    queue.ingest(
+      { ...item, sourceId: "unregistered", projectId: "unknown", id: "999" },
+      f.config.revision + 1,
+    );
+    const before = f.store.events();
+    const denied = await readDashboardWorkspace({
+      name: "Fixture",
+      database: f.database,
+    });
+    expect(denied.proposals.find((p) => p.issue === "999")).toMatchObject({
+      summary: {
+        stage: "unknown",
+        blocker: "Issue scope is not registered in the current configuration",
+        usage: "missing",
+      },
+    });
+    expect(f.store.events()).toEqual(before);
+  } finally {
+    f.store.close();
+  }
+});
+
+it("V1a never joins a rebound repository's ledger to historical same-number issues", async () => {
+  const f = fixture({
+    account: "approved-account",
+    creditEnforcement: "none",
+    acceptResponseOvershoot: false,
+    maxCycles: 10,
+  });
+  try {
+    createOrchestrationProposalQueue({
+      store: f.store,
+      namespace: f.config.id,
+    }).ingest(
+      {
+        sourceId: "github",
+        projectId: "api",
+        id: "306",
+        kind: "issue",
+        title: "Original repository",
+        body: "private",
+        updatedAt: "2026-11-11T20:00:00Z",
+        url: "https://github.com/fixture/api/issues/306",
+        revision: "a".repeat(64),
+        feedback: [],
+        dependencies: [],
+      },
+      f.config.revision,
+    );
+    const hub = {
+      kind: "github" as const,
+      repository: "fixture/replacement",
+    };
+    updateWorkspaceConfiguration(f.store, f.config.revision, (c) => ({
+      ...c,
+      projects: c.projects.map((p) => ({ ...p, hub })),
+      discovery: c.discovery.map((s) => ({ ...s, hub })),
+    }));
+    const issue = nativeIssueIdentity(hub, "306");
+    f.put(issueLimitsKey(f.config.id, issue), {
+      schemaVersion: 1,
+      issue,
+      account: "approved-account",
+      creditEnforcement: "none",
+      historicalUsageKnown: true,
+      historicalNanoAiu: 99e9,
+      historicalCycles: 7,
+      cycles: [],
+      invocations: [],
+    });
+    const before = f.store.events();
+    const result = await readDashboardWorkspace({
+      name: "Fixture",
+      database: f.database,
+    });
+    expect(result.proposals[0]).toMatchObject({
+      summary: {
+        cycles: undefined,
+        knownSpentCredits: undefined,
+        usage: "missing",
+        blocker: "Issue scope is not registered in the current configuration",
+      },
+      issueLimits: {
+        cyclesUsed: undefined,
+        knownSpentCredits: undefined,
+        remainingCredits: undefined,
+      },
+    });
+    expect(f.store.events()).toEqual(before);
+  } finally {
+    f.store.close();
+  }
+});
+
+it("V1a withholds stage and review inherited by the real workflow failure writer across proposal revisions", async () => {
+  const f = fixture();
+  try {
+    const queue = createOrchestrationProposalQueue({
+      store: f.store,
+      namespace: f.config.id,
+    });
+    const item = {
+      sourceId: "github",
+      projectId: "api",
+      id: "306",
+      kind: "issue" as const,
+      title: "Scoped correction",
+      body: "private",
+      updatedAt: "2026-11-11T20:00:00Z",
+      url: "https://github.com/fixture/api/issues/306",
+      revision: "a".repeat(64),
+      feedback: [],
+      dependencies: [],
+    };
+    const original = queue.ingest(item, f.config.revision);
+    const key = githubWorkflowKey(f.config.id, "github", "306");
+    f.put(key, {
+      proposalId: original.id,
+      configurationRevision: f.config.revision,
+      sourceRevision: original.sourceRevision,
+      stage: "orchestration-done",
+      sync: "confirmed",
+      review: {
+        revision: "c".repeat(40),
+        attempt: 1,
+        findings: ["old finding"],
+      },
+    });
+    const current = queue.ingest(
+      { ...item, revision: "b".repeat(64) },
+      f.config.revision,
+    );
+    const writer = createGithubWorkflow({
+      configuration: f.config,
+      store: f.store,
+      transport: async () => {
+        throw new Error("No provider request is permitted by this fixture");
+      },
+    });
+    writer.syncFailure(current);
+    const before = f.store.events();
+    const result = await readDashboardWorkspace({
+      name: "Fixture",
+      database: f.database,
+    });
+    expect(result.proposals.find((p) => p.id === current.id)).toMatchObject({
+      summary: {
+        stage: "unknown",
+        blocker: expect.stringContaining("uncertain"),
+      },
+      review: undefined,
+      stageOwner: undefined,
+      effectiveState: "blocked",
+    });
+    expect(f.store.events()).toEqual(before);
+  } finally {
+    f.store.close();
+  }
+});
+it("V1a serves actual SQLite issue summaries through read-only loopback API and withholds cross-issue accounting", async () => {
+  const f = fixture({
+    account: "approved-account",
+    creditEnforcement: "none",
+    acceptResponseOvershoot: false,
+    maxCycles: 10,
+  });
+  const queue = createOrchestrationProposalQueue({
+    store: f.store,
+    namespace: f.config.id,
+  });
+  const proposal = queue.ingest(
+    {
+      sourceId: "github",
+      projectId: "api",
+      id: "306",
+      kind: "issue",
+      title: "Actual local fixture",
+      body: "secret-body",
+      updatedAt: "2026-11-11T20:00:00Z",
+      url: "https://github.com/fixture/api/issues/306",
+      revision: "a".repeat(64),
+      feedback: [],
+      dependencies: [],
+    },
+    f.config.revision,
+  );
+  const issue = nativeIssueIdentity(f.source.hub, "306");
+  const ledger = {
+    schemaVersion: 1,
+    issue,
+    account: "approved-account",
+    creditEnforcement: "none",
+    historicalUsageKnown: true,
+    historicalNanoAiu: 12e9,
+    historicalCycles: 6,
+    cycles: [],
+    invocations: [],
+  };
+  const key = issueLimitsKey(f.config.id, issue);
+  f.put(key, { ...ledger, issue: nativeIssueIdentity(f.source.hub, "999") });
+  const wrong = await readDashboardWorkspace({
+    name: "Fixture",
+    database: f.database,
+  });
+  expect(wrong.proposals[0]?.summary).toMatchObject({
+    cycles: undefined,
+    knownSpentCredits: undefined,
+    usage: "missing",
+    accountingDiagnostic:
+      "Accounting identity does not match registered issue scope",
+  });
+  f.put(key, ledger);
+  f.put(githubWorkflowKey(f.config.id, "github", "306"), {
+    proposalId: proposal.id,
+    configurationRevision: f.config.revision,
+    sourceRevision: proposal.sourceRevision,
+    stage: "orchestration-reviewing",
+    sync: "confirmed",
+  });
+  const before = f.store.events();
+  const service = await startOrchestrationDashboard({
+    workspaces: [{ name: "Fixture", database: f.database }],
+    port: 0,
+  });
+  try {
+    const response = await fetch(service.url + "/api/state");
+    expect(response.status).toBe(200);
+    const payload = z
+      .object({
+        projects: z.array(
+          z.object({
+            proposals: z.array(
+              z.object({ summary: z.record(z.string(), z.unknown()) }),
+            ),
+            snapshot: z.object({ sequence: z.number() }),
+          }),
+        ),
+      })
+      .parse(await response.json());
+    expect(payload.projects[0]!.proposals[0]!.summary).toMatchObject({
+      cycles: 6,
+      knownSpentCredits: 12,
+      usage: "known",
+      stage: "orchestration-reviewing",
+      accountingAt: "2026-11-11T21:00:00.000Z",
+    });
+    expect(payload.projects[0]!.snapshot.sequence).toBe(
+      before.at(-1)?.sequence,
+    );
+    expect(JSON.stringify(payload)).not.toContain("secret-body");
+    expect(
+      (await fetch(service.url + "/api/state", { method: "POST" })).status,
+    ).toBe(405);
+    expect((await fetch(service.url + "/api/state?issue=999")).status).toBe(
+      404,
+    );
+    expect(
+      (
+        await fetch(service.url + "/api/state", {
+          headers: { Origin: "https://other.invalid" },
+        })
+      ).status,
+    ).toBe(403);
+    expect(f.store.events()).toEqual(before);
+  } finally {
+    await service.close();
+    f.store.close();
+  }
 });

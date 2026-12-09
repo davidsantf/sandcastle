@@ -23,7 +23,7 @@ let data,selection='',busy=false;
 const el=(tag,text,className)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(className)n.className=className;return n};
 const badge=(text)=>el('span',text,'pill '+text);
 const stamp=value=>value?new Date(value).toLocaleString(): 'No successful poll recorded';
-const selectedProjects=()=>data.projects.filter(p=>!$('project').value||p.name===$('project').value);
+const selectedProjects=()=>data.projects.filter(p=>!$('project').value||(p.workspaceKey||p.name)===$('project').value);
 function table(headings,rows){const wrap=el('div',undefined,'table-scroll'),t=el('table'),h=el('thead'),r=el('tr');headings.forEach(x=>r.append(el('th',x)));h.append(r);t.append(h);const b=el('tbody');rows.forEach(cells=>{const row=el('tr');cells.forEach((cell,index)=>{const td=el('td');td.dataset.label=headings[index];if(cell instanceof Node)td.append(cell);else td.textContent=cell;row.append(td)});b.append(row)});t.append(b);wrap.append(t);return wrap}
 function render(){
  const projects=selectedProjects();$('services').replaceChildren();$('issues').replaceChildren();$('timeline').replaceChildren();
@@ -38,18 +38,20 @@ function render(){
  }
  const issues=projects.flatMap(p=>(p.proposals||[]).filter(q=>$('history').checked||(q.currentConfiguration&&q.state!=='superseded')).map(q=>({p,q})));
  if(!issues.length)$('issues').append(el('div','No retained issues in this view. This is not a fresh remote eligibility check.','empty'));
- for(const {p,q} of issues){const button=el('button',undefined,'issue'+(selection===q.id?' selected':''));button.append(el('small',p.name+' · #'+q.issue),el('strong',q.title),badge(q.effectiveState||q.state));button.onclick=()=>{selection=q.id;render()};$('issues').append(button)}
- const chosen=issues.find(x=>x.q.id===selection);
+ for(const {p,q} of issues){const button=el('button',undefined,'issue'+(selection===q.summary.key?' selected':''));button.setAttribute('aria-pressed',String(selection===q.summary.key));button.append(el('small',p.name+' · '+q.summary.identity.project+' / '+q.summary.identity.source+' · #'+q.issue),el('strong',q.title),badge(q.summary.stage));button.onclick=()=>{selection=q.summary.key;render()};$('issues').append(button)}
+ const chosen=issues.find(x=>x.q.summary.key===selection);
  $('detail').replaceChildren();
  if(chosen){
-  const {p,q}=chosen;$('detail').append(el('h3',q.title));
+  const {p,q}=chosen;const s=q.summary;$('detail').append(el('h3',q.title));
+  $('detail').append(el('h4','Retained issue summary'),el('p',s.identity.workspace+' / '+s.identity.project+' / '+s.identity.source+' / #'+s.identity.issue+' · configuration '+s.identity.configuration,'hint'),el('p','Retained stage: '+s.stage),el('p',s.blocker),el('p',(s.cycles===undefined?'Issue cycles unknown':s.cycles+' issue cycles used')+(s.maxCycles===undefined?'':' · configured maximum '+s.maxCycles)),el('p',(s.knownSpentCredits===undefined?'No usage subtotal recorded':s.knownSpentCredits+' known AI credits (subtotal)')+' · total usage '+s.usage),el('p',s.accountingDiagnostic||'Retained accounting; not a current available balance','hint'),el('p','Source updated: '+stamp(s.sourceUpdatedAt)+' · source revision '+s.sourceRevision,'hint'),el('p','Observations retained at: '+(s.observationsAt?stamp(s.observationsAt):'unknown')+' · '+s.freshness,'hint'),el('p','Snapshot collected: '+stamp(p.snapshot.collectedAt)+' · journal sequence '+p.snapshot.sequence+'. Not a live provider/head or recovery qualification.','hint'));
+  $('detail').append(el('p','Workflow record: '+(s.workflowAt?stamp(s.workflowAt):'missing or not revision-bound')+' · accounting record: '+(s.accountingAt?stamp(s.accountingAt):'missing or out of scope'),'hint'));
   if(q.url){const a=el('a','Open source #'+q.issue);a.href=q.url;a.target='_blank';a.rel='noopener noreferrer';$('detail').append(a)}
   $('detail').append(el('p','Proposal '+q.id.slice(0,12)+' · '+q.state+' · configuration revision '+q.revision,'hint'));
   if(q.diagnostic)$('detail').append(el('p',q.diagnostic));
-  if(q.effectiveState!==q.state)$('detail').append(el('p','Effective state: '+q.effectiveState+' · stored observation: '+q.state));
-  if(q.stageOwner)$('detail').append(el('p','Stage owner: '+q.stageOwner+' · hub synchronization: '+q.workflowSync));
+  if(s.stage!=='unknown'&&q.effectiveState!==q.state)$('detail').append(el('p','Retained effective state: '+q.effectiveState+' · stored observation: '+q.state));
+  if(s.stage!=='unknown'&&q.stageOwner)$('detail').append(el('p','Retained stage role: '+q.stageOwner+' · hub synchronization: '+q.workflowSync));
   if(q.issueLimits){const limit=q.issueLimits;$('detail').append(el('h4','Cumulative issue limits'),el('p',(limit.limitCredits===undefined?'Budget not established':limit.limitCredits+' AI-credit budget')+' · '+(limit.remainingCredits===undefined?'Remaining unknown':limit.remainingCredits+' credits remaining')),el('p',(limit.knownSpentCredits===undefined?'No usage ledger':limit.knownSpentCredits+' known AI credits used (subtotal if accounting is incomplete)')+' · '+(limit.cyclesUsed===undefined?'Cycle count unknown':limit.cyclesUsed+' of '+limit.maxCycles+' issue cycles used')),el('p',limit.enforceability+' · response overshoot '+(limit.overshootAccepted?'accepted':'not accepted'),'hint'));if(limit.diagnostic)$('detail').append(el('p',limit.diagnostic))}
-  if(q.review){$('detail').append(el('h4','Review / fix run'),el('p','Run iteration '+q.review.iteration+' of '+q.review.limit+' · commit '+q.review.revision),el('p',q.review.trust,'hint'));q.review.findings.forEach(f=>$('detail').append(el('p',f)));if(q.review.reason)$('detail').append(el('p',q.review.reason))}
+  if(s.stage!=='unknown'&&q.review){$('detail').append(el('h4','Retained review / fix run'),el('p','Run iteration '+q.review.iteration+' of '+q.review.limit+' · recorded commit '+q.review.revision),el('p',q.review.trust+'; current provider head not checked','hint'));q.review.findings.forEach(f=>$('detail').append(el('p',f)));if(q.review.reason)$('detail').append(el('p',q.review.reason))}
   $('detail').append(el('h4','Agent phase evidence'));
   if(!p.phases.length)$('detail').append(el('p','No native worker launch recorded for this workspace.'));
   for(const phase of p.phases){$('detail').append(el('p',phase.agent+' · '+phase.stage+' · '+phase.outcome+' · '+stamp(phase.at)+' (workspace launch history; not necessarily this issue)'));if(phase.diagnostic)$('detail').append(el('p',phase.diagnostic))}
@@ -65,8 +67,8 @@ function render(){
 async function refresh(){if(busy)return;busy=true;$('refresh').disabled=true;try{
  const response=await fetch('/api/state',{cache:'no-store',signal:AbortSignal.timeout(30000)});if(!response.ok)throw Error('Status request failed ('+response.status+').');data=await response.json();
  const current=$('project').value;$('project').replaceChildren(el('option','All projects'));$('project').firstChild.value='';
- data.projects.forEach(p=>{const option=el('option',p.name);option.value=p.name;$('project').append(option)});$('project').value=current;
- $('error').hidden=true;$('updated').textContent='Updated '+stamp(data.updatedAt)+' · refreshes every 15s';render();
+ data.projects.forEach(p=>{const option=el('option',p.name);option.value=p.workspaceKey||p.name;$('project').append(option)});$('project').value=current;
+ $('error').hidden=true;$('updated').textContent='Collected '+stamp(data.updatedAt)+' · cached up to 10s; refreshes every 15s';render();
  }catch(error){$('error').hidden=false;$('error').textContent='Cannot refresh: '+error.message+' Last successful view, if any, is retained and may be stale.';$('updated').textContent='Refresh failed · '+new Date().toLocaleTimeString();if(!data)$('services').replaceChildren(el('div','No status loaded. Check the local dashboard process and canonical journal availability.','empty'))}finally{busy=false;$('refresh').disabled=false}}
 $('project').onchange=render;$('history').onchange=render;$('refresh').onclick=refresh;refresh();setInterval(refresh,15000);
 `;

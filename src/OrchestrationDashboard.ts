@@ -5,7 +5,9 @@ import { z } from "zod";
 import {
   OrchestrationWorkspaceStore,
   readWorkspaceConfiguration,
+  workspaceConfigurationKey,
 } from "./OrchestrationWorkspace.js";
+import { parseWorkspaceConfiguration } from "./OrchestrationWorkspaceContract.js";
 import {
   createOrchestrationProposalQueue,
   priorProposalExecutionHold,
@@ -76,6 +78,8 @@ const sourceUrl = (value: string) => {
     ? url.href
     : undefined;
 };
+const mixedEvidence =
+  "Journal changed during collection; mixed evidence refused. Refresh to retry.";
 export function dashboardHealth(
   state: string,
   lastPoll: string | undefined,
@@ -100,7 +104,12 @@ export async function readDashboardWorkspace(
     readOnly: true,
   });
   try {
+    const watermark = store.recentEvents(1)[0]?.sequence ?? 0;
     const config = readWorkspaceConfiguration(store);
+    const configurationHistory = store.inspectRecordHistory(
+      workspaceConfigurationKey,
+    );
+    const workspaceKey = digest([workspace.database, config.id]);
     const suffix = orchestrationServiceDigest(config.id);
     const owner = optionalRecord(store.read(`service-owner/${suffix}`).value);
     let state = owner.state === "active" ? "offline" : "not-running";
@@ -143,10 +152,12 @@ export async function readDashboardWorkspace(
           "Native CLI launch provenance, not independent backend attestation",
       };
     });
-    const entries = createOrchestrationProposalQueue({
+    const queue = createOrchestrationProposalQueue({
       store,
       namespace: config.id,
-    }).list();
+    });
+    const entries = queue.list();
+    const observationsAt = store.inspectRecordHistory(queue.key)[0]?.at;
     const proposals = entries.map(({ proposal }) => {
       const project = config.projects.find(
         (project) => project.id === proposal.source.projectId,
@@ -187,9 +198,77 @@ export async function readDashboardWorkspace(
           ),
         ).value,
       );
-      const relevantWorkflow =
-        workflow.proposalId === proposal.id ? workflow : {};
-      const review = optionalRecord(relevantWorkflow.review);
+      const source = config.discovery.find(
+        (source) =>
+          source.id === proposal.source.sourceId &&
+          source.projectId === proposal.source.projectId,
+      );
+      const historicalConfiguration = configurationHistory.find(
+        (row) =>
+          optionalRecord(row.value).revision === proposal.configurationRevision,
+      );
+      const originalConfiguration = historicalConfiguration
+        ? parseWorkspaceConfiguration(historicalConfiguration.value)
+        : undefined;
+      const originalProject = originalConfiguration?.projects.find(
+        (p) => p.id === proposal.source.projectId,
+      );
+      const originalSource = originalConfiguration?.discovery.find(
+        (s) =>
+          s.id === proposal.source.sourceId &&
+          s.projectId === proposal.source.projectId,
+      );
+      const scoped = Boolean(
+        project &&
+        source &&
+        originalProject &&
+        originalSource &&
+        nativeIssueIdentity(project.hub, proposal.source.id) ===
+          nativeIssueIdentity(source.hub, proposal.source.id) &&
+        nativeIssueIdentity(project.hub, proposal.source.id) ===
+          nativeIssueIdentity(originalProject.hub, proposal.source.id) &&
+        nativeIssueIdentity(project.hub, proposal.source.id) ===
+          nativeIssueIdentity(originalSource.hub, proposal.source.id),
+      );
+      const accountingScoped =
+        scoped &&
+        project !== undefined &&
+        limits?.issue === nativeIssueIdentity(project.hub, proposal.source.id);
+      const configurationCurrent =
+        proposal.configurationRevision === config.revision;
+      const workflowMatches =
+        scoped &&
+        configurationCurrent &&
+        workflow.proposalId === proposal.id &&
+        workflow.sourceRevision === proposal.sourceRevision &&
+        workflow.configurationRevision === proposal.configurationRevision;
+      const relevantWorkflow = workflowMatches ? workflow : {};
+      const workflowHistory = store.inspectRecordHistory(
+        githubWorkflowKey(
+          config.id,
+          proposal.source.sourceId,
+          proposal.source.id,
+        ),
+      );
+      const fieldBound = (field: "stage" | "review") => {
+        if (!workflowMatches || workflow[field] === undefined) return false;
+        const selected = digest(workflow[field]);
+        for (const row of workflowHistory) {
+          const value = optionalRecord(row.value);
+          if (digest(value[field] ?? null) !== selected) return true;
+          if (
+            value.proposalId !== proposal.id ||
+            value.sourceRevision !== proposal.sourceRevision ||
+            value.configurationRevision !== proposal.configurationRevision
+          )
+            return false;
+        }
+        return workflowHistory.length < 200;
+      };
+      const stageBound = fieldBound("stage");
+      const review = fieldBound("review")
+        ? optionalRecord(relevantWorkflow.review)
+        : {};
       const workflowDiagnostic = clean(relevantWorkflow.diagnostic);
       const proposalDiagnostic = clean(proposal.diagnostic);
       const effectiveState =
@@ -198,15 +277,92 @@ export async function readDashboardWorkspace(
         proposal.status === "blocked" ||
         relevantWorkflow.sync === "blocked"
           ? "blocked"
-          : clean(relevantWorkflow.stage) || proposal.status;
+          : (stageBound ? clean(relevantWorkflow.stage) : "") ||
+            proposal.status;
       return {
         id: proposal.id,
+        summary: {
+          key: digest([
+            workspaceKey,
+            proposal.source.projectId,
+            proposal.source.sourceId,
+            proposal.source.id,
+            proposal.configurationRevision,
+            proposal.id,
+          ]),
+          identity: {
+            workspace: clean(config.id, 100),
+            project: clean(proposal.source.projectId, 100),
+            source: clean(proposal.source.sourceId, 100),
+            issue: clean(proposal.source.id, 100),
+            configuration: proposal.configurationRevision,
+          },
+          stage: stageBound ? clean(workflow.stage) || "unknown" : "unknown",
+          blocker: !scoped
+            ? !originalConfiguration
+              ? "Original configuration evidence is missing or pruned; issue scope is unverified"
+              : "Issue scope is not registered in the current configuration"
+            : !configurationCurrent
+              ? "Configuration changed; retained history is not current work"
+              : !workflowMatches
+                ? Object.keys(workflow).length
+                  ? "Workflow identity/revision does not match this observation"
+                  : "No revision-bound workflow evidence recorded"
+                : prior
+                  ? "Earlier issue execution is unresolved; retained hold remains"
+                  : workflowDiagnostic ||
+                    (!stageBound
+                      ? "Stage provenance is missing, inherited or pruned"
+                      : "") ||
+                    proposalDiagnostic ||
+                    (["unknown", "blocked"].includes(proposal.status)
+                      ? `Retained observation is ${proposal.status}`
+                      : relevantWorkflow.sync === "blocked"
+                        ? "Hub synchronization is blocked"
+                        : "No blocker recorded; not a live readiness check"),
+          cycles: accountingScoped ? spending?.cyclesUsed : undefined,
+          maxCycles: config.runtime.issueLimits?.maxCycles,
+          knownSpentCredits:
+            accountingScoped && spending
+              ? spending.knownSpentNanoAiu / 1e9
+              : undefined,
+          usage:
+            !accountingScoped || !spending
+              ? "missing"
+              : spending.spentNanoAiu === undefined || !limitsMatchPolicy
+                ? "unknown"
+                : "known",
+          accountingDiagnostic:
+            !accountingScoped && limits
+              ? "Accounting identity does not match registered issue scope"
+              : scoped
+                ? clean(
+                    !limitsMatchPolicy && limits
+                      ? "Retained accounting does not match current account/policy"
+                      : spending?.diagnostic ||
+                          (!spending ? "Issue accounting is missing" : ""),
+                  )
+                : "No accounting joined outside registered scope",
+          sourceUpdatedAt: proposal.source.updatedAt,
+          sourceRevision: clean(proposal.sourceRevision, 128),
+          observationsAt,
+          workflowAt: workflowMatches ? workflowHistory[0]?.at : undefined,
+          accountingAt:
+            accountingScoped && limits
+              ? store.inspectRecordHistory(
+                  issueLimitsKey(config.id, limits.issue),
+                )[0]?.at
+              : undefined,
+          freshness: configurationCurrent
+            ? "retained; provider freshness not checked"
+            : "stale configuration; retained history only",
+        },
         issue: proposal.source.id,
         url: sourceUrl(proposal.source.url),
         title: clean(proposal.source.title, 250),
         state: proposal.status,
         effectiveState,
-        stageOwner: relevantWorkflow.stage
+        stageOwner: stageBound
           ? workflowOwner(String(relevantWorkflow.stage))
           : undefined,
         revision: proposal.configurationRevision,
@@ -239,25 +395,30 @@ export async function readDashboardWorkspace(
                 "monthly-allowance",
               maxCycles: config.runtime.issueLimits.maxCycles,
               limitCredits:
+                accountingScoped &&
                 config.runtime.issueLimits.creditEnforcement !== "none" &&
                 limits?.limitNanoAiu !== undefined
                   ? limits.limitNanoAiu / 1e9
                   : undefined,
-              knownSpentCredits: spending
-                ? spending.knownSpentNanoAiu / 1e9
-                : undefined,
+              knownSpentCredits:
+                accountingScoped && spending
+                  ? spending.knownSpentNanoAiu / 1e9
+                  : undefined,
               remainingCredits:
+                !accountingScoped ||
                 config.runtime.issueLimits.creditEnforcement === "none" ||
                 !limitsMatchPolicy ||
                 spending?.remainingNanoAiu === undefined
                   ? undefined
                   : spending.remainingNanoAiu / 1e9,
-              cyclesUsed: spending?.cyclesUsed,
+              cyclesUsed: accountingScoped ? spending?.cyclesUsed : undefined,
               diagnostic:
-                limits && !limitsMatchPolicy
-                  ? "Retained issue accounting does not match the current verified allowance/account; no available balance is established"
-                  : (spending?.diagnostic ??
-                    "Issue ledger is not initialized; no spending or remaining balance is established"),
+                limits && !accountingScoped
+                  ? "Accounting identity does not match registered issue scope"
+                  : limits && !limitsMatchPolicy
+                    ? "Retained issue accounting does not match the current verified allowance/account; no available balance is established"
+                    : (spending?.diagnostic ??
+                      "Issue ledger is not initialized; no spending or remaining balance is established"),
             }
           : undefined,
         review: Object.keys(review).length
@@ -343,8 +504,17 @@ export async function readDashboardWorkspace(
       if (diagnostic && !blockers.includes(diagnostic))
         blockers.push(diagnostic);
     }
+    if ((store.recentEvents(1)[0]?.sequence ?? 0) !== watermark)
+      throw new Error(mixedEvidence);
     return {
       name: workspace.name,
+      workspaceKey,
+      snapshot: {
+        sequence: watermark,
+        collectedAt: new Date(options.now ?? Date.now()).toISOString(),
+        boundary:
+          "Unchanged journal during collection; not live provider or process attestation",
+      },
       id: config.id,
       health,
       serviceState: state,
@@ -427,12 +597,14 @@ export async function startOrchestrationDashboard(options: {
       configured.workspaces.map(async (workspace) => {
         try {
           return await (options.read ?? readDashboardWorkspace)(workspace);
-        } catch {
+        } catch (error) {
           return {
             name: workspace.name,
             health: "error",
             error:
-              "Canonical journal unavailable or invalid. Inspect local status; no repair attempted.",
+              error instanceof Error && error.message === mixedEvidence
+                ? mixedEvidence
+                : "Canonical journal unavailable or invalid. Inspect local status; no repair attempted.",
           };
         }
       }),
