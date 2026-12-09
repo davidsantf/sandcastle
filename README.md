@@ -193,8 +193,13 @@ of review correctness or backend execution.
 Initial-loop reviewers also receive a producer-specific version-1 binding in
 the host verification artifact, including after repair. It captures the actual
 request and host validation; unavailable optional metadata stays explicitly
-`null`, without inventing post-PR merge provenance or changing publication gates.
-Typed initial-loop verdicts are not yet enabled.
+`null`, without inventing post-PR merge provenance. Newly dispatched initial and
+repaired reviews require the same exact-envelope typed assessment; empty legacy
+findings alone cannot become clean. Marked retained reviews revalidate the raw
+receipt and typed outcome before clean reuse, automatic publication readiness or
+explicit reviewed publication. Unmarked historical records retain their legacy
+mode without backfill or replay. These checks do not grant publication authority
+or independent proof.
 See the [worker lifecycle configuration](docs/agents/orchestration-workspace.md#post-publication-conflict-and-feedback-handoff).
 
 Optional revisioned `runtime.issueLimits` adds cumulative **per-issue** AI-credit

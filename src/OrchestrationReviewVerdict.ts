@@ -155,3 +155,23 @@ If not assessed, execution failed, or the outcome is uncertain, use instead:
 Choose one outcome literal, not the pipe-separated example. Keep outer findings
 empty for these outcomes. Retain the normal outer receipt and amendment contract.
 This assessment grants no approval, backend attestation or publication authority.`;
+
+// Initial reviews have a verify wrapper, not post-PR implementation provenance.
+export const initialReviewInstructions = `
+TYPED INITIAL REVIEW CONTRACT (version 1):
+The completed outer receipt's artifact must be exactly one raw JSON object,
+without Markdown fences, duplicate keys, trailing material or extra properties.
+Read reviewContract.envelopeDigest alongside evidenceBinding in artifacts.verify.
+Copy that exact host-supplied digest into envelopeDigest and every item.
+An assessed result is:
+{"schemaVersion":1,"outcome":"assessed","envelopeDigest":"<host digest>","coverage":"complete","summary":"<nonempty assessment>","findings":[],"refutations":[]}
+Each actionable finding or separate refutation is
+{"text":"<concrete evidence>","envelopeDigest":"<host digest>"}.
+Set the outer receipt findings to exactly the typed findings' text array.
+Only claim complete coverage after evaluating the entire captured scope.
+If not assessed, execution failed, or the outcome is uncertain, use instead:
+{"schemaVersion":1,"outcome":"not_assessed|execution_error|unknown","envelopeDigest":"<host digest>","reason":"<nonempty reason>"}
+Choose one outcome literal, not the pipe-separated example. Keep outer findings
+empty for these outcomes. Retain the normal outer receipt and amendment contract.
+Unavailable optional host facts remain unavailable; do not invent provenance.
+This assessment grants no approval, backend attestation or publication authority.`;
