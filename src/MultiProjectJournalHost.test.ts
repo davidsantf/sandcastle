@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import {
   MultiProjectJournal,
+  type OrchestrationHostEvent,
+  type OrchestrationHostRecord,
   type OrchestrationLease,
 } from "./MultiProjectJournal.js";
 import { digest, parseOrchestrationCatalog } from "./MultiProjectProtocol.js";
@@ -78,6 +80,261 @@ const evidence = (
 };
 
 describe("fenced same-database host records", () => {
+  describe("R1a deterministic journal guard conformance", () => {
+    const run = "r1a-guard-trace";
+    const keys = Array.from(
+      { length: 10 },
+      (_, index) => `r1a:${digest(`logical-key-${index}`)}`,
+    );
+    type Transition = {
+      key: string;
+      expectedVersion: number;
+      value: { id: string; transition: number };
+      event: { id: string; kind: string; predecessor: number };
+      recorded: number;
+    };
+    // Round-robin delivery: ten keys, each with ten declared transitions.
+    // Expectations never depend on journal output or successful-write counts.
+    const trace: Transition[] = Array.from({ length: 100 }, (_, index) => {
+      const expectedVersion = Math.floor(index / 10);
+      const id = `r1a-key-${index % 10}-transition-${expectedVersion + 1}`;
+      return {
+        key: keys[index % 10]!,
+        expectedVersion,
+        value: { id, transition: expectedVersion + 1 },
+        event: { id, kind: "r1a-transition", predecessor: expectedVersion },
+        recorded: 100 + index,
+      };
+    });
+    type Observation = {
+      records: { key: string; record: OrchestrationHostRecord }[];
+      events: OrchestrationHostEvent[];
+    };
+    const expected = (count: number): Observation => {
+      const prefix = trace.slice(0, count);
+      return {
+        records: keys.map((key) => {
+          const last = prefix.filter((entry) => entry.key === key).at(-1);
+          return {
+            key,
+            record: last
+              ? { version: last.expectedVersion + 1, value: last.value }
+              : { version: 0, value: null },
+          };
+        }),
+        events: prefix.map((entry, index) => ({
+          sequence: index + 1,
+          run,
+          key: entry.key,
+          version: entry.expectedVersion + 1,
+          value: entry.value,
+          event: entry.event,
+          recorded: entry.recorded,
+        })),
+      };
+    };
+    const observe = (journal: MultiProjectJournal): Observation => ({
+      records: keys.map((key) => ({
+        key,
+        record: journal.readHostRecord(key),
+      })),
+      events: journal.hostEvents(run),
+    });
+    const assertTrace = (observation: Observation, count: number) =>
+      expect(observation).toEqual(expected(count));
+    const write = (
+      journal: MultiProjectJournal,
+      lease: OrchestrationLease,
+      entry: Transition,
+    ) =>
+      journal.compareAndSwapHostRecord(
+        run,
+        lease,
+        entry.key,
+        entry.expectedVersion,
+        entry.value,
+        entry.event,
+      );
+
+    it("rejects altered observations with discriminating oracle controls", () => {
+      const file = database();
+      let now = 100;
+      const journal = open(file, () => now);
+      const lease = journal.claim(100_000);
+      journal.initialize(catalog(run), lease);
+      for (const entry of trace.slice(0, 10)) {
+        now = entry.recorded;
+        expect(write(journal, lease, entry)).toBe(true);
+      }
+      const fixture = new DatabaseSync(file);
+      try {
+        fixture.exec(`
+          CREATE TRIGGER fail_r1a_control BEFORE UPDATE ON host_records
+          BEGIN SELECT RAISE(ABORT,'R1a control abort'); END;
+        `);
+        now = trace[10]!.recorded;
+        expect(() => write(journal, lease, trace[10]!)).toThrow(
+          "R1a control abort",
+        );
+        fixture.exec("DROP TRIGGER fail_r1a_control");
+      } finally {
+        fixture.close();
+      }
+      const observation = observe(journal);
+      assertTrace(observation, 10);
+      const controls: {
+        name: string;
+        alter: (copy: Observation) => void;
+      }[] = [
+        {
+          name: "duplicate event",
+          alter: (copy) => copy.events.push(copy.events[0]!),
+        },
+        { name: "missing event", alter: (copy) => copy.events.pop() },
+        {
+          name: "wrong projection version",
+          alter: (copy) => {
+            copy.records[0]!.record.version += 1;
+          },
+        },
+        {
+          name: "wrong projection value",
+          alter: (copy) => {
+            copy.records[0]!.record.value = { wrong: true };
+          },
+        },
+        {
+          name: "wrong event version",
+          alter: (copy) => {
+            copy.events[0]!.version += 1;
+          },
+        },
+        {
+          name: "wrong event value",
+          alter: (copy) => {
+            copy.events[0]!.value = { wrong: true };
+          },
+        },
+        {
+          name: "wrong event ID/payload",
+          alter: (copy) => {
+            copy.events[0]!.event = { id: "wrong" };
+          },
+        },
+        {
+          name: "reordered events",
+          alter: (copy) => copy.events.reverse(),
+        },
+        {
+          name: "leaked aborted write",
+          alter: (copy) => copy.events.push(expected(11).events[10]!),
+        },
+      ];
+      for (const control of controls) {
+        const copy = structuredClone(observation);
+        control.alter(copy);
+        expect(() => assertTrace(copy, 10), control.name).toThrow();
+      }
+      assertTrace(observe(journal), 10);
+    });
+
+    it("retains exactly 100 logical events through contested CAS, abort and reopen", () => {
+      const file = database();
+      let now = 0;
+      let handles = [open(file, () => now), open(file, () => now)];
+      let lease = handles[0]!.claim(100);
+      handles[0]!.initialize(catalog(run), lease);
+      const check = (count: number) => {
+        for (const journal of handles) assertTrace(observe(journal), count);
+      };
+      const rejectOwner = (
+        journal: MultiProjectJournal,
+        oldLease: OrchestrationLease,
+        entry: Transition,
+        count: number,
+      ) => {
+        expect(() => write(journal, oldLease, entry)).toThrow(
+          "orchestration lease lost",
+        );
+        check(count);
+      };
+      const reopen = (count: number) => {
+        const oldLease = lease;
+        handles[0]!.release(lease);
+        for (const journal of handles) {
+          journal.close();
+          journals.splice(journals.indexOf(journal), 1);
+        }
+        handles = [open(file, () => now), open(file, () => now)];
+        lease = handles[0]!.claim(100_000);
+        handles[0]!.initialize(catalog(run), lease);
+        check(count);
+        rejectOwner(handles[1]!, oldLease, trace[count] ?? trace[0]!, count);
+      };
+
+      check(0);
+      expect(() => handles[1]!.claim(100_000)).toThrow(
+        "orchestration host already active",
+      );
+      check(0);
+      const expired = lease;
+      now = 100;
+      rejectOwner(handles[0]!, expired, trace[0]!, 0);
+      lease = handles[1]!.claim(100_000);
+      rejectOwner(handles[0]!, expired, trace[0]!, 0);
+
+      for (const [index, entry] of trace.entries()) {
+        now = entry.recorded;
+        // Both independently opened handles read before either writes.
+        const before = expected(index).records.find(
+          (record) => record.key === entry.key,
+        )!.record;
+        for (const journal of handles)
+          expect(journal.readHostRecord(entry.key)).toEqual(before);
+        const first = handles[index % 2]!;
+        const second = handles[(index + 1) % 2]!;
+        const premature = trace[index + 10];
+        if (premature) {
+          expect(write(second, lease, premature)).toBe(false);
+          check(index);
+        }
+        if (index === 37) {
+          const fixture = new DatabaseSync(file);
+          try {
+            fixture.exec(`
+              CREATE TRIGGER fail_r1a_projection BEFORE UPDATE ON host_records
+              BEGIN SELECT RAISE(ABORT,'R1a projection failure'); END;
+            `);
+            expect(() => write(first, lease, entry)).toThrow(
+              "R1a projection failure",
+            );
+            check(index);
+            fixture.exec("DROP TRIGGER fail_r1a_projection");
+          } finally {
+            fixture.close();
+          }
+          // Real close/reopen before retry must retain only the predecessor.
+          reopen(index);
+        }
+        const contenderOrder = index % 2;
+        const results = [
+          write(handles[contenderOrder]!, lease, entry),
+          write(handles[1 - contenderOrder]!, lease, {
+            ...entry,
+            value: { ...entry.value, id: `loser-${entry.value.id}` },
+            event: { ...entry.event, id: `loser-${entry.event.id}` },
+          }),
+        ];
+        expect(results).toEqual([true, false]);
+        check(index + 1);
+        expect(write(handles[1 - contenderOrder]!, lease, entry)).toBe(false);
+        check(index + 1);
+        if ([25, 50, 75].includes(index + 1)) reopen(index + 1);
+      }
+      reopen(100);
+    });
+  });
+
   it("atomically stores a versioned record and append-only evidence", () => {
     const journal = open();
     const lease = journal.claim(1_000);
