@@ -94,6 +94,15 @@ and checks existing authenticated status controls; it never starts agents,
 approves work, or repairs stopped services. It refreshes every 15 seconds,
 labels retained observations separately from current eligibility, and shows
 unknown launches, local validation (not independent review), and recent events.
+Issue summaries are keyed by workspace/project/source/issue/configuration rather
+than display names. They show retained stage/blocker, durable issue cycles,
+known/unknown usage and separate source/record/collection timestamps. Missing or
+revision-mismatched workflow evidence is unknown; collection refuses a journal
+that changes while being read. Cached collections can be up to 10 seconds old.
+Historical destinations and stage/review origins are checked within 200 retained
+events per record; missing/pruned or inherited provenance remains unverified.
+These summaries are not live provider/head, process or recovery qualification,
+and do not add controls or evidence-body navigation.
 Source text is rendered as text; runtime secrets and raw issue bodies are omitted.
 Keep this personal host configuration outside the repository. Stop the
 dashboard with Ctrl+C; restart with the same command and canonical databases.

@@ -51,6 +51,23 @@ in the slice proposal rather than inserting placeholders or weakening validation
 
 ## Subsequent dependency order
 
+### Partial V1a prerequisite amendment - December 9, 2026
+
+The user's `approve narrow readonly` explicitly permits one retained issue-summary
+projection before full R conformance, under the exact S8 proposal and concrete
+approval. Reuse the Dashboard reader/page/tests. Bind selection and joins to
+registered workspace/project/source/issue/configuration; show retained stage,
+blocker, cycles, known/unknown usage and source/record freshness. Reject collection
+if the append-only journal watermark changes, rather than returning mixed values.
+Missing or mismatched workflow/accounting evidence remains explicit.
+
+Local reader/API/UI negatives and independent review qualify only this bounded
+view. Full R, full V1/V2 and recovery/owner/effect qualification remain separate.
+No seven-panel completion, evidence-body navigation, redesign, controls, provider
+polling, live attestation or authority expansion. This exception does not amend
+other prerequisites in the table. Issue44 admits cycle8/10, preserving all prior
+history and two remaining cycles; no automatic continuation.
+
 | Slice                      | Prerequisites                        | Targets / expected evidence                                                                                         |
 | -------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
 | E1b initial-review binding | E1a                                  | NativeReview/Dispatch producers, identity/validation drift tests; same captured contract                            |
@@ -60,6 +77,7 @@ in the slice proposal rather than inserting placeholders or weakening validation
 | Q1 evaluator contract      | Reviewed E contracts                 | InstructionEvaluation helper/fixtures; 36 accounted scheduled attempts, frozen variants/holdout, no model execution |
 | Q2 verified no-op          | Caller-specific failure + Q1         | Worker commit helper/call sites, host unchanged-source/acceptance tests                                             |
 | V1 scoped read model       | E IDs + R conformance                | Dashboard reader/tests, canonical joins, consistent snapshot and bounded scoped evidence endpoint                   |
+| Partial V1a issue summary  | Dec 9 exception + reader negatives   | Existing Dashboard reader/page/tests; scoped retained summary only, not full V1/R                                   |
 | V2 presentation            | V1                                   | DashboardPage/tests, seven panels, keyboard/narrow viewport, stale/unknown displays                                 |
 | C1 measurement/capsule     | E access + Q1 + authoritative tokens | RoleCapsule/usage/provider fixtures; separate approved trials for proposed thresholds                               |
 | P1 update coverage         | E + Q1                               | Read-only update manifest; existing pinning/hub tests, provider-specific required check identity                    |

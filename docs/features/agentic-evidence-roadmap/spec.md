@@ -114,6 +114,15 @@ a discriminating failure; PID-only liveness alone does not prove unsafe takeover
 
 ### V: Evidence-backed read-only visualization
 
+**User-directed amendment, December 9, 2026:** `approve narrow readonly`
+authorizes partial V1a retained issue summaries before full R conformance.
+This exception covers only workspace/project/source/issue/configuration-keyed
+stage/blocker, durable cycles, known/unknown usage and record/source freshness,
+with reader-specific scope, mixed-state refusal, redaction and zero-effect
+negatives. It does not qualify recovery or complete V-01 through V-05. Full R
+gaps, full V1/V2, seven panels and scoped evidence navigation remain open.
+No controls, live provider polling/attestation or authority changes are included.
+
 V-01. Extend current read-only dashboard with stable workspace/project/source/
 issue/task/operation identities, not display-name or proposal-only joins.
 Expose configured individual/integrated relationships and distinguish contract
