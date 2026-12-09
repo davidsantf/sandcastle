@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { run } from "./run.js";
+import { parseWorkspaceConfiguration } from "./OrchestrationWorkspaceContract.js";
 import { noSandbox } from "./sandboxes/no-sandbox.js";
 import {
   createDevsquadOrchestrationWorker,
@@ -31,6 +32,12 @@ import { runLocalOrchestrationPass } from "./LocalOrchestrationService.js";
 import { createOrchestrationProposalQueue } from "./OrchestrationProposal.js";
 
 vi.mock("./run.js", () => ({ run: vi.fn() }));
+const runtimeProbe = vi.hoisted(() => ({
+  version: "GitHub Copilot CLI 1.0.106.",
+  versions: [] as string[],
+  fail: false,
+  onVersion: undefined as (() => void) | undefined,
+}));
 vi.mock("node:child_process", () => ({
   execFile: vi.fn(
     (
@@ -39,10 +46,11 @@ vi.mock("node:child_process", () => ({
       _options: unknown,
       callback: (error: Error | null, stdout: string) => void,
     ) => {
+      if (args[0] === "--version") runtimeProbe.onVersion?.();
       callback(
-        null,
+        runtimeProbe.fail ? new Error("sensitive runtime probe error") : null,
         args[0] === "--version"
-          ? "GitHub Copilot CLI 1.0.106."
+          ? (runtimeProbe.versions.shift() ?? runtimeProbe.version)
           : "--agent --model",
       );
     },
@@ -52,13 +60,17 @@ const fixtures: { directory: string; store: OrchestrationWorkspaceStore }[] =
   [];
 afterEach(() => {
   vi.mocked(run).mockReset();
+  runtimeProbe.version = "GitHub Copilot CLI 1.0.106.";
+  runtimeProbe.versions = [];
+  runtimeProbe.fail = false;
+  runtimeProbe.onVersion = undefined;
   for (const f of fixtures.splice(0)) {
     f.store.close();
     fs.rmSync(f.directory, { recursive: true, force: true });
   }
 });
 const signal = () => new AbortController().signal;
-function fixture() {
+function fixture(expectedVersion?: string) {
   const directory = fs.realpathSync.native(
     fs.mkdtempSync(path.join(os.tmpdir(), "trusted-local-")),
   );
@@ -133,6 +145,7 @@ function fixture() {
       command: "copilot",
       phaseDefinitions,
       executionTrust: "trusted-local",
+      ...(expectedVersion === undefined ? {} : { expectedVersion }),
     },
   }));
   const request: OrchestrationWorkerRequest = {
@@ -186,6 +199,193 @@ function fixture() {
     result,
   };
 }
+describe("opt-in exact native runtime pin", () => {
+  it("allows a matching pinned phase without changing its trust or backend evidence", async () => {
+    const f = fixture("1.0.106");
+    expect(await f.execute()(f.request, signal())).toEqual(f.result.output);
+    expect(run).toHaveBeenCalledOnce();
+    expect(f.attest).not.toHaveBeenCalled();
+    const key = `local-execution/${digest([f.configuration.id, f.request.invocation])}`;
+    expect(f.store.read(key).value).toMatchObject({
+      trust: "trusted-local",
+      backendAttested: false,
+      outcome: "completed",
+    });
+  });
+  it("accepts a pinned banner and rechecks drift on a reused setup before dispatch", async () => {
+    const f = fixture("1.0.106");
+    expect(await f.setup.preflight(signal())).toMatchObject({
+      executionReady: true,
+      runtime: { version: "1.0.106" },
+    });
+    expect(await f.setup.resolveCapability(f.request, signal())).not.toBeNull();
+    runtimeProbe.version = "GitHub Copilot CLI 1.0.107.";
+    const readiness = await f.setup.preflight(signal());
+    expect(readiness.executionReady).toBe(false);
+    expect(readiness.diagnostics.join()).toContain(
+      "does not match runtime.expectedVersion 1.0.106",
+    );
+    expect(await f.execute()(f.request, signal())).toMatchObject({
+      kind: "failed",
+      signature: "devsquad-capability-unavailable",
+    });
+    expect(run).not.toHaveBeenCalled();
+    expect(
+      f.store
+        .events()
+        .filter((event) => event.kind.startsWith("trusted-local-")),
+    ).toEqual([]);
+  });
+  it.each([
+    ["1.0.1", "GitHub Copilot CLI 1.0.106."],
+    ["1.0.106", ""],
+    ["1.0.106", "Not GitHub Copilot CLI 1.0.106."],
+    ["1.0.106", "GitHub Copilot CLI 1.0.106.unrecognized"],
+    ["1.0.106", "GitHub Copilot CLI 1.0.106. extra text"],
+    ["1.0.106", "GitHub Copilot CLI 1.0.106.\nGitHub Copilot CLI 1.0.107."],
+    ["1.0.106", "GitHub Copilot CLI 1.0.106.\nGitHub Copilot CLI invalid"],
+  ])(
+    "blocks pin %s for unrecognized or unequal banner %j",
+    async (pin, banner) => {
+      const f = fixture(pin);
+      runtimeProbe.version = banner;
+      expect((await f.setup.preflight(signal())).executionReady).toBe(false);
+      expect(await f.setup.resolveCapability(f.request, signal())).toBeNull();
+      expect(
+        await f.setup.authorizeCapability(
+          f.request,
+          {
+            framework: "devsquad",
+            provider: "copilot",
+            stage: "implement",
+            capabilityId: "fixture",
+            agentName: "devsquad.implement",
+            definitionDigest:
+              f.configuration.runtime.phaseDefinitions[3]!.definitionDigest,
+            model: { id: "fixture-model", family: "fixture-family" },
+            available: true,
+          },
+          signal(),
+        ),
+      ).toBe(false);
+      expect(run).not.toHaveBeenCalled();
+    },
+  );
+  it.each(["1.0.106-rc.1", "1.0.106+build.2", "1.0.106-rc.1+build.2"])(
+    "compares the complete prerelease/build version %s without dropping its suffix",
+    async (pin) => {
+      const f = fixture(pin);
+      runtimeProbe.version = `GitHub Copilot CLI ${pin}.\r\nRelease Type: Stable\r\n`;
+      expect(await f.setup.preflight(signal())).toMatchObject({
+        executionReady: true,
+        runtime: { version: pin },
+      });
+      runtimeProbe.version = "GitHub Copilot CLI 1.0.106.";
+      expect(await f.setup.resolveCapability(f.request, signal())).toBeNull();
+    },
+  );
+  it.each([
+    "",
+    "v1.0.106",
+    "^1.0.106",
+    "1.0",
+    "1.0.106.",
+    "1.0.106\n",
+    "a".repeat(101),
+  ])(
+    "rejects invalid pin %j at configuration and direct setup boundaries",
+    (pin) => {
+      const f = fixture();
+      const runtime = { ...f.configuration.runtime, expectedVersion: pin };
+      expect(() => createOrchestrationNativeSetup(runtime)).toThrow();
+      expect(() =>
+        parseWorkspaceConfiguration({ ...f.configuration, runtime }),
+      ).toThrow();
+    },
+  );
+  it.each([
+    "specify",
+    "plan",
+    "decompose",
+    "implement",
+    "review",
+    "fix",
+  ] as const)(
+    "rejects %s version drift at first authorization before any reservation or run",
+    async (stage) => {
+      const f = fixture("1.0.106");
+      runtimeProbe.versions = [
+        "GitHub Copilot CLI 1.0.106.",
+        "GitHub Copilot CLI 1.0.107.",
+      ];
+      expect(
+        await f.execute()({ ...f.request, stage }, signal()),
+      ).toMatchObject({
+        kind: "failed",
+        signature: "devsquad-route-not-authorized",
+      });
+      expect(run).not.toHaveBeenCalled();
+      expect(
+        f.store
+          .events()
+          .filter((event) => event.kind.startsWith("trusted-local-")),
+      ).toEqual([]);
+    },
+  );
+  it("retains a reserved unknown outcome if the pin drifts after reservation, without admitting a run", async () => {
+    const f = fixture("1.0.106");
+    runtimeProbe.versions = [
+      "GitHub Copilot CLI 1.0.106.",
+      "GitHub Copilot CLI 1.0.106.",
+      "GitHub Copilot CLI 1.0.107.",
+    ];
+    expect(await f.execute()(f.request, signal())).toMatchObject({
+      kind: "unknown",
+      reason: "Trusted-local launch authorization changed",
+    });
+    expect(run).not.toHaveBeenCalled();
+    expect(
+      f.store
+        .events()
+        .filter((event) => event.kind.startsWith("trusted-local-"))
+        .map((event) => event.kind),
+    ).toEqual(["trusted-local-launch-reserved", "trusted-local-result"]);
+  });
+  it("redacts failed probes and preserves cancellation before launch", async () => {
+    const f = fixture("1.0.106");
+    runtimeProbe.fail = true;
+    const readiness = await f.setup.preflight(signal());
+    expect(readiness.executionReady).toBe(false);
+    expect(JSON.stringify(readiness)).not.toContain("sensitive");
+    expect(await f.setup.resolveCapability(f.request, signal())).toBeNull();
+    runtimeProbe.fail = false;
+    const controller = new AbortController();
+    runtimeProbe.onVersion = () => controller.abort(new Error("stop"));
+    await expect(
+      f.setup.resolveCapability(f.request, controller.signal),
+    ).rejects.toThrow("stop");
+    expect(run).not.toHaveBeenCalled();
+  });
+  it("retains unknown instead of a completed receipt when the runtime changes after invocation", async () => {
+    const f = fixture("1.0.106");
+    vi.mocked(run).mockImplementation(async () => {
+      runtimeProbe.version = "GitHub Copilot CLI 1.0.107.";
+      return f.result;
+    });
+    expect(await f.execute()(f.request, signal())).toMatchObject({
+      kind: "unknown",
+      reason: "Trusted-local execution binding changed",
+    });
+    expect(run).toHaveBeenCalledOnce();
+    const key = `local-execution/${digest([f.configuration.id, f.request.invocation])}`;
+    expect(f.store.read(key).value).toMatchObject({ outcome: "unknown" });
+    runtimeProbe.version = "GitHub Copilot CLI 1.0.106.";
+    await expect(f.execute()(f.request, signal())).rejects.toThrow(
+      "already reserved",
+    );
+    expect(run).toHaveBeenCalledOnce();
+  });
+});
 describe("explicit trusted-local execution", () => {
   it("keeps the strict default blocked and never labels local readiness backend verification", async () => {
     const f = fixture();

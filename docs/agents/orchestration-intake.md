@@ -257,6 +257,27 @@ contains `runtime` (provider, observed CLI version and named-agent/model flags),
 effect. If callers invoke planning anyway, a known pre-effect readiness failure
 is retained as `blocked`, not disguised as successful planning or a lost worker.
 
+`runtime.expectedVersion` optionally pins an exact Copilot CLI version, such as
+`"1.0.106"` or `"1.0.106-rc.1"`, including any build suffix. Ranges, leading `v`,
+whitespace and trailing punctuation are rejected by both workspace configuration
+and direct native setup. Preflight compares one recognized full CLI banner
+against the pin. An unavailable, ambiguous, unrecognized or mismatched version
+blocks readiness with a diagnostic; raw probe output is not retained.
+Capability resolution and every authorization recheck the version with bounded
+host probes, so a reusable setup does not cache a prior successful version.
+Drift before the initial launch reservation rejects the phase without launching
+`run`; drift after reservation retains the existing unknown/nonreplay outcome
+and never converts it to a successful receipt. Cancellation still propagates.
+
+The field is opt-in: older configurations remain unpinned. Selecting it does not
+install/update a runtime, enable execution, alter credentials or grant publication.
+These probes observe the host's PATH and version banner, not an executable digest
+or a worker's effective environment. A PATH/executable change between the probe
+and launch is not prevented. Model availability, noninteractive event support,
+effective worker authentication, single/reusable sandbox credential behavior and
+protected worker/publisher separation require separate evidence; a matching pin
+does not certify those criteria or make trusted-local execution protected.
+
 `runtime.phaseDefinitions` is an explicit six-stage registry for `specify`,
 `plan`, `decompose`, `implement`, `review`, and `fix`. Each entry is
 `{stage,agentName,definitionPath,definitionDigest,model:{id,family}}`.

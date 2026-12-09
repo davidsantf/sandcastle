@@ -6,6 +6,7 @@ import { z } from "zod";
 import { assertDirectProcessSupport } from "./sandboxes/no-sandbox.js";
 import {
   copilotControlledFlags,
+  copilotCliVersionSchema,
   copilotExecutionControlsSchema,
   type CopilotExecutionControls,
 } from "./CopilotExecutionControls.js";
@@ -691,22 +692,52 @@ const probeCommand = (command: string, args: string[], signal: AbortSignal) =>
     );
   });
 
+const parseInstalledCopilotVersion = (output: string): string | null => {
+  const banners = output
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("GitHub Copilot CLI "));
+  if (banners.length !== 1) return null;
+  const match = /^GitHub Copilot CLI (\S+?)\.?\s*$/.exec(banners[0]!);
+  if (!match) return null;
+  const parsed = copilotCliVersionSchema.safeParse(match[1]);
+  return parsed.success ? parsed.data : null;
+};
+
 /**
  * Host-installed definitions only. This probe cannot establish backend execution
  * identity. Trusted-local mode explicitly trusts the installed CLI instead.
  */
 export function createOrchestrationNativeSetup(options: {
   command: string;
+  expectedVersion?: string;
   phaseDefinitions: OrchestrationNativePhaseDefinition[];
   executionTrust?: "independent-backend" | "trusted-local";
   executionControls?: CopilotExecutionControls;
 }) {
   const definitions = structuredClone(options.phaseDefinitions);
   const command = options.command;
+  const expectedVersion =
+    options.expectedVersion === undefined
+      ? undefined
+      : copilotCliVersionSchema.parse(options.expectedVersion);
   const executionTrust = options.executionTrust ?? "independent-backend";
   const executionControls = options.executionControls
     ? copilotExecutionControlsSchema.parse(options.executionControls)
     : undefined;
+  const runtimeVersionMatches = async (signal: AbortSignal) => {
+    signal.throwIfAborted();
+    if (expectedVersion === undefined) return true;
+    try {
+      const version = parseInstalledCopilotVersion(
+        await probeCommand(command, ["--version"], signal),
+      );
+      signal.throwIfAborted();
+      return version === expectedVersion;
+    } catch {
+      signal.throwIfAborted();
+      return false;
+    }
+  };
   const controlsSupported = async (signal: AbortSignal) => {
     const help = await probeCommand(command, ["--help"], signal);
     return (
@@ -826,11 +857,9 @@ export function createOrchestrationNativeSetup(options: {
         );
       else {
         try {
-          const version = await probeCommand(command, ["--version"], signal);
-          runtime.version =
-            /GitHub Copilot CLI ([A-Za-z0-9.+-]+)/
-              .exec(version)?.[1]
-              ?.replace(/\.$/, "") ?? null;
+          runtime.version = parseInstalledCopilotVersion(
+            await probeCommand(command, ["--version"], signal),
+          );
           const help = await probeCommand(command, ["--help"], signal);
           if (
             definitions.some((definition) => definition.pluginDirectory) &&
@@ -859,6 +888,10 @@ export function createOrchestrationNativeSetup(options: {
           );
         }
       }
+      if (expectedVersion !== undefined && runtime.version !== expectedVersion)
+        missingCapabilities.push(
+          `Installed Copilot CLI version ${runtime.version ?? "unavailable or unrecognized"} does not match runtime.expectedVersion ${expectedVersion}; select the pinned runtime before execution`,
+        );
       for (const phase of [
         "specify",
         "plan",
@@ -908,6 +941,7 @@ export function createOrchestrationNativeSetup(options: {
     ) {
       signal.throwIfAborted();
       if (request.stage === "verify" || command !== "copilot") return null;
+      if (!(await runtimeVersionMatches(signal))) return null;
       if (executionControls) await assertDirectProcessSupport();
       if (executionControls && !(await controlsSupported(signal))) return null;
       return resolveDefinition(request.stage);
@@ -923,6 +957,10 @@ export function createOrchestrationNativeSetup(options: {
         !request ||
         !capability ||
         request.stage === "verify"
+      )
+        return false;
+      if (
+        !(await runtimeVersionMatches(signal ?? new AbortController().signal))
       )
         return false;
       const current = await resolveDefinition(request.stage);

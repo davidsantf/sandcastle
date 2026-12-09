@@ -7,6 +7,7 @@ import {
 } from "./OrchestrationIssueLimits.js";
 import {
   assertCopilotFileScopes,
+  copilotCliVersionSchema,
   copilotExecutionControlsSchema,
 } from "./CopilotExecutionControls.js";
 import {
@@ -221,6 +222,7 @@ export interface WorkspaceConfiguration {
     agent: string;
     model: string;
     command: string;
+    expectedVersion?: string;
     executionTrust?: "independent-backend" | "trusted-local";
     executionControls?: import("./CopilotExecutionControls.js").CopilotExecutionControls;
     issueLimits?: IssueLimitsPolicy;
@@ -281,6 +283,7 @@ export const workspaceConfigurationSchema = z.strictObject({
       .min(1)
       .max(1000)
       .refine((value) => !/[\u0000-\u001f]/.test(value), "invalid executable"),
+    expectedVersion: copilotCliVersionSchema.optional(),
     executionTrust: z.enum(["independent-backend", "trusted-local"]).optional(),
     executionControls: copilotExecutionControlsSchema.optional(),
     issueLimits: issueLimitsPolicySchema.optional(),
