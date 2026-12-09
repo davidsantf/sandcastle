@@ -1,5 +1,16 @@
 import { z } from "zod";
 
+export const copilotCliVersionSchema = z
+  .string()
+  .max(100)
+  .refine(
+    (value) => value === value.trim(),
+    "exact version cannot include whitespace",
+  )
+  .regex(
+    /^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?(?:\+[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$/,
+  );
+
 /** Host configuration only; never inferred from issue text or worker output. */
 export const copilotExecutionControlsSchema = z.strictObject({
   profile: z.literal("local-files"),

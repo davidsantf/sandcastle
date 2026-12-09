@@ -124,6 +124,11 @@ watchdog with `.\scripts\worker-startup\Install-WorkerWatchdog.ps1` while the
 dashboard is stopped. It respects intentional stops and unknown outcomes;
 browser routes remain read-only.
 See [native intake and live-readiness boundaries](docs/agents/orchestration-intake.md).
+Native runtime configuration can opt into an exact `runtime.expectedVersion`
+pin (for example `"1.0.106"`). Preflight and each phase authorization recheck the
+host CLI version; missing, malformed or changed versions block a pinned launch.
+Omitting the field retains the unpinned legacy behavior. This is a host version
+check, not worker authentication, executable identity or protected isolation.
 Native sources support a single deduplicated assignment-or-exact-tag selector;
 ADO can also restrict exact work-item types within native team-area scope.
 ADO workspace sources can explicitly select identity-bound existing Azure CLI
