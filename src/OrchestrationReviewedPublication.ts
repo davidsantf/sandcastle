@@ -16,6 +16,7 @@ import { readNativeDispatchBinding } from "./OrchestrationNativeDispatch.js";
 import {
   nativeReviewKey,
   readNativeReviewRecord,
+  hasCleanInitialReviewEvidence,
 } from "./OrchestrationNativeReview.js";
 import {
   nativeValidationKey,
@@ -184,6 +185,7 @@ export async function publishReviewedWorkspaceImplementation(
     if (
       !review ||
       review.state !== "clean" ||
+      !hasCleanInitialReviewEvidence(review) ||
       digest(review) !== approval.reviewDigest ||
       review.revision !== state.revision ||
       review.binding.proposalId !== proposal.id ||

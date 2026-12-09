@@ -65,6 +65,7 @@ import {
   readNativeReviewRecord,
   runNativeReviewLoop,
   expiredUnadmittedNativeFix,
+  hasCleanInitialReviewEvidence,
 } from "./OrchestrationNativeReview.js";
 import {
   createIssueLimits,
@@ -582,6 +583,7 @@ export function createWorkspaceNativeDispatcher(options: {
       );
       if (
         review?.state !== "clean" ||
+        !hasCleanInitialReviewEvidence(review) ||
         review.revision !== revision ||
         review.binding.proposalId !== id ||
         review.binding.configurationRevision !== configuration.revision ||

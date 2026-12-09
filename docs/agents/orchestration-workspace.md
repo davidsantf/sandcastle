@@ -32,13 +32,17 @@ of the exact reviewed candidate, never new model execution.
 
 The host rechecks original approval, source, clean exact head, separate review and
 completed execution, then reruns registered acceptance under current policy.
+For marked initial reviews, it also revalidates the retained raw typed assessment
+against the reserved envelope digest and stored verdict, just as automatic
+publication readiness does. The caller must supply the actual retained review
+digest; matching that digest alone does not make invalid review evidence clean.
 It uses the stock lease-fenced registrar and concrete identity-bound publisher
 for create-only branch publication, linked PR creation and remote readback.
 Unknown publication is never replayed; a completed receipt can only be reread
 and reattested. The retained task stays held for independent final proof and
 remote checks. Trusted-local publication is not backend-attested or finished.
 
-### Initial-review evidence binding
+### Initial-review evidence binding and typed verdict
 
 Each newly admitted initial-loop `review` request embeds a strict version-1
 `evidenceBinding` with `producer: "initial-review"` in its existing `artifacts.verify`
@@ -61,17 +65,75 @@ in the hashed wrapper, not additional envelope authority.
 Malformed supplied metadata, revision/configuration disagreement, nonzero passing
 exit codes or inconsistent complete per-check coverage stop before review
 reservation/execution. `artifactsDigest` and `preBindingRequestDigest` hash the
-complete artifacts/request **before** embedding the binding; `contractsDigest`
+complete artifacts/request **before** embedding either `evidenceBinding` or
+`reviewContract`; `contractsDigest`
 hashes the captured contract map. All use SHA256 of `JSON.stringify`, including
 property order. History and the local launch recorder separately hash the final
-dispatched request, including the binding.
+dispatched request, including both attached fields. Initial-specific typed
+instructions are included before envelope construction; the intent construction
+is unchanged. There is no self-referential request hash.
+
+Every newly dispatched initial or repaired review also receives
+`artifacts.verify.reviewContract`:
+
+```json
+{ "schemaVersion": 1, "envelopeDigest": "<digest(evidenceBinding)>" }
+```
+
+The host reserves that exact contract in existing review history before dispatch.
+The completed outer receipt's `artifact` must be one raw JSON object:
+
+```json
+{
+  "schemaVersion": 1,
+  "outcome": "assessed",
+  "envelopeDigest": "<host digest>",
+  "coverage": "complete",
+  "summary": "<nonempty assessment>",
+  "findings": [],
+  "refutations": []
+}
+```
+
+Each finding/refutation is exactly
+`{"text":"<concrete evidence>","envelopeDigest":"<same host digest>"}`.
+Outer findings must equal the typed findings' text array, in order. Refutations
+alone do not request repair. The raw artifact is bounded to 64,000 characters;
+each array is bounded to 100 items. Text must be nonempty and bounded. Unsupported
+versions/fields, duplicate keys (including nested and escape-equivalent keys),
+missing/truncated/fenced/trailing output, incomplete coverage, stale envelope/item
+references and contradictory findings cannot become clean.
+
+Instead of assessed fields, a non-assessed object contains exactly
+`schemaVersion`, `outcome`, `envelopeDigest` and nonempty `reason`.
+`outcome: "not_assessed"` or `"execution_error"` blocks as `failed`;
+`"unknown"` or invalid/missing/stale evidence holds as `unknown`.
+Known outer failure remains failed; interruption, timeout, malformed outer
+receipt, head/request drift or unacknowledged persistence remains unknown/nonreplay.
+The history transport state remains distinct from the typed assessment outcome.
+Amendments and `APPROVAL_REQUIRED:` findings still require new approval.
+Only assessed in-scope findings enter existing bounded repair, host revalidation
+and fresh exact-envelope review.
+
+The loop retains the raw review receipt it receives and its classified
+`reviewVerdict` before downstream notifications or decisions. This is not a claim
+to retain raw provider-stream/outer JSON bytes: the generic worker still parses
+its outer receipt. Marked retained clean evidence must have a terminal completed
+review on the exact binding/revision, matching resulting revision, no actionable
+findings/amendments and a valid contract/raw assessment/retained-verdict pair.
+Clean reuse and both publication consumers recheck that evidence without rewriting
+or regrading it. Partial/malformed metadata or an unmarked terminal review after
+marked history fails closed.
 
 Initial review does not acquire post-PR merge parents, remote/retained heads or
 full static diffs. `sourceTimestamp: null`, `trust: "trusted-local"` and
 `backendAttested: false` describe its limits. The binding is not a verdict,
 tool-less capability, remote freshness proof, independent attestation or
-publication authority. Existing clean legacy records remain readable without
-backfill or relabeling; reserved/unknown records never replay to obtain a binding.
+publication authority. Records with neither typed history field anywhere retain
+their historical mode without backfill or relabeling; reserved/unknown records
+never replay to obtain a binding or contract. Removing all additive metadata
+cannot be distinguished from an unmarked historical record; this is trusted-local
+compatibility, not cryptographic tamper attestation.
 Source/configuration/account/owner guards, read-only controls, issue cycle/credit
 accounting and independent publication gates remain unchanged.
 

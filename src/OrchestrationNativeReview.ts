@@ -9,6 +9,11 @@ import {
 } from "./MultiProjectProtocol.js";
 import type { WorkspaceStore } from "./OrchestrationWorkspaceContract.js";
 import { buildInitialReviewEvidence } from "./OrchestrationReviewEvidence.js";
+import {
+  classifyPostPrReview,
+  initialReviewInstructions,
+  postPrReviewContractSchema,
+} from "./OrchestrationReviewVerdict.js";
 
 export interface NativeReviewValidation {
   state: string;
@@ -123,6 +128,9 @@ const recordSchema = z.strictObject({
         receipt: workerReceiptSchema.optional(),
         resultingRevision: commit.optional(),
         validationDigest: hash.optional(),
+        // Keep malformed present metadata visible so consumers can fail closed.
+        reviewContract: z.unknown().optional(),
+        reviewVerdict: z.unknown().optional(),
       }),
     )
     .max(298),
@@ -131,6 +139,61 @@ const recordSchema = z.strictObject({
 });
 
 export type NativeReviewRecord = z.infer<typeof recordSchema>;
+
+function parseNativeReviewRecord(value: unknown): NativeReviewRecord {
+  const record = recordSchema.parse(value);
+  // The legacy receipt schema trims text. Validate with it, but never let that
+  // projection erase bytes (including an oversized prefix) from marked reviews.
+  const raw = value as NativeReviewRecord;
+  record.history.forEach((entry, index) => {
+    if (
+      entry.stage === "review" &&
+      entry.receipt &&
+      (Object.hasOwn(entry, "reviewContract") ||
+        Object.hasOwn(entry, "reviewVerdict"))
+    )
+      entry.receipt = structuredClone(raw.history[index]!.receipt!);
+  });
+  return record;
+}
+
+/** Additive trusted-local mode: historical unmarked records keep legacy checks. */
+export function hasCleanInitialReviewEvidence(
+  record: NativeReviewRecord,
+): boolean {
+  const marked = record.history.some(
+    (entry) =>
+      Object.hasOwn(entry, "reviewContract") ||
+      Object.hasOwn(entry, "reviewVerdict"),
+  );
+  if (!marked) return true;
+  const last = record.history.at(-1);
+  const contract = postPrReviewContractSchema.safeParse(last?.reviewContract);
+  if (
+    record.state !== "clean" ||
+    record.bindingDigest !== digest(record.binding) ||
+    record.findings.length ||
+    last?.stage !== "review" ||
+    last.state !== "completed" ||
+    last.bindingDigest !== record.bindingDigest ||
+    last.revision !== record.revision ||
+    last.resultingRevision !== record.revision ||
+    last.receipt?.kind !== "completed" ||
+    last.receipt.findings.length ||
+    Object.keys(last.receipt.amendments ?? {}).length ||
+    !contract.success
+  )
+    return false;
+  const classified = classifyPostPrReview(
+    last.receipt,
+    contract.data.envelopeDigest,
+  );
+  return (
+    classified.clean &&
+    last.reviewVerdict !== undefined &&
+    digest(classified.verdict) === digest(last.reviewVerdict)
+  );
+}
 
 export function expiredUnadmittedNativeFix(
   record: NativeReviewRecord | null,
@@ -169,7 +232,7 @@ export function readNativeReviewRecord(
   key: string,
 ): NativeReviewRecord | null {
   const value = store.read(key).value;
-  return value === null ? null : recordSchema.parse(value);
+  return value === null ? null : parseNativeReviewRecord(value);
 }
 
 export const nativeReviewKey = (namespace: string, runKey: string): string =>
@@ -232,7 +295,7 @@ export async function runNativeReviewLoop(
           notifications: [],
           blockedNotified: false,
         }
-      : recordSchema.parse(snapshot.value);
+      : parseNativeReviewRecord(snapshot.value);
   const write = () => {
     if (
       !options.store.compareAndSwap(key, version, structuredClone(record), {
@@ -409,7 +472,7 @@ export async function runNativeReviewLoop(
         ...structuredClone(original.task),
         ...(stage === "review"
           ? {
-              brief: `${original.task.brief}\n\nReview instruction: Prefix any finding requiring changes to the approved plan or task scopes with APPROVAL_REQUIRED:. Do not change approved artifacts or widen scopes.`,
+              brief: `${original.task.brief}\n\nReview instruction: Prefix any finding requiring changes to the approved plan or task scopes with APPROVAL_REQUIRED:. Do not change approved artifacts or widen scopes.\n${initialReviewInstructions}`,
             }
           : stage === "plan"
             ? {
@@ -450,6 +513,7 @@ export async function runNativeReviewLoop(
             ]
           : [...original.failures],
     };
+    let reviewContract: z.infer<typeof postPrReviewContractSchema> | undefined;
     if (stage === "review") {
       const evidenceBinding = buildInitialReviewEvidence(request, {
         binding,
@@ -458,9 +522,14 @@ export async function runNativeReviewLoop(
         attempt: record.attempts,
         originalRequest: original,
       });
+      reviewContract = {
+        schemaVersion: 1,
+        envelopeDigest: digest(evidenceBinding),
+      };
       request.artifacts.verify = JSON.stringify({
         ...JSON.parse(request.artifacts.verify!),
         evidenceBinding,
+        reviewContract,
       });
     }
     const entry: NativeReviewRecord["history"][number] = {
@@ -473,6 +542,7 @@ export async function runNativeReviewLoop(
       requestDigest: digest(request),
       validationDigest: digest(validation),
       state: "reserved",
+      ...(reviewContract ? { reviewContract } : {}),
     };
     record.history.push(entry);
     record.state = "running";
@@ -486,9 +556,10 @@ export async function runNativeReviewLoop(
     );
     await exactRevision(record.revision);
     write();
-    const receipt = workerReceiptSchema.parse(
-      await wait(options.execute(request, signal)),
-    );
+    const rawReceipt = await wait(options.execute(request, signal));
+    const parsedReceipt = workerReceiptSchema.parse(rawReceipt);
+    // Validate without replacing the initial review's retained raw artifact.
+    const receipt = stage === "review" ? rawReceipt : parsedReceipt;
     if (digest(request) !== entry.requestDigest)
       throw new Error("Native review invocation request binding changed");
     await current();
@@ -497,13 +568,17 @@ export async function runNativeReviewLoop(
     entry.receipt = receipt;
     entry.state = receipt.kind;
     entry.resultingRevision = actual;
+    const assessment = reviewContract
+      ? classifyPostPrReview(receipt, reviewContract.envelopeDigest)
+      : undefined;
+    if (assessment) entry.reviewVerdict = assessment.verdict;
     // Retain the completed receipt before comments or any next invocation.
     write();
     if (stage !== "fix" && actual !== record.revision)
       throw new Error(
         "Native review commit changed; editing reviewer rejected",
       );
-    return { receipt, actual, entry };
+    return { receipt, actual, entry, assessment };
   };
 
   try {
@@ -537,7 +612,8 @@ export async function runNativeReviewLoop(
         last.resultingRevision !== record.revision ||
         last.receipt?.kind !== "completed" ||
         last.receipt.findings.length !== 0 ||
-        record.findings.length !== 0
+        record.findings.length !== 0 ||
+        !hasCleanInitialReviewEvidence(record)
       )
         return await block(
           "unknown",
@@ -607,6 +683,12 @@ export async function runNativeReviewLoop(
           return await block(
             "failed",
             "Approved plan/scope expansion requires new user approval",
+          );
+        const verdict = reviewed.assessment!.verdict;
+        if (verdict.outcome !== "assessed")
+          return await block(
+            verdict.outcome === "unknown" ? "unknown" : "failed",
+            verdict.reason,
           );
         if (!record.findings.length) {
           record.state = "clean";

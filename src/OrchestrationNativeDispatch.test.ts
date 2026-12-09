@@ -89,6 +89,23 @@ function postPrVerdict(
   };
 }
 
+function initialVerdict(
+  request: OrchestrationWorkerRequest,
+  findings: string[] = [],
+) {
+  const { evidenceBinding } = JSON.parse(request.artifacts.verify!);
+  const envelopeDigest = digest(evidenceBinding);
+  return {
+    schemaVersion: 1,
+    outcome: "assessed",
+    envelopeDigest,
+    coverage: "complete",
+    summary: "Injected complete initial assessment, not live inference.",
+    findings: findings.map((text) => ({ text, envelopeDigest })),
+    refutations: [],
+  };
+}
+
 /** Reconstruct the explicitly pre-binding inputs, not a self-referential hash. */
 function assertPostPrEvidence(request: OrchestrationWorkerRequest) {
   const { evidenceBinding, reviewContract, ...implementation } = JSON.parse(
@@ -473,7 +490,7 @@ async function fixture(
   };
 }
 // These scenarios execute multiple real Git/check/review subprocess stages.
-describe("built-in native implementation lifecycle (fixture runner and hub)", { timeout: 30_000 }, () => {
+describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
   const controls: CopilotExecutionControls = {
     profile: "local-files",
     maxAiCredits: 30,
@@ -548,7 +565,16 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", { 
           kind: "completed",
           artifact: request.invocation.startsWith("pr-review-")
             ? JSON.stringify(postPrVerdict(request))
-            : "Fixture separate read-only review of the exact source and actual checks.",
+            : request.stage === "review"
+              ? JSON.stringify(
+                  initialVerdict(
+                    request,
+                    repair && reviewed === 1
+                      ? ["Fixture actionable scoped regression"]
+                      : [],
+                  ),
+                )
+              : "Fixture separate read-only review of the exact source and actual checks.",
           contracts: {},
           findings:
             repair && request.stage === "review" && reviewed === 1
@@ -730,6 +756,418 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", { 
     };
     return { ...f, configuration, calls, publisher, lifecycleHost };
   }
+  it("E2b typed initial-loop verdict rejects legacy-empty on the public native path", async () => {
+    const f = await publicationFixture("github", undefined, false, true);
+    const execute = vi.mocked(run).getMockImplementation()!;
+    vi.mocked(run).mockImplementation(async (options) => {
+      const request: OrchestrationWorkerRequest = JSON.parse(
+        String(options.prompt)
+          .split("Host request (JSON data):\n")[1]!
+          .split("\n\nReturn exactly")[0]!,
+      );
+      if (request.stage !== "review") return execute(options);
+      return {
+        branch: request.task.branch,
+        iterations: [],
+        stdout: "",
+        commits: [],
+        output: {
+          kind: "completed",
+          artifact: "Legacy prose says there are no findings.",
+          contracts: {},
+          findings: [],
+        },
+      };
+    });
+    vi.spyOn(
+      nativePublisher,
+      "createNativeChangeRequestPublisher",
+    ).mockReturnValue(f.publisher);
+    await f.pass(f.configuration);
+    expect(
+      nativeReview.readNativeReviewRecord(
+        f.store,
+        nativeReview.nativeReviewKey(f.configuration.id, "assigned/api/1"),
+      )?.state,
+    ).toBe("unknown");
+    expect(f.publisher.create).not.toHaveBeenCalled();
+    const calls = vi.mocked(run).mock.calls.length;
+    await f.pass(f.configuration);
+    expect(vi.mocked(run).mock.calls.length).toBe(calls);
+  });
+  it.each(
+    (["automatic", "explicit"] as const).flatMap((consumer) =>
+      (
+        [
+          "valid",
+          "legacy",
+          "contract-missing",
+          "contract-null",
+          "contract-extra",
+          "contract-stale",
+          "verdict-missing",
+          "verdict-null",
+          "verdict-stale",
+          "raw-missing",
+          "raw-stale",
+          "raw-oversized",
+          "outer-findings",
+          "amendments",
+          "revision",
+          "resulting-revision",
+          "binding",
+          "terminal-unmarked",
+        ] as const
+      ).map((mode) => ({ consumer, mode })),
+    ),
+  )(
+    "E2b typed initial-loop verdict gates $consumer publication on retained $mode evidence",
+    async ({ consumer, mode }) => {
+      const f = await publicationFixture(
+        "github",
+        consumer === "explicit" ? "grant" : undefined,
+        false,
+        consumer === "automatic",
+        undefined,
+        true,
+      );
+      vi.spyOn(
+        nativePublisher,
+        "createNativeChangeRequestPublisher",
+      ).mockReturnValue(f.publisher);
+      const cleanGate = vi.spyOn(nativeReview, "hasCleanInitialReviewEvidence");
+      const key = nativeReview.nativeReviewKey(
+        f.configuration.id,
+        "assigned/api/1",
+      );
+      const corrupt = () => {
+        const snapshot = f.store.read(key);
+        const record = nativeReview.readNativeReviewRecord(f.store, key)!;
+        const last = record.history.at(-1)!;
+        expect(record.state).toBe("clean");
+        const contract = last.reviewContract as {
+          schemaVersion: number;
+          envelopeDigest: string;
+        };
+        if (mode === "legacy") {
+          for (const entry of record.history) {
+            delete entry.reviewContract;
+            delete entry.reviewVerdict;
+            if (entry.receipt?.kind === "completed")
+              entry.receipt.artifact = "Historical unmarked review";
+          }
+        }
+        if (mode === "contract-missing") delete last.reviewContract;
+        if (mode === "contract-null") last.reviewContract = null;
+        if (mode === "contract-extra")
+          last.reviewContract = { ...contract, extra: true };
+        if (mode === "contract-stale")
+          contract.envelopeDigest = digest("stale");
+        if (mode === "verdict-missing") delete last.reviewVerdict;
+        if (mode === "verdict-null") last.reviewVerdict = null;
+        if (mode === "verdict-stale")
+          last.reviewVerdict = { outcome: "unknown" };
+        if (last.receipt?.kind !== "completed")
+          throw new Error("Missing completed fixture review");
+        if (mode === "raw-missing") last.receipt.artifact = "No assessment";
+        if (mode === "raw-stale")
+          last.receipt.artifact = last.receipt.artifact.replaceAll(
+            contract.envelopeDigest,
+            digest("stale"),
+          );
+        if (mode === "raw-oversized")
+          last.receipt.artifact = " ".repeat(64_001) + last.receipt.artifact;
+        if (mode === "outer-findings")
+          last.receipt.findings = ["Contradiction"];
+        if (mode === "amendments")
+          last.receipt.amendments = { plan: "Widen scope" };
+        if (mode === "revision") last.revision = "f".repeat(40);
+        if (mode === "resulting-revision") delete last.resultingRevision;
+        if (mode === "binding")
+          last.bindingDigest = digest("different binding");
+        if (mode === "terminal-unmarked") {
+          record.history.push({ ...last, invocation: "unmarked-terminal" });
+          delete record.history.at(-1)!.reviewContract;
+          delete record.history.at(-1)!.reviewVerdict;
+        }
+        expect(
+          f.store.compareAndSwap(key, snapshot.version, record, {
+            kind: "fixture-retained-evidence",
+            at: new Date().toISOString(),
+          }),
+        ).toBe(true);
+        return record;
+      };
+      if (consumer === "automatic") {
+        const realLoop = nativeReview.runNativeReviewLoop;
+        vi.spyOn(nativeReview, "runNativeReviewLoop").mockImplementationOnce(
+          async (options) => {
+            const result = await realLoop(options);
+            expect(result.state).toBe("clean");
+            corrupt(); // Isolate publicationEvidence, not the loop's retained-clean guard.
+            return result;
+          },
+        );
+      }
+      const result = await f.pass(f.configuration);
+      const allowed = mode === "valid" || mode === "legacy";
+      let activeConfiguration = f.configuration;
+      if (consumer === "automatic") {
+        if (allowed) {
+          expect(result.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+            stage: "verify",
+            status: "pending",
+            publicationOnly: true,
+          });
+          await f.pass(f.configuration);
+        } else {
+          expect(result.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+            stage: "implement",
+            status: "unknown",
+            implementationRecorded: true,
+          });
+          expect(
+            cleanGate.mock.results.some(
+              (call) => call.type === "return" && call.value === false,
+            ),
+          ).toBe(true);
+        }
+      }
+      if (consumer === "explicit") {
+        expect(f.publisher.create).not.toHaveBeenCalled();
+        const record = corrupt();
+        const config = updateWorkspaceConfiguration(
+          f.store,
+          f.configuration.revision,
+          (current) => ({
+            ...current,
+            focus: {
+              ...current.focus,
+              permissions: [
+                ...current.focus.permissions,
+                { projectId: "api", action: "publish-pr" },
+              ],
+            },
+            runtime: {
+              ...current.runtime,
+              changeRequests: [
+                {
+                  sourceId: "assigned",
+                  targetBranch: "main",
+                  draft: true,
+                  publicationReadiness: "trusted-local-reviewed",
+                },
+              ],
+            },
+          }),
+        );
+        activeConfiguration = config;
+        const callsBefore = vi.mocked(run).mock.calls.length;
+        const invoke = () =>
+          publishReviewedWorkspaceImplementation(
+            f.filename,
+            {
+              proposalId: result.result!.lifecycles[0]!.proposalId,
+              configurationRevision: config.revision,
+              previousConfiguration: f.configuration,
+              revision: record.revision,
+              // The altered record's actual digest, never stale caller input.
+              reviewDigest: digest(record),
+              validationDigest: digest(
+                result.result!.lifecycles[0]!.tasks[0]!.localValidation!,
+              ),
+              reason: "Injected explicit publication-only authority",
+            },
+            {
+              publisher: f.publisher,
+              discoveryTransport: async () => ({ status: 200, body: f.raw }),
+            },
+          );
+        if (allowed)
+          await expect(invoke()).resolves.toMatchObject({
+            state: "registered",
+            backendAttested: false,
+          });
+        else
+          await expect(invoke()).rejects.toThrow(
+            "Exact passing acceptance and clean separate review required",
+          );
+        expect(vi.mocked(run).mock.calls.length).toBe(callsBefore);
+      }
+      if (allowed) expect(f.publisher.create).toHaveBeenCalledOnce();
+      else expect(f.publisher.create).not.toHaveBeenCalled();
+      const calls = vi.mocked(run).mock.calls.length;
+      await f.pass(activeConfiguration);
+      expect(vi.mocked(run).mock.calls.length).toBe(calls);
+    },
+  );
+
+  it.each(["fresh", "stale"] as const)(
+    "E2b typed initial-loop verdict uses $0 assessment on repaired public native path",
+    async (mode) => {
+      const f = await publicationFixture("github", undefined, true, true);
+      const execute = vi.mocked(run).getMockImplementation()!;
+      let first: unknown;
+      vi.mocked(run).mockImplementation(async (options) => {
+        const result = await execute(options);
+        const request: OrchestrationWorkerRequest = JSON.parse(
+          String(options.prompt)
+            .split("Host request (JSON data):\n")[1]!
+            .split("\n\nReturn exactly")[0]!,
+        );
+        if (request.stage === "review") {
+          if (!("output" in result))
+            throw new Error("Missing injected review output");
+          if (!first) first = result.output;
+          else if (mode === "stale")
+            return { ...result, output: first } as typeof result;
+        }
+        return result;
+      });
+      vi.spyOn(
+        nativePublisher,
+        "createNativeChangeRequestPublisher",
+      ).mockReturnValue(f.publisher);
+      const ready = await f.pass(f.configuration);
+      expect(
+        nativeReview.readNativeReviewRecord(
+          f.store,
+          nativeReview.nativeReviewKey(f.configuration.id, "assigned/api/1"),
+        ),
+      ).toMatchObject({
+        state: mode === "fresh" ? "clean" : "unknown",
+        attempts: 2,
+      });
+      if (mode === "fresh") {
+        expect(ready.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+          stage: "verify",
+          status: "pending",
+          publicationOnly: true,
+        });
+        await f.pass(f.configuration);
+        expect(f.publisher.create).toHaveBeenCalledOnce();
+      } else expect(f.publisher.create).not.toHaveBeenCalled();
+      const calls = vi.mocked(run).mock.calls.length;
+      await f.pass(f.configuration);
+      expect(vi.mocked(run).mock.calls.length).toBe(calls);
+    },
+  );
+
+  it("E2b typed initial-loop verdict never turns unknown review billing into clean or a new cycle", async () => {
+    const f = await publicationFixture("github", undefined, false, true);
+    const configuration = updateWorkspaceConfiguration(
+      f.store,
+      f.configuration.revision,
+      (current) => ({
+        ...current,
+        runtime: {
+          ...current.runtime,
+          issueLimits: {
+            account: "owner",
+            creditEnforcement: "none",
+            acceptResponseOvershoot: false,
+            maxCycles: 10,
+          },
+        },
+      }),
+    );
+    const observed = f.queue.ingest(f.item, configuration.revision);
+    const planned = await f.queue.plan(
+      observed.id,
+      async () => ({
+        ...artifacts,
+        acceptance: [
+          {
+            criterion: "Actual host regression",
+            verification: `Run configured host check: ${configuration.taskTemplates[0]!.acceptance[0]!.command}`,
+          },
+        ],
+      }),
+      signal(),
+    );
+    f.queue.review({
+      proposalId: planned.id,
+      proposalDigest: planned.digest!,
+      sourceRevision: planned.sourceRevision,
+      configurationRevision: configuration.revision,
+      decision: "approve",
+    });
+    const issue = nativeIssueIdentity(configuration.projects[0]!.hub, "1");
+    const ledgerKey = issueLimitsKey(configuration.id, issue);
+    expect(
+      f.store.compareAndSwap(
+        ledgerKey,
+        0,
+        issueLimitsRecordSchema.parse({
+          schemaVersion: 1,
+          issue,
+          account: "owner",
+          creditEnforcement: "none",
+          historicalUsageKnown: true,
+          historicalNanoAiu: 123,
+          historicalCycles: 2,
+          cycles: [],
+          invocations: [],
+        }),
+        { kind: "fixture-audited-history", at: new Date().toISOString() },
+      ),
+    ).toBe(true);
+    vi.spyOn(nativeUsage, "createCopilotUsageCollector").mockImplementation(
+      (request) => ({
+        capture: () => {},
+        finish: async () =>
+          request.stage === "review"
+            ? {
+                state: "unknown",
+                diagnostic: "Injected unavailable review billing",
+              }
+            : {
+                state: "complete",
+                sessionId: randomUUID(),
+                sessionDigest: digest(request),
+                totalNanoAiu: 100,
+              },
+      }),
+    );
+    vi.spyOn(
+      nativePublisher,
+      "createNativeChangeRequestPublisher",
+    ).mockReturnValue(f.publisher);
+    await f.pass(configuration);
+    expect(
+      nativeReview.readNativeReviewRecord(
+        f.store,
+        nativeReview.nativeReviewKey(configuration.id, "assigned/api/1"),
+      ),
+    ).toMatchObject({
+      state: "unknown",
+      history: [
+        expect.objectContaining({
+          reviewContract: {
+            schemaVersion: 1,
+            envelopeDigest: expect.any(String),
+          },
+          reviewVerdict: expect.objectContaining({ outcome: "unknown" }),
+        }),
+      ],
+    });
+    const ledger = issueLimitsRecordSchema.parse(f.store.read(ledgerKey).value);
+    expect(ledger.historicalCycles).toBe(2);
+    expect(ledger.historicalNanoAiu).toBe(123);
+    expect(ledger.cycles).toHaveLength(1);
+    expect(ledger.invocations.map((entry) => entry.stage)).toEqual([
+      "implement",
+      "review",
+    ]);
+    expect(ledger.invocations.at(-1)!.usage).toMatchObject({
+      state: "unknown",
+    });
+    const calls = vi.mocked(run).mock.calls.length;
+    await f.pass(configuration);
+    expect(vi.mocked(run).mock.calls.length).toBe(calls);
+    expect(f.store.read(ledgerKey).value).toEqual(ledger);
+    expect(f.publisher.create).not.toHaveBeenCalled();
+  });
   it.each([
     "restart",
     "competing",
@@ -2960,7 +3398,9 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", { 
           output: {
             kind: "completed",
             artifact:
-              "Fixture transport evidence, not live inference or independent final proof.",
+              request.stage === "review"
+                ? JSON.stringify(initialVerdict(request))
+                : "Fixture transport evidence, not live inference or independent final proof.",
             contracts: {},
             findings: [],
           },
@@ -3286,11 +3726,27 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", { 
           plan: artifacts.plan,
         });
         expect(request.task.scopes).toEqual(["src"]);
-        const { evidenceBinding, ...verification } = JSON.parse(
+        const { evidenceBinding, reviewContract, ...verification } = JSON.parse(
           request.artifacts.verify!,
         );
         const preBinding = structuredClone(request);
         preBinding.artifacts.verify = JSON.stringify(verification);
+        expect(reviewContract).toEqual({
+          schemaVersion: 1,
+          envelopeDigest: digest(evidenceBinding),
+        });
+        const reserved = nativeReview
+          .readNativeReviewRecord(
+            f.store,
+            nativeReview.nativeReviewKey(configuration.id, "assigned/api/1"),
+          )!
+          .history.at(-1)!;
+        expect(reserved).toMatchObject({
+          state: "reserved",
+          reviewContract,
+          requestDigest: digest(request),
+        });
+        expect(request.task.brief).toContain("TYPED INITIAL REVIEW CONTRACT");
         expect(evidenceBinding).toMatchObject({
           schemaVersion: 1,
           producer: "initial-review",
@@ -3324,8 +3780,7 @@ describe("built-in native implementation lifecycle (fixture runner and hub)", { 
           commits: [],
           output: {
             kind: "completed",
-            artifact:
-              "Exact commit reviewed against plan and actual validation; no findings.",
+            artifact: JSON.stringify(initialVerdict(request)),
             contracts: {},
             findings: [],
           },
