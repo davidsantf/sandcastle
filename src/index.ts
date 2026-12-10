@@ -3,6 +3,11 @@ export {
   copilotExecutionControlsSchema,
   type CopilotExecutionControls,
 } from "./CopilotExecutionControls.js";
+export {
+  buildCopilotWorkerContract,
+  type CopilotWorkerContract,
+  type CopilotWorkerContractBlocked,
+} from "./CopilotWorkerContract.js";
 export * from "./OrchestrationWorkspaceContract.js";
 export {
   OrchestrationWorkspaceStore,

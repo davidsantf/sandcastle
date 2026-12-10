@@ -309,6 +309,67 @@ identity, observed revision and configuration revision. Different items, templat
 changes or reviewed revisions cannot borrow one shared implementation branch.
 Trusted scopes/acceptance are preserved; no repository-root scope is invented.
 
+## Contract-only worker boundary
+
+`buildCopilotWorkerContract(input)` is a pure exported planning API, not an
+executor or selectable workspace profile. It performs no filesystem, environment,
+credential, runtime, network or process reads. Current validation is local
+Windows only; no Docker pipeline or protected Windows isolation is introduced.
+
+```ts
+const contract = buildCopilotWorkerContract({
+  execution: "single-use",
+  requiredVersion: "1.0.124",
+  model: "exact-host-selected-model",
+  controls: {
+    profile: "local-files",
+    maxAutopilotContinues: 0,
+    timeoutMs: 300000,
+    disabledMcpServers: [],
+  },
+  fileScopes: ["src"],
+  readOnly: true,
+  repositoryEnvironmentDeclared: false,
+  workerEnvironment: { HOME: "C:\\worker\\private-home" },
+});
+```
+
+An accepted result has `kind: "contract-only"`, `evidence:
+"contractOnlyVerified"`, literal `executionReady: false`,
+`boundaryOfflineVerified: false` and `effectiveAuthentication: "unverified"`.
+It reuses the controlled Copilot provider's argv but omits its PATH-resolved
+executable and shell command. `invocation.executable` requires a future owned
+absolute executable with the specified version; it is not an executable path
+or a verified version. Prompt transport is declared as stdin, with no prompt
+content embedded. No consumer launches this contract.
+
+`workerEnvironment` may contain only exactly cased `SystemRoot`, `WINDIR`,
+`TEMP`, `TMP`, `HOME` and `USERPROFILE` keys with normalized absolute Windows
+drive paths. PATH, credential/provider overrides, loader variables, unknown
+names and case variants are rejected, not filtered or echoed in diagnostics.
+The controlled provider supplies fixed no-auto-approval/auto-setup values.
+Path syntax cannot prove private ownership, existence, absence of junctions,
+credential stores or access isolation: `pathIsolation` remains `"unverified"`.
+Do not pass real credentials. This slice is credential-absent, not an inference
+credential transport; host credentials are never read or inherited by the builder.
+
+The policy requires `inheritHost: false`, `resolveRepositoryEnvironment: false`
+and `credentials: "absent"`. `repositoryEnvironmentDeclared: true` blocks the
+contract instead of merging repo env; this boolean is caller-supplied context,
+not proof that the builder inspected `.sandcastle/.env`. A future trusted
+consumer must enforce the policy and verify actual worker state. Synthetic
+tests of this pure function are not host-versus-worker effective-auth proof.
+Reusable requests are explicitly blocked; no stale-handle refresh is invented.
+
+Unknown fields, invalid inputs, escaping scopes and unsupported requests return
+bounded `kind: "blocked"` diagnostics without retaining supplied values. A
+provider-contract programming inconsistency throws explicitly. Financial caps
+are not added when unselected; all supplied process/continuation controls remain
+finite. Nothing activates protected execution, modifies grants or supplies
+publication authority. Actual private Git/filesystem/network/publisher
+boundaries, effective worker runtime/model/events/authentication and reusable
+environment proof remain open requirements before a live protected run.
+
 ## Proposal actions and executor boundary
 
 `createOrchestrationProposalQueue({store,namespace:configuration.id})` exposes
