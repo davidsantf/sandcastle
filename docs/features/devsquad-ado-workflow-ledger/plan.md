@@ -2,6 +2,16 @@
 
 ## Summary
 
+Issue 13 feature-association follow-up: retain the schema-v1 manifest and exact
+historical v1 records/receipts; add strict v2 records with nullable `featureId`.
+Only initialization with a feature or an explicit feature checkpoint publishes
+v2. Preserve omission/null semantics, featureless request digests, existing
+claim/CAS/recovery mechanisms and Windows unsupported-storage behavior. Adapt
+fixed-field watcher/design-gate readers for version compatibility, not new
+lifecycle behavior. See ADR-0025's record-v2 section and the focused feature
+association regression suite. The original implementation plan below describes
+the v1 foundation.
+
 Implement an Effect-backed, Effect-free-at-the-public-boundary workflow ledger under `.sandcastle/devsquad-ado/`.
 
 The ledger stores one logical aggregate per canonical work-item ID and exposes typed operations for initialization, reading, listing checkpoint candidates, checkpointing, claims, renewal, release, and recovery inspection.

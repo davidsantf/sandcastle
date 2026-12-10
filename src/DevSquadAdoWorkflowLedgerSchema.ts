@@ -228,6 +228,7 @@ const validateCursor = (
 
 export interface NormalizedInitializeInput {
   readonly workItemId: string;
+  readonly featureId?: string;
   readonly operationId: string;
   readonly phase: string;
   readonly status: string;
@@ -265,6 +266,7 @@ export const validateInitializeInput = (
 ): ValidationResult<NormalizedInitializeInput> => {
   const object = requireObject(input, "input", [
     "workItemId",
+    "featureId",
     "operationId",
     "phase",
     "status",
@@ -280,6 +282,11 @@ export const validateInitializeInput = (
     object.value.workItemId as DevSquadAdoWorkItemId,
   );
   if (!workItemId.ok) return workItemId;
+  const featureId =
+    object.value.featureId === undefined
+      ? undefined
+      : validateIdentifier(object.value.featureId, "featureId");
+  if (featureId !== undefined && !featureId.ok) return featureId;
   const operationId = validateIdentifier(
     object.value.operationId,
     "operationId",
@@ -370,6 +377,7 @@ export const validateInitializeInput = (
     ok: true,
     value: {
       workItemId: workItemId.value,
+      ...(featureId === undefined ? {} : { featureId: featureId.value }),
       operationId: operationId.value,
       phase: phase.value,
       status: status.value,
@@ -541,6 +549,7 @@ export const validateReleaseInput = (
 };
 
 export interface NormalizedCheckpointPatch {
+  readonly featureId?: string | null;
   readonly phase?: string;
   readonly status?: string;
   readonly branch?: string | null;
@@ -625,6 +634,7 @@ export const validateCheckpointInput = (
     notAfter = object.value.notAfter;
   }
   const patchObject = requireObject(object.value.patch, "patch", [
+    "featureId",
     "phase",
     "status",
     "branch",
@@ -638,6 +648,17 @@ export const validateCheckpointInput = (
   if (Object.keys(patchObject.value).length === 0)
     return validation("patch", "must contain at least one field");
   const patch: Record<string, unknown> = {};
+  if ("featureId" in patchObject.value) {
+    if (patchObject.value.featureId === null) patch.featureId = null;
+    else {
+      const parsed = validateIdentifier(
+        patchObject.value.featureId,
+        "patch.featureId",
+      );
+      if (!parsed.ok) return parsed;
+      patch.featureId = parsed.value;
+    }
+  }
   if ("phase" in patchObject.value) {
     const parsed = validatePhaseStatus(patchObject.value.phase, "patch.phase");
     if (!parsed.ok) return parsed;
@@ -849,6 +870,21 @@ export interface PersistedDevSquadAdoWorkflowRecordV1 {
   readonly previousGenerationDigest: string | null;
   readonly integrity: { readonly algorithm: "sha256"; readonly digest: string };
 }
+
+export interface PersistedDevSquadAdoWorkflowRecordV2 extends Omit<
+  PersistedDevSquadAdoWorkflowRecordV1,
+  "schemaVersion"
+> {
+  readonly schemaVersion: 2;
+  readonly featureId: string | null;
+}
+
+export type PersistedDevSquadAdoWorkflowRecord =
+  | PersistedDevSquadAdoWorkflowRecordV1
+  | PersistedDevSquadAdoWorkflowRecordV2;
+export type UnsealedDevSquadAdoWorkflowRecord =
+  | Omit<PersistedDevSquadAdoWorkflowRecordV1, "integrity">
+  | Omit<PersistedDevSquadAdoWorkflowRecordV2, "integrity">;
 
 export interface LedgerManifestV1 {
   readonly kind: typeof LEDGER_KIND;
@@ -1078,8 +1114,21 @@ export const workItemStorageKey = (workItemId: string): string =>
 export const requestDigest = (
   operationKind: PersistedOperationKind,
   value: unknown,
-): string =>
-  sha256Hex(canonicalJson({ requestSchemaVersion: 1, operationKind, value }));
+): string => {
+  const hasFeature =
+    isObject(value) &&
+    (Object.prototype.hasOwnProperty.call(value, "featureId") ||
+      (operationKind === "checkpoint" &&
+        isObject(value.patch) &&
+        Object.prototype.hasOwnProperty.call(value.patch, "featureId")));
+  return sha256Hex(
+    canonicalJson({
+      requestSchemaVersion: hasFeature ? 2 : 1,
+      operationKind,
+      value,
+    }),
+  );
+};
 export const claimTokenVerifier = (token: string): string =>
   sha256Hex(Buffer.from(token, "base64url"));
 export const verifierMatches = (token: string, verifier: string): boolean => {
@@ -1123,27 +1172,36 @@ export const parseManifest = (bytes: string): LedgerManifestV1 => {
   return manifest;
 };
 
-export const sealRecord = (
-  record: Omit<PersistedDevSquadAdoWorkflowRecordV1, "integrity">,
-): PersistedDevSquadAdoWorkflowRecordV1 => ({
+export const sealRecord = <T extends UnsealedDevSquadAdoWorkflowRecord>(
+  record: T,
+): T & Pick<PersistedDevSquadAdoWorkflowRecordV1, "integrity"> => ({
   ...record,
   integrity: { algorithm: "sha256", digest: sha256Hex(canonicalJson(record)) },
 });
 export const serializeRecord = (
-  record: PersistedDevSquadAdoWorkflowRecordV1,
+  record: PersistedDevSquadAdoWorkflowRecord,
 ): string => `${canonicalJson(record)}\n`;
 
 export const parseRecord = (
   bytes: string,
   expectedWorkItemId: string,
   expectedRevision: number,
-): PersistedDevSquadAdoWorkflowRecordV1 => {
+): PersistedDevSquadAdoWorkflowRecord => {
   if (Buffer.byteLength(bytes, "utf8") > MAX_GENERATION_BYTES)
     throw new PersistedSchemaFailure("corrupt-artifact");
   let value: unknown;
   try {
     value = JSON.parse(bytes);
   } catch {
+    throw new PersistedSchemaFailure("corrupt-artifact");
+  }
+  if (!isObject(value)) throw new PersistedSchemaFailure("corrupt-artifact");
+  if (value.schemaVersion !== 1 && value.schemaVersion !== 2) {
+    if (typeof value.schemaVersion === "number")
+      throw new PersistedSchemaFailure(
+        "unsupported-schema-version",
+        value.schemaVersion,
+      );
     throw new PersistedSchemaFailure("corrupt-artifact");
   }
   const object = persistedObject(value, [
@@ -1162,16 +1220,11 @@ export const parseRecord = (
     "operations",
     "previousGenerationDigest",
     "integrity",
+    ...(value.schemaVersion === 2 ? ["featureId"] : []),
   ]);
   persistedAssert(object.kind === RECORD_KIND);
-  if (object.schemaVersion !== SCHEMA_VERSION) {
-    if (typeof object.schemaVersion === "number")
-      throw new PersistedSchemaFailure(
-        "unsupported-schema-version",
-        object.schemaVersion,
-      );
-    throw new PersistedSchemaFailure("corrupt-artifact");
-  }
+  if (object.schemaVersion === 2 && object.featureId !== null)
+    persistedString(object.featureId, 256);
   persistedAssert(
     object.workItemId === expectedWorkItemId &&
       workItemStorageKey(expectedWorkItemId) ===
@@ -1339,16 +1392,17 @@ export const parseRecord = (
   persistedAssert(
     sha256Hex(canonicalJson(withoutIntegrity)) === integrity.digest,
   );
-  const record = object as unknown as PersistedDevSquadAdoWorkflowRecordV1;
+  const record = object as unknown as PersistedDevSquadAdoWorkflowRecord;
   persistedAssert(serializeRecord(record) === bytes);
   return record;
 };
 
 export const publicRecord = (
-  record: PersistedDevSquadAdoWorkflowRecordV1,
+  record: PersistedDevSquadAdoWorkflowRecord,
 ): DevSquadAdoWorkflowRecord => ({
-  schemaVersion: 1,
+  schemaVersion: record.schemaVersion,
   workItemId: record.workItemId,
+  featureId: record.schemaVersion === 2 ? record.featureId : null,
   revision: record.revision,
   createdAt: record.createdAt,
   updatedAt: record.updatedAt,

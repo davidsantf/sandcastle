@@ -85,7 +85,7 @@ const historyProjection = fields({
     }),
   ),
 });
-const recordProjection = fields({
+const recordFields = fields({
   schemaVersion: scalar,
   workItemId: scalar,
   revision: scalar,
@@ -108,6 +108,14 @@ const recordProjection = fields({
   activeClaim: nullableProjection(claimProjection),
   fencingCounter: scalar,
 });
+const recordProjection: Projector = (value) => {
+  const projected = recordFields(value);
+  if (!object(projected) || !object(value)) throw new Error("ledger-fault");
+  return {
+    ...projected,
+    featureId: projected.schemaVersion === 2 ? scalar(value.featureId) : null,
+  };
+};
 const errorProjection: Projector = (value) => {
   if (!object(value)) throw new Error("ledger-fault");
   const kind = scalar(value.kind);
@@ -286,7 +294,8 @@ const history = (v: unknown, revision: number): boolean => {
 const record = (v: unknown, id: string): v is ObjectValue => {
   if (
     !object(v) ||
-    v.schemaVersion !== 1 ||
+    (v.schemaVersion !== 1 && v.schemaVersion !== 2) ||
+    !nullable(v.featureId, (x) => text(x, 256)) ||
     v.workItemId !== id ||
     !integer(v.revision) ||
     !timestamp(v.createdAt) ||
@@ -464,6 +473,7 @@ const valid = <T>(
     if (latest.revision !== 1) return true;
     return (
       latest.updatedAt === value.acceptedAt &&
+      latest.featureId === null &&
       latest.branch === null &&
       latest.worktreePath === null &&
       same(latest.agent, { current: null, history: [] }) &&
@@ -649,6 +659,7 @@ export const guardDiscoveryInitializer =
       if (supplied[key] !== expected[key]) throw Error("ledger-fault");
     for (const key of [
       "branch",
+      "featureId",
       "worktreePath",
       "agentId",
       "sessionId",

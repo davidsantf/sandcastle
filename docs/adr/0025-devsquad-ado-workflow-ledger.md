@@ -165,6 +165,31 @@ Schema v1 is strict:
 - a corrupt record is isolated from other valid records during listing;
 - checksum and digest-chain validation detect accidental corruption only; filesystem permissions are the tamper boundary.
 
+### Record v2: independent feature association
+
+The manifest stays at version 1. Featureless initialization and mutations retain
+the exact v1 record shape. Initialization with `featureId`, or the first claimed
+checkpoint explicitly setting/clearing it, publishes a version-2 record through
+the normal immutable-generation/CAS boundary. Version 2 has all v1 aggregate
+fields plus required nullable `featureId`; no other extension keys are allowed.
+The identifier follows existing 256-byte nonblank/control-free identifier rules.
+Omission preserves it, null clears it, and clearing does not downgrade v2.
+
+New readers validate both versions without rewriting historical bytes; v1
+projects an absent feature as null. Public injected v1 ledger seams may still
+omit the property. Fixed-field dependency adapters ignore v1 extension getters,
+but require and validate v2's feature field. The feature reference conveys no
+execution, lifecycle or external tracking authority.
+
+Feature-bearing initialization/checkpoint requests use request-digest schema 2;
+all preexisting featureless normalizations/digests and historical receipts remain
+unchanged. Promotion keeps the preceding integrity digest and all prior
+receipts; ordinary superseded-generation cleanup is unchanged. No read-time
+migration, receipt eviction or old-state reset is introduced. Old binaries fail
+closed on new feature-bearing state; downgrade is unsupported. Adding a v1
+extension field, silently dropping unknown data, or inventing a sidecar store
+would violate this contract. Production Windows support is unchanged.
+
 Normal listing returns every valid initialized record. Sandcastle does not infer resumability from phase or status names. The DevSquad host decides which records are semantically resumable.
 
 ### Bounds

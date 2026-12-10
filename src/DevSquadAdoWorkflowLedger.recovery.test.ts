@@ -158,7 +158,7 @@ describe("DevSquadAdoWorkflowLedger recovery", () => {
       string,
       unknown
     >;
-    value.schemaVersion = 2;
+    value.schemaVersion = 3;
     await writeFile(generationPath, JSON.stringify(value) + "\n", "utf8");
 
     const reopened = await openDevSquadAdoWorkflowLedger({ repositoryRoot });
@@ -166,7 +166,7 @@ describe("DevSquadAdoWorkflowLedger recovery", () => {
     if (!reopened.ok) return;
     expect(await reopened.value.readRecord("corrupt-me")).toMatchObject({
       ok: false,
-      error: { kind: "unsupported-schema-version", schemaVersion: 2 },
+      error: { kind: "unsupported-schema-version", schemaVersion: 3 },
     });
     expect(await reopened.value.inspectRecoveryErrors()).toMatchObject({
       ok: true,

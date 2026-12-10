@@ -113,9 +113,11 @@ export interface DevSquadAdoClaimAuthority extends DevSquadAdoClaimMetadata {
 /** Public token-free projection of one durable workflow aggregate. */
 export interface DevSquadAdoWorkflowRecord {
   /** Persisted schema version. */
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 1 | 2;
   /** Canonical work-item identifier. */
   readonly workItemId: string;
+  /** Independent feature reference; null for historical v1 records. Optional on legacy injected v1 seams. */
+  readonly featureId?: string | null;
   /** Monotonically increasing optimistic-concurrency revision. */
   readonly revision: number;
   /** UTC record creation time. */
@@ -220,6 +222,8 @@ export interface DevSquadAdoResumableRecordList {
 export interface InitializeDevSquadAdoWorkflowRecordInput {
   /** Work item to initialize. */
   readonly workItemId: DevSquadAdoWorkItemId;
+  /** Optional bounded opaque feature reference, independent of work-item identity. */
+  readonly featureId?: string;
   /** Stable idempotency identifier scoped to the work item. */
   readonly operationId: string;
   /** Initial caller-defined phase. */
@@ -317,6 +321,8 @@ export interface CheckpointDevSquadAdoWorkflowInput {
   readonly notAfter?: string;
   /** Structurally validated fields to record without lifecycle interpretation. */
   readonly patch: {
+    /** Resulting feature reference, or null to clear; omission preserves it. */
+    readonly featureId?: string | null;
     /** Resulting caller-defined phase. */
     readonly phase?: string;
     /** Resulting caller-defined status. */

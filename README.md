@@ -342,6 +342,7 @@ if (!opened.ok) throw new Error(opened.error.kind);
 const ledger = opened.value;
 const initialized = await ledger.initializeRecord({
   workItemId: 137,
+  featureId: "feature-42", // independent optional DevSquad feature reference
   operationId: "initialize-137", // stable across an ambiguous retry
   phase: "implement", // caller-defined; Sandcastle has no phase allowlist
   status: "ready",
@@ -387,10 +388,28 @@ const checkpointed = await ledger.checkpoint({
 });
 ```
 
-State is stored as strict, immutable schema-v1 generations beneath
+State is stored as strict, immutable versioned record generations beneath
 `.sandcastle/devsquad-ado/`. The generated `.sandcastle/.gitignore` excludes
 that directory to prevent accidental commits, but gitignore is **not access
 control**. Keep the repository writable only by its trusted owner.
+
+`featureId` is an opaque nonblank identifier of at most 256 UTF-8 bytes, using
+the same control-character restrictions as agent/session identifiers. It is
+independent of `workItemId`. Initialization with a feature writes record v2;
+without one it keeps the exact v1 format. A checkpoint's `patch.featureId`
+sets or clears the association (`null`), while omission preserves it. The first
+explicit feature checkpoint publishes v2 through the existing claim/revision
+guards; clearing never downgrades it. Reopen and resume listing return the
+association, and historical v1 records project it as `null`. Legacy injected v1
+ledger seams may omit this public property.
+
+The manifest remains v1. New readers accept exact v1 records and strict v2
+records (v1 fields plus required nullable `featureId`), without read-time
+migration. Existing featureless request digests and receipts stay unchanged;
+feature-bearing requests use digest schema 2. Normal publication preserves the
+predecessor digest and historical receipts, with unchanged superseded-generation
+cleanup. Older binaries fail closed on feature-bearing v2 state: downgrade is
+not supported. Unknown persisted fields still fail closed.
 
 The production storage boundary currently supports POSIX local filesystems only
 when Node can verify owner-only ledger modes, use no-follow file opens, publish

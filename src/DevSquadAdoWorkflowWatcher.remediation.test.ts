@@ -25,6 +25,7 @@ type Method = (typeof METHODS)[number];
 const baseRecord = (): DevSquadAdoWorkflowRecord => ({
   schemaVersion: 1,
   workItemId: "137",
+  featureId: null,
   revision: 4,
   createdAt: NOW,
   updatedAt: NOW,
