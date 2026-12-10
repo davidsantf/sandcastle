@@ -129,6 +129,9 @@ pin (for example `"1.0.106"`). Preflight and each phase authorization recheck th
 host CLI version; missing, malformed or changed versions block a pinned launch.
 Omitting the field retains the unpinned legacy behavior. This is a host version
 check, not worker authentication, executable identity or protected isolation.
+`buildCopilotWorkerContract` provides an inert credential-free planning API:
+bounded argv and explicit environment-policy data, never a worker launch or
+an isolation/authentication check. See the [contract-only boundary](docs/agents/orchestration-intake.md#contract-only-worker-boundary).
 Native sources support a single deduplicated assignment-or-exact-tag selector;
 ADO can also restrict exact work-item types within native team-area scope.
 ADO workspace sources can explicitly select identity-bound existing Azure CLI
