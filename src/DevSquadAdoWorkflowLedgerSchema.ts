@@ -109,6 +109,20 @@ const validateIdentifier = (
   value: unknown,
   field: string,
 ): ValidationResult<string> => boundedString(value, field, 256);
+export const validateFeatureId = (
+  value: unknown,
+  field: string,
+): ValidationResult<string> => {
+  const identifier = validateIdentifier(value, field);
+  if (!identifier.ok) return identifier;
+  if (
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(
+      identifier.value,
+    )
+  )
+    return validation(field, "must be well-formed Unicode");
+  return identifier;
+};
 const validateOpaque = (
   value: unknown,
   field: string,
@@ -285,7 +299,7 @@ export const validateInitializeInput = (
   const featureId =
     object.value.featureId === undefined
       ? undefined
-      : validateIdentifier(object.value.featureId, "featureId");
+      : validateFeatureId(object.value.featureId, "featureId");
   if (featureId !== undefined && !featureId.ok) return featureId;
   const operationId = validateIdentifier(
     object.value.operationId,
@@ -651,7 +665,7 @@ export const validateCheckpointInput = (
   if ("featureId" in patchObject.value) {
     if (patchObject.value.featureId === null) patch.featureId = null;
     else {
-      const parsed = validateIdentifier(
+      const parsed = validateFeatureId(
         patchObject.value.featureId,
         "patch.featureId",
       );
@@ -1224,7 +1238,7 @@ export const parseRecord = (
   ]);
   persistedAssert(object.kind === RECORD_KIND);
   if (object.schemaVersion === 2 && object.featureId !== null)
-    persistedString(object.featureId, 256);
+    persistedAssert(validateFeatureId(object.featureId, "featureId").ok);
   persistedAssert(
     object.workItemId === expectedWorkItemId &&
       workItemStorageKey(expectedWorkItemId) ===

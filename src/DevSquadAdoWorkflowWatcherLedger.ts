@@ -9,6 +9,7 @@ import {
   canonicalJson,
   MAX_CHECKPOINTS,
   MAX_REFERENCE_HISTORY,
+  validateFeatureId,
 } from "./DevSquadAdoWorkflowLedgerSchema.js";
 
 type ObjectValue = Record<string, unknown>;
@@ -295,7 +296,7 @@ const record = (v: unknown, id: string): v is ObjectValue => {
   if (
     !object(v) ||
     (v.schemaVersion !== 1 && v.schemaVersion !== 2) ||
-    !nullable(v.featureId, (x) => text(x, 256)) ||
+    !nullable(v.featureId, (x) => validateFeatureId(x, "featureId").ok) ||
     v.workItemId !== id ||
     !integer(v.revision) ||
     !timestamp(v.createdAt) ||

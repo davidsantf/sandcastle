@@ -59,6 +59,162 @@ afterEach(async () => {
 }, 30_000);
 
 describe("workflow feature association", () => {
+  it("rejects malformed Unicode consistently before feature mutations and when reading interim v2 data", async () => {
+    const { repositoryRoot, ledger } = await fixture();
+    const input = {
+      workItemId: "137",
+      operationId: "initialize",
+      phase: "implement",
+      status: "ready",
+      featureId: "feature-42",
+    };
+    const malformed = [
+      "\uD800",
+      "\uDC00",
+      "\uD800x",
+      "x\uDC00",
+      "\uD800\uD800",
+      "\uDC00\uD800",
+    ];
+    for (const [index, featureId] of malformed.entries()) {
+      const workItemId = `invalid-${index}`;
+      expect(
+        await ledger.initializeRecord({ ...input, workItemId, featureId }),
+      ).toMatchObject({
+        ok: false,
+        error: { kind: "validation", field: "featureId" },
+      });
+      expect(await ledger.readRecord(workItemId)).toMatchObject({
+        ok: false,
+        error: { kind: "record-not-found" },
+      });
+    }
+    value(await ledger.initializeRecord(input));
+    const claimToken = Buffer.alloc(32, 29).toString("base64url");
+    const acquired = value(
+      await ledger.acquireClaim({
+        workItemId: "137",
+        operationId: "claim",
+        ownerId: "host",
+        claimToken,
+        leaseDurationMs: 60_000,
+      }),
+    );
+    const generation = await latestGeneration(repositoryRoot, "137");
+    const parsed: Record<string, unknown> = JSON.parse(generation.bytes);
+    for (const [index, featureId] of malformed.entries()) {
+      expect(
+        await ledger.checkpoint({
+          workItemId: "137",
+          operationId: `invalid-${index}`,
+          authority: {
+            ownerId: "host",
+            claimToken,
+            fencingValue: acquired.outcome.authority.fencingValue,
+          },
+          expected: { revision: 2, phase: "implement", status: "ready" },
+          patch: { featureId },
+        }),
+      ).toMatchObject({
+        ok: false,
+        error: { kind: "validation", field: "patch.featureId" },
+      });
+      expect((await latestGeneration(repositoryRoot, "137")).bytes).toBe(
+        generation.bytes,
+      );
+      const injected = { ...acquired.record, featureId };
+      expect(inspectDesignGateRecord(injected, "137")).toBeNull();
+      await expect(
+        guardDevSquadAdoWatcherLedger({
+          ...ledger,
+          readRecord: async () => ({ ok: true, value: injected }),
+        }).readRecord("137"),
+      ).rejects.toThrow("ledger-fault");
+      const mutated: Record<string, unknown> = { ...parsed, featureId };
+      const { integrity: _integrity, ...unsealed } = mutated;
+      const bytes =
+        canonicalJson({
+          ...unsealed,
+          integrity: { algorithm: "sha256", digest: digest(unsealed) },
+        }) + "\n";
+      await writeFile(generation.path, bytes);
+      expect(await ledger.readRecord("137")).toMatchObject({
+        ok: false,
+        error: { kind: "corrupt-artifact" },
+      });
+      expect(value(await ledger.listResumableRecords())).toMatchObject({
+        records: [],
+        recoveryErrors: [{ kind: "corrupt-artifact" }],
+      });
+      expect(await readFile(generation.path, "utf8")).toBe(bytes);
+      await writeFile(generation.path, generation.bytes);
+    }
+  }, 60_000);
+
+  it("preserves valid surrogate pairs and measures the feature limit in UTF-8 bytes", async () => {
+    const { repositoryRoot, ledger } = await fixture();
+    const featureId = "\uD83D\uDE80".repeat(64);
+    const input = {
+      workItemId: "137",
+      operationId: "initialize",
+      phase: "implement",
+      status: "ready",
+      featureId,
+    };
+    const initial = value(await ledger.initializeRecord(input)).record;
+    expect(initial.featureId).toBe(featureId);
+    expect(
+      await ledger.initializeRecord({
+        ...input,
+        workItemId: "oversized",
+        featureId: featureId + "\uD83D\uDE80",
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { kind: "validation", field: "featureId" },
+    });
+    const reopened = value(await openLedger({ repositoryRoot }));
+    expect(value(await reopened.readRecord("137")).featureId).toBe(featureId);
+    expect(
+      value(await reopened.listResumableRecords()).records[0]?.featureId,
+    ).toBe(featureId);
+    expect(
+      value(await guardDevSquadAdoWatcherLedger(reopened).readRecord("137"))
+        .featureId,
+    ).toBe(featureId);
+    expect(inspectDesignGateRecord(initial, "137")?.featureId).toBe(featureId);
+    const claimToken = Buffer.alloc(32, 30).toString("base64url");
+    const acquired = value(
+      await reopened.acquireClaim({
+        workItemId: "137",
+        operationId: "claim",
+        ownerId: "host",
+        claimToken,
+        leaseDurationMs: 60_000,
+      }),
+    );
+    const changed = value(
+      await reopened.checkpoint({
+        workItemId: "137",
+        operationId: "feature-pair",
+        authority: {
+          ownerId: "host",
+          claimToken,
+          fencingValue: acquired.outcome.authority.fencingValue,
+        },
+        expected: { revision: 2, phase: "implement", status: "ready" },
+        patch: { featureId: "feature-\uD83D\uDE80" },
+      }),
+    );
+    expect(inspectDesignGateRecord(changed.record, "137")?.featureId).toBe(
+      "feature-\uD83D\uDE80",
+    );
+    expect(
+      value(await guardDevSquadAdoWatcherLedger(reopened).readRecord("137"))
+        .featureId,
+    ).toBe("feature-\uD83D\uDE80");
+  }, 30_000);
+
   it("persists a v2 association independently of work-item identity through restart and fixed-field adapters", async () => {
     const { repositoryRoot, ledger } = await fixture();
     const input = {

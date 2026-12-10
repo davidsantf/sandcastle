@@ -172,7 +172,13 @@ the exact v1 record shape. Initialization with `featureId`, or the first claimed
 checkpoint explicitly setting/clearing it, publishes a version-2 record through
 the normal immutable-generation/CAS boundary. Version 2 has all v1 aggregate
 fields plus required nullable `featureId`; no other extension keys are allowed.
-The identifier follows existing 256-byte nonblank/control-free identifier rules.
+The identifier follows existing 256-byte nonblank/control-free identifier rules
+and additionally requires well-formed Unicode, matching the design-gate scalar
+boundary. Valid high/low surrogate pairs retain their exact identity and count
+as four UTF-8 bytes; isolated surrogates are rejected consistently by create,
+checkpoint, persisted-v2 and feature-adapter validation. Generic identifier and
+projection guards are unchanged. Retained malformed interim v2 records fail
+closed without normalization, deletion or read repair.
 Omission preserves it, null clears it, and clearing does not downgrade v2.
 
 New readers validate both versions without rewriting historical bytes; v1

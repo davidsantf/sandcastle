@@ -393,8 +393,11 @@ State is stored as strict, immutable versioned record generations beneath
 that directory to prevent accidental commits, but gitignore is **not access
 control**. Keep the repository writable only by its trusted owner.
 
-`featureId` is an opaque nonblank identifier of at most 256 UTF-8 bytes, using
-the same control-character restrictions as agent/session identifiers. It is
+`featureId` is an opaque nonblank, well-formed Unicode identifier of at most
+256 UTF-8 bytes, using the same control-character restrictions as agent/session
+identifiers. Valid surrogate pairs are preserved; isolated surrogates are
+rejected at input, persisted v2 and adapter boundaries, without normalization.
+Malformed interim v2 data fails closed without rewriting or deleting it. It is
 independent of `workItemId`. Initialization with a feature writes record v2;
 without one it keeps the exact v1 format. A checkpoint's `patch.featureId`
 sets or clears the association (`null`), while omission preserves it. The first

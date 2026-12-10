@@ -222,7 +222,7 @@ export interface DevSquadAdoResumableRecordList {
 export interface InitializeDevSquadAdoWorkflowRecordInput {
   /** Work item to initialize. */
   readonly workItemId: DevSquadAdoWorkItemId;
-  /** Optional bounded opaque feature reference, independent of work-item identity. */
+  /** Optional bounded, well-formed Unicode feature reference, independent of work-item identity. */
   readonly featureId?: string;
   /** Stable idempotency identifier scoped to the work item. */
   readonly operationId: string;
@@ -321,7 +321,7 @@ export interface CheckpointDevSquadAdoWorkflowInput {
   readonly notAfter?: string;
   /** Structurally validated fields to record without lifecycle interpretation. */
   readonly patch: {
-    /** Resulting feature reference, or null to clear; omission preserves it. */
+    /** Resulting well-formed Unicode feature reference, or null to clear; omission preserves it. */
     readonly featureId?: string | null;
     /** Resulting caller-defined phase. */
     readonly phase?: string;
