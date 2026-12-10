@@ -94,7 +94,7 @@ describe("explicit host Azure CLI ADO authentication", () => {
             stderr: string,
           ) => void,
         ) => {
-          expect(options.timeout).toBe(15000);
+          expect(options.timeout).toBe(45000);
           expect(options.maxBuffer).toBe(128 * 1024);
           expect(options.signal.aborted).toBe(false);
           callback(
@@ -179,6 +179,36 @@ describe("explicit host Azure CLI ADO authentication", () => {
     expect(
       f.execute.mock.calls.filter(([args]) => args[1] === "get-access-token"),
     ).toHaveLength(3);
+  });
+  it("retries one transient CLI command failure during credential acquisition", async () => {
+    const f = fixture();
+    let failed = false;
+    f.execute.mockImplementation(async (args) => {
+      if (!failed && args[1] === "show") {
+        failed = true;
+        throw new OrchestrationAzureCliAuthError("cli-command-failed");
+      }
+      return JSON.stringify(args[1] === "show" ? account : token());
+    });
+    await f.invoke(request, signal());
+    expect(f.read).toHaveBeenCalledOnce();
+    expect(f.execute.mock.calls.map(([args]) => args[1])).toEqual([
+      "show",
+      "show",
+      "get-access-token",
+      "show",
+    ]);
+  });
+  it("surfaces CLI command failure when the retry also fails", async () => {
+    const f = fixture();
+    f.execute.mockRejectedValue(
+      new OrchestrationAzureCliAuthError("cli-command-failed"),
+    );
+    await expect(f.invoke(request, signal())).rejects.toMatchObject({
+      reason: "cli-command-failed",
+    });
+    expect(f.execute).toHaveBeenCalledTimes(2);
+    expect(f.read).not.toHaveBeenCalled();
   });
   it.each(["before-first-token", "cached-token", "during-acquisition"])(
     "rejects a different account %s without using its credentials",

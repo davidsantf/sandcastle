@@ -10,6 +10,7 @@ import {
 
 const resource = "499b84ac-1321-427f-aa17-267ca6975798";
 const refreshMarginMs = 60_000;
+const azureCliCommandTimeoutMs = 45_000;
 type AuthFailure =
   | "cli-unavailable"
   | "cli-command-failed"
@@ -29,7 +30,12 @@ const executeFile = (file: string, args: string[], signal: AbortSignal) =>
     execFile(
       file,
       args,
-      { signal, timeout: 15_000, maxBuffer: 128 * 1024, windowsHide: true },
+      {
+        signal,
+        timeout: azureCliCommandTimeoutMs,
+        maxBuffer: 128 * 1024,
+        windowsHide: true,
+      },
       (error, stdout, stderr) =>
         error
           ? reject(
@@ -46,6 +52,25 @@ const executeFile = (file: string, args: string[], signal: AbortSignal) =>
           : resolve(stdout),
     );
   });
+function isRetryableCliError(error: unknown): boolean {
+  return (
+    error instanceof OrchestrationAzureCliAuthError &&
+    error.reason === "cli-command-failed"
+  );
+}
+async function executeWithRetry(
+  execute: Execute,
+  args: string[],
+  signal: AbortSignal,
+): Promise<string> {
+  try {
+    return await execute(args, signal);
+  } catch (error) {
+    if (!isRetryableCliError(error)) throw error;
+    signal.throwIfAborted();
+    return execute(args, signal);
+  }
+}
 let windowsLauncher: { file: string; args: string[] } | undefined;
 const executeAzureCli: Execute = async (args, signal) => {
   if (process.platform !== "win32") return executeFile("az", args, signal);
@@ -129,7 +154,8 @@ export function createOrchestrationAzureCliCredential(
       signal.throwIfAborted();
       const account = accountSchema.parse(
         JSON.parse(
-          await execute(
+          await executeWithRetry(
+            execute,
             ["account", "show", "--output", "json", "--only-show-errors"],
             signal,
           ),
@@ -144,7 +170,8 @@ export function createOrchestrationAzureCliCredential(
         cached.account !== accountKey
       ) {
         cached = undefined;
-        const raw = await execute(
+        const raw = await executeWithRetry(
+          execute,
           [
             "account",
             "get-access-token",
@@ -191,7 +218,8 @@ export function createOrchestrationAzureCliCredential(
         // Detect an account change during token acquisition before using it.
         const current = accountSchema.parse(
           JSON.parse(
-            await execute(
+            await executeWithRetry(
+              execute,
               ["account", "show", "--output", "json", "--only-show-errors"],
               signal,
             ),
