@@ -34,6 +34,7 @@ Neither boundary currently provides a durable checkpoint for a host loop that st
 
 - Repository-local workflow state under `.sandcastle/devsquad-ado/`.
 - One independently addressable ledger record per work item.
+- Independent optional feature association, retained through checkpoint and resume.
 - Current DevSquad phase and caller-supplied workflow status.
 - Branch and worktree identity.
 - Current and historical agent and session identifiers.
@@ -114,6 +115,14 @@ Neither boundary currently provides a durable checkpoint for a host loop that st
 - **FR-009:** The ledger shall not store external comment bodies, review bodies, credentials, authentication tokens, prompts, or agent-session contents.
 - **FR-010:** Each accepted workflow checkpoint shall record its acceptance timestamp and, when phase or status changed, the previous and resulting phase and status.
 - **FR-011:** Transition history shall preserve ordering across restart and shall not contain two accepted transitions with the same record revision.
+- **FR-011a:** Records shall support an independent bounded opaque `featureId`
+  containing well-formed Unicode; valid surrogate pairs retain their identity,
+  while isolated surrogates fail closed at input, persisted v2 and adapter
+  boundaries without changing generic identifier validation.
+  Initialization may omit it; checkpoints preserve it when omitted and clear it
+  with null. Explicit feature writes use record schema v2, with exact v1 reads,
+  historical receipts and featureless request digests preserved. Reads do not
+  migrate state; historical absence projects as null.
 
 ### DevSquad Lifecycle Boundary
 
@@ -175,6 +184,7 @@ The latest durable coordination checkpoint for one work item.
 | ------------------------ | ------------------------------------------------------------- |
 | Schema version           | Format version used to validate compatibility                 |
 | Work-item ID             | Stable identity within the repository’s configured tracker    |
+| Feature ID               | Independent bounded feature reference, or null when absent    |
 | Revision                 | Monotonically increasing optimistic-concurrency value         |
 | DevSquad phase           | Current caller-supplied phase identifier                      |
 | Workflow status          | Current caller-supplied status identifier                     |

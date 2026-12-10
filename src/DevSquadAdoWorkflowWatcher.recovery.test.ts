@@ -190,7 +190,7 @@ describe("DevSquadAdoWorkflowWatcher candidate isolation", () => {
         error: {
           kind: "unsupported-schema-version",
           artifact: "records/x/1.json",
-          schemaVersion: 2,
+          schemaVersion: 3,
         },
         reason: "ledger-recovery",
         ledgerErrorKind: "unsupported-schema-version",
@@ -502,7 +502,7 @@ describe("DevSquadAdoWorkflowWatcher candidate isolation", () => {
     const path = await setWatcherRecordSchemaVersion(
       fixture.repositoryRoot,
       137,
-      2,
+      3,
     );
     const before = await readFile(path, "utf8");
 

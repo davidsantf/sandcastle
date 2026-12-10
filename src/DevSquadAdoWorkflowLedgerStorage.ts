@@ -64,7 +64,8 @@ import type {
   NormalizedInitializeInput,
   NormalizedReleaseInput,
   NormalizedRenewInput,
-  PersistedDevSquadAdoWorkflowRecordV1,
+  PersistedDevSquadAdoWorkflowRecord,
+  UnsealedDevSquadAdoWorkflowRecord,
   PersistedOperationKind,
   PersistedOperationOutcomeV1,
   PersistedOperationReceiptV1,
@@ -72,7 +73,7 @@ import type {
 } from "./DevSquadAdoWorkflowLedgerSchema.js";
 
 /**
- * Schema-v1 persistence core for slice 13 (FR-001–046 / INV-001–012),
+ * Versioned persistence core for slice 13 (FR-001–046 / INV-001–012),
  * following ADR-0025's offline, immutable-generation, fenced-ledger decision.
  */
 export interface LedgerRuntimeService {
@@ -461,7 +462,7 @@ const openCore = async (
 };
 
 interface LoadedRecord {
-  readonly record: PersistedDevSquadAdoWorkflowRecordV1;
+  readonly record: PersistedDevSquadAdoWorkflowRecord;
   readonly directory: string;
   readonly recordKey: string;
   readonly artifactCount: number;
@@ -622,7 +623,7 @@ const loadRecordDirectory = async (
     expectedWorkItemId ?? peekWorkItemId(final.bytes, recordKey, artifact);
   if (workItemStorageKey(workItemId) !== recordKey)
     throw new DomainFailure({ kind: "corrupt-artifact", artifact });
-  let record: PersistedDevSquadAdoWorkflowRecordV1;
+  let record: PersistedDevSquadAdoWorkflowRecord;
   try {
     record = parseRecord(final.bytes, workItemId, highest.revision);
   } catch (error) {
@@ -662,7 +663,7 @@ const loadRecord = async (
 };
 
 const findReceipt = (
-  record: PersistedDevSquadAdoWorkflowRecordV1,
+  record: PersistedDevSquadAdoWorkflowRecord,
   operationId: string,
   operationKind: PersistedOperationKind,
   digest: string,
@@ -681,7 +682,7 @@ const findReceipt = (
 };
 
 const replayMutation = (
-  record: PersistedDevSquadAdoWorkflowRecordV1,
+  record: PersistedDevSquadAdoWorkflowRecord,
   receipt: PersistedOperationReceiptV1,
   claimToken?: string,
 ): DevSquadAdoMutationSuccess<
@@ -724,7 +725,7 @@ const makeReceipt = (
 });
 
 const assertMutationCapacity = (
-  record: PersistedDevSquadAdoWorkflowRecordV1,
+  record: PersistedDevSquadAdoWorkflowRecord,
   resource?: "checkpoints" | "agent-history" | "session-history",
 ): void => {
   if (record.operations.length >= MAX_OPERATIONS)
@@ -766,9 +767,9 @@ const publishRecord = async (
   context: LedgerContext,
   loaded: {
     readonly directory: string;
-    readonly record?: PersistedDevSquadAdoWorkflowRecordV1;
+    readonly record?: PersistedDevSquadAdoWorkflowRecord;
   },
-  record: PersistedDevSquadAdoWorkflowRecordV1,
+  record: PersistedDevSquadAdoWorkflowRecord,
   digest: string,
   notAfter?: string,
 ): Promise<void> => {
@@ -835,7 +836,7 @@ const publishRecord = async (
 
 const claimMetadata = (
   workItemId: string,
-  active: NonNullable<PersistedDevSquadAdoWorkflowRecordV1["claim"]["active"]>,
+  active: NonNullable<PersistedDevSquadAdoWorkflowRecord["claim"]["active"]>,
 ): DevSquadAdoClaimMetadata => ({
   workItemId,
   ownerId: active.ownerId,
@@ -846,14 +847,14 @@ const claimMetadata = (
 });
 
 const requireAuthority = (
-  record: PersistedDevSquadAdoWorkflowRecordV1,
+  record: PersistedDevSquadAdoWorkflowRecord,
   authority: {
     readonly ownerId: string;
     readonly claimToken: string;
     readonly fencingValue: number;
   },
   now: string,
-): NonNullable<PersistedDevSquadAdoWorkflowRecordV1["claim"]["active"]> => {
+): NonNullable<PersistedDevSquadAdoWorkflowRecord["claim"]["active"]> => {
   const active = record.claim.active;
   if (active === null) throw new DomainFailure({ kind: "claim-not-held" });
   if (authority.fencingValue !== active.fencingValue)
@@ -975,7 +976,9 @@ const initializeRecord = async (
     });
     const record = sealRecord({
       kind: RECORD_KIND,
-      schemaVersion: SCHEMA_VERSION,
+      ...(normalized.featureId === undefined
+        ? { schemaVersion: 1 as const }
+        : { schemaVersion: 2 as const, featureId: normalized.featureId }),
       workItemId: normalized.workItemId,
       revision: 1,
       createdAt: acceptedAt,
@@ -1260,8 +1263,8 @@ const inspectRecoveryErrors = async (
   safeOperation(async () => (await scanRecords(context)).errors);
 
 const unsealRecord = (
-  record: PersistedDevSquadAdoWorkflowRecordV1,
-): Omit<PersistedDevSquadAdoWorkflowRecordV1, "integrity"> => {
+  record: PersistedDevSquadAdoWorkflowRecord,
+): UnsealedDevSquadAdoWorkflowRecord => {
   const { integrity: _integrity, ...unsealed } = record;
   return unsealed;
 };
@@ -1527,8 +1530,17 @@ const checkpoint = async (
       acceptedAt,
       persistedOutcome,
     );
+    const previous = unsealRecord(loaded.record);
+    const featured: UnsealedDevSquadAdoWorkflowRecord =
+      normalized.patch.featureId === undefined
+        ? previous
+        : {
+            ...previous,
+            schemaVersion: 2,
+            featureId: normalized.patch.featureId,
+          };
     const record = sealRecord({
-      ...unsealRecord(loaded.record),
+      ...featured,
       revision: nextRevision,
       updatedAt: acceptedAt,
       workflow,

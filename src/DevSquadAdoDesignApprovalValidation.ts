@@ -105,7 +105,8 @@ const history = (v: unknown, revision: number): boolean => {
 const record = (v: unknown, id: string): v is ObjectValue => {
   if (
     !object(v) ||
-    v.schemaVersion !== 1 ||
+    (v.schemaVersion !== 1 && v.schemaVersion !== 2) ||
+    !nullable(v.featureId, (x) => text(x, 256)) ||
     v.workItemId !== id ||
     !integer(v.revision) ||
     !timestamp(v.createdAt) ||
@@ -305,6 +306,10 @@ export function inspectDesignGateRecord(
     });
 
     const projected = recordProjection(value);
+    if (!object(projected) || !object(value)) return null;
+    charge(13);
+    projected.featureId =
+      projected.schemaVersion === 2 ? scalar(value.featureId) : scalar(null);
     lifecycle?.inspectRecord(bytes, visits * 2);
     if (!record(projected, workItemId)) return null;
     return projected as unknown as DevSquadAdoWorkflowRecord;
