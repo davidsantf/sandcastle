@@ -311,6 +311,19 @@ Trusted scopes/acceptance are preserved; no repository-root scope is invented.
 
 ## Contract-only worker boundary
 
+The existing reusable `createSandbox` consumer also fails closed when a later
+agent requests environment values absent from or different to its captured
+explicit bootstrap map. Both `run()` and `interactive()`, including worktree-
+backed handles, check before new per-run prompt/session/log/lifecycle/agent
+effects. Bootstrap and its worktree already exist: this does not establish zero
+earlier repository mutation or effective authentication. Configure matching
+`sandbox.env` before creation, or create a fresh handle when requirements change;
+ambient host credentials cannot silently stand in for this declared binding.
+Native Windows worker names are case-insensitive but ambiguous duplicates are
+rejected; Linux sandbox names retain exact case even on Windows hosts.
+This rejects ignored per-run configuration; it does not inject credentials,
+isolate a worker or activate the inert contract below.
+
 `buildCopilotWorkerContract(input)` is a pure exported planning API, not an
 executor or selectable workspace profile. It performs no filesystem, environment,
 credential, runtime, network or process reads. Current validation is local

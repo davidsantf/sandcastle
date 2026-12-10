@@ -2077,6 +2077,15 @@ await run({
 - Agent provider env and sandbox provider env **must not overlap** — if they share any key, `run()` throws an error
 - When `env` is not provided, it defaults to `{}`
 
+Reusable `sandbox.run()` and `sandbox.interactive()` cannot replace a worker's
+environment after creation. Nonempty agent `env` requirements must already
+match the explicitly configured bootstrap environment; missing, different or
+ambiguous native Windows case aliases reject before new per-run effects.
+Linux sandbox names stay case-sensitive even on a Windows host. Create a fresh
+sandbox with matching `sandbox.env` when requirements change. This guard checks
+configuration, not effective credentials or isolation; ambient host env alone
+is not a declared bootstrap binding.
+
 Environment variables are also resolved automatically from `.sandcastle/.env` and `process.env` — no need to pass them to the API. The required variables depend on the **agent provider** (see `sandcastle init` output for details).
 
 ## Custom Sandbox Providers

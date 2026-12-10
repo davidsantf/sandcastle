@@ -269,6 +269,7 @@ interface SandboxHandleContext {
   readonly hostRepoDir: string;
   readonly sandboxRepoDir: string;
   readonly sandbox: SandboxService;
+  readonly configuredEnvironment: Readonly<Record<string, string>>;
   readonly providerHandle:
     | BindMountSandboxHandle
     | IsolatedSandboxHandle
@@ -293,6 +294,28 @@ interface SandboxHandleContext {
    *  worktree's source branch is preserved across calls. */
   readonly branchStrategy?: MergeToHeadBranchStrategy | NamedBranchStrategy;
 }
+
+const assertReusableAgentEnvironment = (
+  requested: Readonly<Record<string, string>>,
+  configured: Readonly<Record<string, string>>,
+  caseInsensitive: boolean,
+): void => {
+  const normalize = (key: string) =>
+    caseInsensitive ? key.toLowerCase() : key;
+  const requirements = Object.entries(requested);
+  const names = new Set<string>();
+  for (const [key, value] of requirements) {
+    const name = normalize(key);
+    const matches = Object.entries(configured).filter(
+      ([candidate]) => normalize(candidate) === name,
+    );
+    if (names.has(name) || matches.length !== 1 || matches[0]![1] !== value)
+      throw new Error(
+        "Reusable sandbox cannot apply the requested agent environment; create a new sandbox with matching sandbox.env before running the agent",
+      );
+    names.add(name);
+  }
+};
 
 /**
  * @internal Builds a Sandbox handle with run() and interactive() methods.
@@ -337,6 +360,11 @@ const buildSandboxHandle = (
         promptFile,
         maxIterations = 1,
       } = runOptions;
+      assertReusableAgentEnvironment(
+        provider.env,
+        ctx.configuredEnvironment,
+        ctx.providerTag === "none" && process.platform === "win32",
+      );
 
       // Validate: resumeSession + maxIterations > 1 is not allowed.
       if (runOptions.resumeSession && maxIterations > 1) {
@@ -556,6 +584,11 @@ const buildSandboxHandle = (
       interactiveOptions.signal?.throwIfAborted();
 
       const { agent: provider, prompt, promptFile } = interactiveOptions;
+      assertReusableAgentEnvironment(
+        provider.env,
+        ctx.configuredEnvironment,
+        ctx.providerTag === "none" && process.platform === "win32",
+      );
 
       if (!provider.buildInteractiveArgs) {
         throw new Error(
@@ -764,6 +797,7 @@ export const createSandboxFromWorktree = async (
     | undefined;
   let sandbox: SandboxService;
   let sandboxRepoDir: string;
+  let configuredEnvironment = { ...options.sandbox.env };
   const isIsolated = options.sandbox.tag === "isolated";
 
   if (isTestMode) {
@@ -779,6 +813,7 @@ export const createSandboxFromWorktree = async (
       agentProviderEnv: {},
       sandboxProviderEnv: options.sandbox.env,
     });
+    configuredEnvironment = { ...env };
 
     const provider = options.sandbox;
 
@@ -880,6 +915,7 @@ export const createSandboxFromWorktree = async (
       hostRepoDir,
       sandboxRepoDir,
       sandbox,
+      configuredEnvironment,
       providerHandle,
       bindMountHandle,
       providerTag: options.sandbox.tag,
@@ -907,6 +943,7 @@ export const createSandbox = async (
   const { branch } = options;
   const isTestMode = !!options._test?.buildSandbox;
   const isIsolated = options.sandbox.tag === "isolated";
+  let configuredEnvironment = { ...options.sandbox.env };
 
   // Resolve cwd, create the worktree, and set up the sandbox in a single Effect.
   // Once the worktree exists, any later failure (e.g. a missing image surfacing
@@ -968,6 +1005,7 @@ export const createSandbox = async (
               agentProviderEnv: {},
               sandboxProviderEnv: options.sandbox.env,
             });
+            configuredEnvironment = { ...env };
 
             const provider = options.sandbox;
             const startResult = yield* provider.tag === "isolated"
@@ -1122,6 +1160,7 @@ export const createSandbox = async (
       hostRepoDir,
       sandboxRepoDir,
       sandbox,
+      configuredEnvironment,
       providerHandle,
       bindMountHandle,
       providerTag: options.sandbox.tag,
