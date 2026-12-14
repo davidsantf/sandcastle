@@ -2,9 +2,9 @@ import { randomBytes } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import {
   recoverDevSquadAdoPhase,
-  runDevSquadAdoPhase,
   snapshotDevSquadSandcastleRunConfig,
 } from "./DevSquadAdoPhaseRunner.js";
+import { runDevSquadAdoPhaseStep } from "./DevSquadAdoPhaseStep.js";
 import { PhaseLifecycle } from "./DevSquadAdoPhaseLifecycle.js";
 import {
   buildCommentFeedbackPhase,
@@ -274,18 +274,20 @@ export async function runDevSquadAdoCommentFeedback(
     );
     let phaseResult;
     try {
-      phaseResult = await runDevSquadAdoPhase(
-        {
-          ...prepared.selectedPhase,
-          authority: input.selection.authority,
-          timeoutMs: Math.max(
-            1,
-            Math.floor(Math.min(selectedTimeout, lifecycle.check())),
-          ),
-          signal: phaseSignal.signal,
-        },
-        phaseWithRouteGrant,
-      );
+      phaseResult = (
+        await runDevSquadAdoPhaseStep(
+          {
+            ...prepared.selectedPhase,
+            authority: input.selection.authority,
+            timeoutMs: Math.max(
+              1,
+              Math.floor(Math.min(selectedTimeout, lifecycle.check())),
+            ),
+            signal: phaseSignal.signal,
+          },
+          { phase: phaseWithRouteGrant },
+        )
+      ).phase;
     } finally {
       phaseSignal.close();
     }
