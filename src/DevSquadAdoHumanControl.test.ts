@@ -16,21 +16,27 @@ afterEach(async () => {
   await Promise.all(clean.splice(0).map((dispose) => dispose()));
 });
 
-async function fixture() {
+async function fixture(
+  kind: "pause" | "cancel" = "pause",
+  resulting: { phase: string; status: string } = {
+    phase: "host-control",
+    status: "paused",
+  },
+) {
   const base = await makeCommentFeedbackFixture();
   clean.push(base.dispose);
   const read = await base.ledger.readRecord("137");
   if (!read.ok || !read.value.activeClaim) throw new Error("control-fixture");
   const occurrence = Buffer.alloc(32, 18).toString("base64url");
   const action = {
-    kind: "pause" as const,
+    kind,
     occurrence,
     expected: {
       revision: read.value.revision,
       phase: read.value.phase,
       status: read.value.status,
     },
-    resulting: { phase: "host-control", status: "paused" },
+    resulting,
     authority: base.request.selection.authority,
     decision: {
       actorId: "human-reviewer",
@@ -142,6 +148,30 @@ describe("DevSquad ADO human control", () => {
     expect(JSON.stringify(f.authorizeControl.mock.calls[0]![0])).not.toContain(
       f.action.authority.claimToken,
     );
+  });
+
+  it("records and replays a human cancel transition", async () => {
+    const f = await fixture("cancel", {
+      phase: "host-control",
+      status: "cancelled",
+    });
+    const first = await runDevSquadAdoHumanControl(f.request, f.dependencies);
+    const second = await runDevSquadAdoHumanControl(f.request, f.dependencies);
+    expect(first).toMatchObject({
+      state: "recorded",
+      reason: "recorded",
+      knownRevision: f.action.expected.revision + 1,
+      snapshot: { phase: "host-control", status: "cancelled" },
+    });
+    expect(second).toMatchObject({
+      state: "recorded",
+      reason: "recorded",
+      knownRevision: f.action.expected.revision + 1,
+      snapshot: { phase: "host-control", status: "cancelled" },
+    });
+    expect(f.verifyHumanDecision).toHaveBeenCalledOnce();
+    expect(f.authorizeControl).toHaveBeenCalledOnce();
+    expect(f.verifyRetainedControl).toHaveBeenCalledOnce();
   });
 
   it("fails closed on denied human evidence, stale fence, and reused occurrence", async () => {
