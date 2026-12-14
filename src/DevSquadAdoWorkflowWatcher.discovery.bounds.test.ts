@@ -143,7 +143,7 @@ describe("discovery configuration bounds [W039]", () => {
     {
       filters: [
         { dimension: "team", operator: "one-of", values: ["a"] },
-        { dimension: "team", operator: "one-of", values: ["b"] },
+        { dimension: "assignment", operator: "one-of", values: ["b"] },
       ],
     },
     { filters: [{ dimension: "tags", operator: "all", values: ["\udfff"] }] },
@@ -242,7 +242,7 @@ describe("discovery fixed projection boundaries [W039 / TEST-038]", () => {
     const { options } = discoveryOptions();
     const filters = [
       { dimension: "state", operator: "one-of", values: ["open"] },
-      { dimension: "team", operator: "one-of", values: ["host-team"] },
+      { dimension: "assignment", operator: "one-of", values: ["host-team"] },
       { dimension: "tags", operator: "all", values: ["a"] },
       { dimension: "tags", operator: "any", values: ["b"] },
       { dimension: "tags", operator: "none", values: ["c"] },

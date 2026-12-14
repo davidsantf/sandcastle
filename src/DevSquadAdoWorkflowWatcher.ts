@@ -569,15 +569,15 @@ export async function runDevSquadAdoWorkflowWatchPass(
 /**
  * W039/W045 / FR-065: AND every configured predicate; values compare exactly and
  * case-sensitively without trimming, Unicode normalization or team inference.
- * State/team members are OR sets; tags combine all/any/none. Configured sets
- * must be nonempty and duplicate-free. At most one of each of seven slots.
+ * State/assignment members are OR sets; tags combine all/any/none. Configured
+ * sets must be nonempty and duplicate-free. At most one of each of seven slots.
  * Paths are segment arrays: exact means equal length/values, subtree means a
  * complete prefix including the root itself. [] is root, never a text prefix.
  */
 export type DevSquadAdoDiscoveryFilter =
   | {
       /** Configured host-normalized fact dimension. */
-      readonly dimension: "state" | "team";
+      readonly dimension: "state" | "team" | "assignment";
       /** Exact supported comparison; unknown operators fail preflight. */
       readonly operator: "one-of";
       /** Nonempty duplicate-free opaque set members, within collection/value bounds. */
@@ -608,7 +608,7 @@ export type DevSquadAdoDiscoveryFilter =
 export interface DevSquadAdoDiscoveryMatchingPolicy {
   /** Nonsecret correlation label, at most 256 UTF-8 bytes. */
   readonly version: string;
-  /** AND predicates; state/team members are OR sets. */
+  /** AND predicates; state/assignment members are OR sets. */
   readonly filters: readonly DevSquadAdoDiscoveryFilter[];
 }
 

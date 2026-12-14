@@ -207,7 +207,9 @@ const projectConfiguration = (
           if (
             !(
               (path && (operator === "exact" || operator === "subtree")) ||
-              ((dimension === "state" || dimension === "team") &&
+              ((dimension === "state" ||
+                dimension === "team" ||
+                dimension === "assignment") &&
                 operator === "one-of") ||
               (dimension === "tags" &&
                 (operator === "all" ||
@@ -217,7 +219,11 @@ const projectConfiguration = (
           )
             throw new Error("predicate");
           const slot =
-            dimension === "tags" ? `tags-${operator}` : (dimension as string);
+            dimension === "tags"
+              ? `tags-${operator}`
+              : dimension === "assignment"
+                ? "team"
+                : (dimension as string);
           if (slots.has(slot)) throw new Error("duplicate slot");
           slots.add(slot);
           const values = (): readonly string[] => {
@@ -509,8 +515,9 @@ export const prepareDiscoveryPage = (
                 if (
                   !configuration.policy.filters.some(
                     (f) =>
-                      (f.dimension === "team" ? "teams" : f.dimension) ===
-                      dimension,
+                      (f.dimension === "team" || f.dimension === "assignment"
+                        ? "teams"
+                        : f.dimension) === dimension,
                   )
                 )
                   continue;
