@@ -33,3 +33,21 @@ experiment results. Baseline source SHA:
 - No financial ceiling/cycle baseline/grants/production or remote changes.
 - Focused checks and `npm run typecheck` outcomes retained, not inferred.
 - First slice completion is not completion of the entire roadmap.
+
+## Local proof-record runbook (bounded #39 slice)
+
+Use local-only commands and record exact revision evidence without hosted CI.
+
+1. Capture the exact source SHA (`git rev-parse HEAD`) and local runtime facts.
+2. Run bounded local commands (for example focused tests and `npm run typecheck`).
+3. Build a proof record with `buildLocalProofRecord` from
+   `src/OrchestrationLocalProofRecord.ts`, providing:
+   - exact revision SHA,
+   - OS/runtime identity,
+   - exact executed commands and outcomes,
+   - bounded diagnostics (optionally with literal redactions).
+4. Verify the record with `verifyLocalProofRecord` and retain its stable digest
+   from `localProofRecordDigest`.
+
+This runbook is intentionally local and deterministic: it does not depend on
+hosted CI polling, remote dispatch, or automated merge actions.
