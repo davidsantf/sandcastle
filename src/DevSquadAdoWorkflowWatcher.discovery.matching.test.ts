@@ -49,14 +49,32 @@ const cases: [
     "matched",
   ],
   [
+    "assignment OR",
+    [{ dimension: "assignment", operator: "one-of", values: ["A", "B"] }],
+    { teams: known(["B", "C"]) },
+    "matched",
+  ],
+  [
     "empty teams",
     [{ dimension: "team", operator: "one-of", values: ["A"] }],
     { teams: known([]) },
     "excluded",
   ],
   [
+    "empty assignment",
+    [{ dimension: "assignment", operator: "one-of", values: ["A"] }],
+    { teams: known([]) },
+    "excluded",
+  ],
+  [
     "no inferred team",
     [{ dimension: "team", operator: "one-of", values: ["A"] }],
+    {},
+    "facts-missing",
+  ],
+  [
+    "no inferred assignment",
+    [{ dimension: "assignment", operator: "one-of", values: ["A"] }],
     {},
     "facts-missing",
   ],

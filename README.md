@@ -808,14 +808,15 @@ boolean or query filter:
 | ------------------- | -------------------- | --------------------------------------------------------------------- |
 | `state`             | `one-of`             | Match any allowed opaque state.                                       |
 | `team`              | `one-of`             | Match any allowed **host-resolved** team membership.                  |
+| `assignment`        | `one-of`             | Alias of `team` for assignment-based admission criteria.              |
 | `tags`              | `all`, `any`, `none` | Require all, any, or none of the configured tags.                     |
 | `area`, `iteration` | `exact`, `subtree`   | Equal segment paths, or a complete segment prefix including its root. |
 
-- AND every configured predicate, including separate tag predicates. State/team
+- AND every configured predicate, including separate tag predicates. State/assignment
   set members are OR alternatives. At most seven predicate slots: one each of
   state, team, area, iteration, tags-all, tags-any, tags-none. Unknown operators
   and duplicate slots fail configuration before injected effects.
-- Empty `filters` is unrestricted. Configured state/team/tag sets must be
+- Empty `filters` is unrestricted. Configured state/assignment/tag sets must be
   nonempty and duplicate-free; no silent deduplication or truncation.
 - Values compare exactly and case-sensitively: no trimming, case folding, Unicode
   normalization, synonyms, separator splitting or `assignedTo` team inference.

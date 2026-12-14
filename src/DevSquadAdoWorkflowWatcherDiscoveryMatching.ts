@@ -23,12 +23,19 @@ export const matchDevSquadAdoDiscovery = (
   for (const predicate of order) {
     const filter = policy.filters.find(
       (f) =>
-        (f.dimension === "tags" ? `tags-${f.operator}` : f.dimension) ===
-        predicate,
+        (f.dimension === "tags"
+          ? `tags-${f.operator}`
+          : f.dimension === "assignment"
+            ? "team"
+            : f.dimension) === predicate,
     );
     if (!filter) continue;
     const fact =
-      facts[filter.dimension === "team" ? "teams" : filter.dimension];
+      facts[
+        filter.dimension === "team" || filter.dimension === "assignment"
+          ? "teams"
+          : filter.dimension
+      ];
     let outcome: "matched" | "unmatched" | "missing" = "missing";
     if (fact?.kind === "known") {
       let matched: boolean;
@@ -44,7 +51,11 @@ export const matchDevSquadAdoDiscovery = (
             filter.segments.every(
               (segment, index) => segment === values[index],
             );
-        } else if (filter.dimension === "team" || filter.operator === "any")
+        } else if (
+          filter.dimension === "team" ||
+          filter.dimension === "assignment" ||
+          filter.operator === "any"
+        )
           matched = filter.values.some((value) => values.includes(value));
         else if (filter.operator === "all")
           matched = filter.values.every((value) => values.includes(value));
