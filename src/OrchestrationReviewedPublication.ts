@@ -11,7 +11,10 @@ import {
   OrchestrationWorkspaceStore,
   readWorkspaceConfiguration,
 } from "./OrchestrationWorkspace.js";
-import { workspaceConfigurationSchema } from "./OrchestrationWorkspaceContract.js";
+import {
+  workspaceConfigurationSchema,
+  type WorkspaceStoreGuard,
+} from "./OrchestrationWorkspaceContract.js";
 import { readNativeDispatchBinding } from "./OrchestrationNativeDispatch.js";
 import {
   nativeReviewKey,
@@ -27,6 +30,7 @@ import { nativePublicationGate } from "./OrchestrationNativePublication.js";
 import { createNativeChangeRequestPublisher } from "./OrchestrationNativePublisher.js";
 import {
   createOrchestrationChangeRequestRegistrar,
+  type CoworkChangeRequestReceipt,
   type CoworkOrchestrationFactoryOptions,
 } from "./MultiProjectCoworkFactory.js";
 import {
@@ -74,12 +78,36 @@ export async function publishReviewedWorkspaceImplementation(
   ]);
   const store = new OrchestrationWorkspaceStore(database);
   const journal = new MultiProjectJournal(database);
+  let publicationJournal: MultiProjectJournal | undefined;
   let lease: ReturnType<MultiProjectJournal["claim"]> | undefined;
   try {
-    const config = readWorkspaceConfiguration(store);
+    const capturedGuards = new Map<string, WorkspaceStoreGuard>();
+    const authorityStore = {
+      read(key: string) {
+        const snapshot = store.read(key);
+        const valueDigest = digest(snapshot.value);
+        const prior = capturedGuards.get(key);
+        if (
+          prior &&
+          (prior.version !== snapshot.version ||
+            prior.valueDigest !== valueDigest)
+        )
+          throw new Error("Reviewed publication authority changed");
+        capturedGuards.set(key, {
+          key,
+          version: snapshot.version,
+          valueDigest,
+        });
+        return snapshot;
+      },
+      compareAndSwap: store.compareAndSwap.bind(store),
+      withGuard: store.withGuard.bind(store),
+      events: store.events.bind(store),
+    };
+    const config = readWorkspaceConfiguration(authorityStore);
     const previous = approval.previousConfiguration;
     const { proposal, task, template, catalog } = readNativeDispatchBinding(
-      store,
+      authorityStore,
       config.id,
       approval.proposalId,
     );
@@ -144,7 +172,7 @@ export async function publishReviewedWorkspaceImplementation(
     if (!historical)
       throw new Error("Previous configuration lacks canonical history");
     const ownerKey = `service-owner/${orchestrationServiceDigest(config.id)}`;
-    const owner = store.read(ownerKey);
+    const owner = authorityStore.read(ownerKey);
     if (
       z.object({ state: z.literal("released") }).safeParse(owner.value)
         .success !== true ||
@@ -176,11 +204,11 @@ export async function publishReviewedWorkspaceImplementation(
       `${proposal.id}/review/${state.revision}`,
     );
     const validationKey =
-      store.read(repairedValidationKey).value === null
+      authorityStore.read(repairedValidationKey).value === null
         ? nativeValidationKey(config.id, proposal.id)
         : repairedValidationKey;
-    const review = readNativeReviewRecord(store, reviewKey);
-    const validation = readNativeLocalValidation(store, validationKey);
+    const review = readNativeReviewRecord(authorityStore, reviewKey);
+    const validation = readNativeLocalValidation(authorityStore, validationKey);
     const last = review?.history.at(-1);
     if (
       !review ||
@@ -228,7 +256,7 @@ export async function publishReviewedWorkspaceImplementation(
           requestDigest: z.literal(last.requestDigest),
           configurationRevision: z.literal(previous.revision),
         })
-        .safeParse(store.read(reviewLaunchKey).value).success
+        .safeParse(authorityStore.read(reviewLaunchKey).value).success
     )
       throw new Error("Completed separate reviewer execution required");
     const reserved = journal
@@ -269,30 +297,16 @@ export async function publishReviewedWorkspaceImplementation(
         requestDigest: z.literal(digest(original)),
         configurationRevision: z.literal(previous.revision),
       })
-      .safeParse(store.read(launchKey).value);
+      .safeParse(authorityStore.read(launchKey).value);
     if (
       !launch.success ||
       original.intent !== reserved.intent ||
       review.binding.originalRequestDigest !== digest(original)
     )
       throw new Error("Original completed implementation binding required");
-    const guards = [
-      ownerKey,
-      "workspace:configuration",
-      reviewKey,
-      validationKey,
-      launchKey,
-      reviewLaunchKey,
-      `native-dispatch-index/${digest(config.id)}`,
-      `intake:queue:${digest(config.id)}`,
-    ].map((recordKey) => {
-      const snapshot = store.read(recordKey);
-      return {
-        key: recordKey,
-        version: snapshot.version,
-        valueDigest: digest(snapshot.value),
-      };
-    });
+    authorityStore.read(`intake:queue:${digest(config.id)}`);
+    const guards = [...capturedGuards.values()];
+    publicationJournal = new MultiProjectJournal(database, Date.now, guards);
     let guarded = store.withGuard(guards[0]!);
     for (const guard of guards.slice(1)) guarded = guarded.withGuard(guard);
     const workflow = createGithubWorkflow({
@@ -400,8 +414,12 @@ export async function publishReviewedWorkspaceImplementation(
         configuration: config,
         target: gate.target,
       });
+    const reconcile =
+      gate.target.source.hub.kind === "github"
+        ? publisher.reconcile?.bind(publisher)
+        : undefined;
     const result = await createOrchestrationChangeRequestRegistrar(
-      { journal, runId: catalog.id, lease },
+      { journal: publicationJournal, runId: catalog.id, lease },
       {
         async authorize(...args) {
           await assertCurrent();
@@ -409,23 +427,37 @@ export async function publishReviewedWorkspaceImplementation(
         },
         async create(req, intent, abort, beforeEffect) {
           await assertCurrent();
-          return publisher.create(req, intent, abort, async () => {
+          return publisher.create(req, intent, abort, async (effect) => {
             await assertCurrent();
             if (!beforeEffect)
               throw new Error("Durable publication fence required");
-            await beforeEffect();
+            await beforeEffect(effect);
           });
         },
         async attest(...args) {
           await assertCurrent();
           return publisher.attest(...args);
         },
+        ...(reconcile
+          ? {
+              async reconcile(
+                req: OrchestrationWorkerRequest,
+                intent: string,
+                abort: AbortSignal,
+              ): Promise<CoworkChangeRequestReceipt | undefined> {
+                await assertCurrent();
+                const receipt = await reconcile(req, intent, abort);
+                await assertCurrent();
+                return receipt;
+              },
+            }
+          : {}),
       },
       { target: gate.target, authorityDigest: digest(authority) },
     )(request, signal);
     if (result.state === "registered") {
       await assertCurrent();
-      journal.checkpoint(
+      publicationJournal.checkpoint(
         catalog.id,
         lease,
         state,
@@ -449,8 +481,18 @@ export async function publishReviewedWorkspaceImplementation(
       finished: false,
     };
   } finally {
-    if (lease) journal.release(lease);
-    journal.close();
-    store.close();
+    try {
+      publicationJournal?.close();
+    } finally {
+      try {
+        if (lease) journal.release(lease);
+      } finally {
+        try {
+          journal.close();
+        } finally {
+          store.close();
+        }
+      }
+    }
   }
 }

@@ -232,9 +232,19 @@ export class MultiProjectJournal {
       for (const guard of this.workspaceGuards) {
         const row = this.db
           .prepare(
-            "SELECT r.version,r.value,r.digest,e.value AS evidence,e.digest AS evidenceDigest FROM workspace_records r JOIN workspace_events e ON e.key=r.key AND e.version=r.version WHERE r.key=?",
+            "SELECT r.version,r.value,r.digest,e.value AS evidence,e.digest AS evidenceDigest FROM workspace_records r LEFT JOIN workspace_events e ON e.key=r.key AND e.version=r.version WHERE r.key=?",
           )
           .get(guard.key);
+        if (
+          !row &&
+          guard.version === 0 &&
+          guard.valueDigest === digest(null) &&
+          guard.expiresAt === undefined &&
+          !this.db
+            .prepare("SELECT 1 FROM workspace_events WHERE key=? LIMIT 1")
+            .get(guard.key)
+        )
+          continue;
         if (
           !row ||
           Number(row.version) !== guard.version ||

@@ -264,6 +264,62 @@ const fixture = () => {
 };
 
 describe("composed durable compatibility orchestration", () => {
+  it("does not mint recovery authority when the PR creation fence write fails", async () => {
+    const f = fixture();
+    const lease = f.journal.claim(30_000);
+    f.journal.initialize(f.catalog, lease);
+    const request = {
+      invocation: "fixture-invocation",
+      intent: "fixture-intent",
+      stage: "verify" as const,
+      project: f.catalog.projects[0]!,
+      task: f.catalog.tasks[0]!,
+      artifacts: {},
+      contracts: {},
+      revision: initial,
+      baseRevision: initial,
+      failures: [],
+    };
+    const original = f.journal.compareAndSwapHostRecord.bind(f.journal);
+    vi.spyOn(f.journal, "compareAndSwapHostRecord").mockImplementation(
+      (...args) => {
+        const event = args[5];
+        if (
+          event &&
+          typeof event === "object" &&
+          "kind" in event &&
+          event.kind === "change-request-pr-create-authorized"
+        )
+          throw new Error("Injected fence write failure");
+        return original(...args);
+      },
+    );
+    const publisher = {
+      ...f.options.changeRequests,
+      reconcile: vi.fn(),
+      create: vi.fn<
+        CoworkOrchestrationFactoryOptions["changeRequests"]["create"]
+      >(async (request, intent, signal, beforeEffect) => {
+        try {
+          await beforeEffect!("pr-create");
+        } catch {
+          return { state: "unknown" };
+        }
+        return f.create(request, intent, signal);
+      }),
+    };
+    const register = createOrchestrationChangeRequestRegistrar(
+      { runId: f.catalog.id, journal: f.journal, lease },
+      publisher,
+    );
+    const signal = new AbortController().signal;
+    expect(await register(request, signal)).toMatchObject({ state: "unknown" });
+    expect(await register(request, signal)).toMatchObject({ state: "unknown" });
+    expect(publisher.reconcile).not.toHaveBeenCalled();
+    expect(publisher.create).toHaveBeenCalledOnce();
+    expect(f.create).not.toHaveBeenCalled();
+    f.journal.release(lease);
+  });
   it.each([false, true])(
     "fences each native publication effect and preserves no-replay after ownership loss=%s",
     async (loseOwner) => {

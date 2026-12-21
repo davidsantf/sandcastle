@@ -2,7 +2,10 @@ import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import type { CoworkOrchestrationFactoryOptions } from "./MultiProjectCoworkFactory.js";
+import type {
+  CoworkChangeRequestReceipt,
+  CoworkOrchestrationFactoryOptions,
+} from "./MultiProjectCoworkFactory.js";
 import {
   digest,
   type OrchestrationWorkerRequest,
@@ -88,6 +91,7 @@ const githubPr = z.object({
   state: z.literal("open"),
   merged: z.literal(false),
   draft: z.boolean(),
+  title: z.string().optional(),
   body: z.string(),
   user: z.object({ login: z.string() }),
   head: z.object({
@@ -254,10 +258,86 @@ export function createNativeChangeRequestPublisher(options: {
   };
   const marker = (intent: string) =>
     `<!-- sandcastle-change-request:${intent} -->`;
+  const publicationBody = (
+    request: OrchestrationWorkerRequest,
+    intent: string,
+  ) => `${marker(intent)}\n\nRefs ${request.task.sourceItem!.url}`;
   const prUrl = (id: number) =>
     hub.kind === "github"
       ? `https://github.com/${hub.repository}/pull/${id}`
       : `https://dev.azure.com/${segment(hub.organization)}/${segment(hub.project)}/_git/${segment(hub.repository)}/pullrequest/${id}`;
+  type Api = Awaited<ReturnType<typeof connection>>["api"];
+  const githubPulls = async (api: Api) => {
+    if (hub.kind !== "github") throw new Error("GitHub publication required");
+    const head = segment(
+      `${hub.repository.split("/")[0]}:${target.headBranch}`,
+    );
+    return z
+      .array(z.unknown())
+      .parse(
+        await api(
+          `/pulls?state=all&head=${head}&base=${segment(target.targetBranch)}&per_page=100`,
+        ),
+      );
+  };
+  const attestGithub = async (
+    api: Api,
+    result: unknown,
+    request: OrchestrationWorkerRequest,
+    receipt: CoworkChangeRequestReceipt,
+    exact: boolean,
+  ) => {
+    if (hub.kind !== "github") return false;
+    const pr = githubPr.parse(result);
+    if (
+      pr.number !== receipt.pullRequest ||
+      pr.html_url !== receipt.url ||
+      pr.user.login.toLowerCase() !== account!.toLowerCase() ||
+      pr.head.repo.full_name.toLowerCase() !== hub.repository.toLowerCase() ||
+      pr.base.repo.full_name.toLowerCase() !== hub.repository.toLowerCase() ||
+      pr.head.ref !== target.headBranch ||
+      pr.base.ref !== target.targetBranch ||
+      pr.head.sha !== receipt.revision ||
+      pr.draft !== target.draft ||
+      (exact
+        ? pr.title !== request.task.title ||
+          pr.body !== publicationBody(request, receipt.intent)
+        : !pr.body.includes(marker(receipt.intent)) ||
+          !pr.body.includes(`Refs ${request.task.sourceItem!.url}`))
+    )
+      return false;
+    const timeline = z.array(
+      z.object({
+        event: z.string(),
+        source: z
+          .object({
+            issue: z.object({
+              html_url: z.string(),
+              pull_request: z.object({ html_url: z.string() }).optional(),
+            }),
+          })
+          .optional(),
+      }),
+    );
+    for (let page = 1; page <= 8; page++) {
+      const events = timeline.parse(
+        await api(
+          `/issues/${request.task.sourceItem!.id}/timeline?per_page=100&page=${page}`,
+        ),
+      );
+      if (
+        events.some(
+          (e) =>
+            e.event === "cross-referenced" &&
+            e.source?.issue.html_url === receipt.url &&
+            e.source.issue.pull_request?.html_url === receipt.url,
+        )
+      )
+        return true;
+      if (events.length < 100) break;
+    }
+    return false;
+  };
   return {
     async authorize(request, intent, signal) {
       signal.throwIfAborted();
@@ -356,13 +436,7 @@ export function createNativeChangeRequestPublisher(options: {
           );
         phase = "existing-pr-check";
         const existing = github
-          ? z
-              .array(z.unknown())
-              .parse(
-                await api(
-                  `/pulls?state=all&head=${segment(`${hub.kind === "github" ? hub.repository.split("/")[0] : ""}:${target.headBranch}`)}&base=${segment(target.targetBranch)}&per_page=100`,
-                ),
-              )
+          ? await githubPulls(api)
           : z
               .object({ value: z.array(z.unknown()) })
               .parse(
@@ -394,8 +468,9 @@ export function createNativeChangeRequestPublisher(options: {
         if ((await remoteHead(api)) !== request.revision)
           throw new Error("Published branch revision is unresolved");
         phase = "pr-create";
-        const body = `${marker(intent)}\n\nRefs ${request.task.sourceItem!.url}`;
-        await beforeEffect();
+        const body = publicationBody(request, intent);
+        if (github) await beforeEffect("pr-create");
+        else await beforeEffect();
         const result = await api(
           github ? "/pulls" : "/pullrequests",
           "POST",
@@ -435,6 +510,45 @@ export function createNativeChangeRequestPublisher(options: {
         };
       }
     },
+    ...(github
+      ? {
+          async reconcile(
+            request: OrchestrationWorkerRequest,
+            intent: string,
+            signal: AbortSignal,
+          ) {
+            if (!valid(request, intent) || !request.revision) return;
+            try {
+              const { api } = await connection(signal);
+              const existing = await githubPulls(api);
+              if (existing.length !== 1) return;
+              const { number: id } = z.object({ number }).parse(existing[0]);
+              const receipt = {
+                pullRequest: id,
+                revision: request.revision,
+                intent,
+                url: prUrl(id),
+              };
+              if (
+                (await attestGithub(
+                  api,
+                  await api(`/pulls/${id}`),
+                  request,
+                  receipt,
+                  true,
+                )) &&
+                (await remoteHead(api)) === receipt.revision
+              )
+                return receipt;
+            } catch {
+              signal.throwIfAborted();
+              throw new Error(
+                "GitHub PR reconciliation readback is unavailable or malformed; preserve the reservation, do not replay",
+              );
+            }
+          },
+        }
+      : {}),
     async attest(request, receipt, signal) {
       try {
         if (
@@ -449,52 +563,8 @@ export function createNativeChangeRequestPublisher(options: {
           `${github ? "/pulls" : "/pullrequests"}/${receipt.pullRequest}`,
         );
         if (hub.kind === "github") {
-          const pr = githubPr.parse(result);
-          if (
-            pr.number !== receipt.pullRequest ||
-            pr.html_url !== receipt.url ||
-            pr.user.login.toLowerCase() !== account!.toLowerCase() ||
-            pr.head.repo.full_name.toLowerCase() !==
-              hub.repository.toLowerCase() ||
-            pr.base.repo.full_name.toLowerCase() !==
-              hub.repository.toLowerCase() ||
-            pr.head.ref !== target.headBranch ||
-            pr.base.ref !== target.targetBranch ||
-            pr.head.sha !== receipt.revision ||
-            pr.draft !== target.draft ||
-            !pr.body.includes(marker(receipt.intent)) ||
-            !pr.body.includes(`Refs ${request.task.sourceItem!.url}`)
-          )
+          if (!(await attestGithub(api, result, request, receipt, false)))
             return false;
-          const timeline = z.array(
-            z.object({
-              event: z.string(),
-              source: z
-                .object({
-                  issue: z.object({
-                    html_url: z.string(),
-                    pull_request: z.object({ html_url: z.string() }).optional(),
-                  }),
-                })
-                .optional(),
-            }),
-          );
-          let linked = false;
-          for (let page = 1; page <= 8 && !linked; page++) {
-            const events = timeline.parse(
-              await api(
-                `/issues/${request.task.sourceItem!.id}/timeline?per_page=100&page=${page}`,
-              ),
-            );
-            linked = events.some(
-              (e) =>
-                e.event === "cross-referenced" &&
-                e.source?.issue.html_url === receipt.url &&
-                e.source.issue.pull_request?.html_url === receipt.url,
-            );
-            if (events.length < 100) break;
-          }
-          if (!linked) return false;
         } else {
           const pr = adoPr.parse(result);
           const repository = z

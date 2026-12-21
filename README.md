@@ -186,7 +186,9 @@ explicitly publishes an already accepted, separately reviewed local candidate
 after a publication-only configuration revision. It reruns host acceptance and
 requires exact current authority and preserved review digests; it does not
 replay implementation, reclassify local review as backend attestation, or finish
-the task. See the [workspace guide](docs/agents/orchestration-workspace.md).
+the task. On GitHub, rerunning the same command can recover an exact existing PR
+from an interrupted create attempt without pushing or creating again. See the
+[workspace guide](docs/agents/orchestration-workspace.md).
 
 An exact-PR `runtime.changeRequests[].followup` opt-in makes the installed worker
 own post-publication observation, scoped conflict/comment planning and fixes,
