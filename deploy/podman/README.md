@@ -105,9 +105,8 @@ Set `SANDCASTLE_PODMAN_WORKER_CLEANUP=1` for `orchestrate workspace start` (or
 first run happens after the service takes ownership and before it reports
 `service-ready`; further runs follow every
 `SANDCASTLE_PODMAN_WORKER_CLEANUP_INTERVAL_MS` (10000 to 86400000, default 300000) while it still owns the journal, and the schedule stops before
-ownership is released. Invalid values fail the start before ownership is
-taken. Removals are logged as `podman-worker-cleanup` events and failures as
-`podman-worker-cleanup-failed` on stderr; a failed run never stops the service.
+ownership is released. Invalid values fail `start` before ownership is taken, and fail `restart` before it stops the running coordinator. Removals are logged as `podman-worker-cleanup` events and failures as
+`podman-worker-cleanup-failed` on stderr; a failed run never stops the service. Each `podman` call times out after 2 minutes, so a wedged engine cannot hold start-up or shutdown indefinitely.
 
 The scope is `sandcastle.workspace=<id>` plus `sandcastle.journal=<uuid>`, a
 random identity stored once in the journal, because workspace ids are not

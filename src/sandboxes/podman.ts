@@ -560,6 +560,9 @@ const validatedWorkerLabels = (
  * workers in that scope. Containers without `io.sandcastle.managed=true`, or
  * outside the scope, are never touched. Returns the removed container names.
  */
+// Bounds a wedged Podman so cleanup cannot hold coordinator start or stop.
+const CLEANUP_COMMAND_TIMEOUT_MS = 120_000;
+
 export const removeStalePodmanWorkers = async (options: {
   readonly scope: Readonly<Record<string, string>>;
 }): Promise<string[]> => {
@@ -573,6 +576,7 @@ export const removeStalePodmanWorkers = async (options: {
     execFile(
       "podman",
       ["ps", "-a", ...filters, "--format", "json"],
+      { timeout: CLEANUP_COMMAND_TIMEOUT_MS },
       (error, out) =>
         error
           ? reject(new Error(`podman ps failed: ${error.message}`))
@@ -595,6 +599,7 @@ export const removeStalePodmanWorkers = async (options: {
     execFile(
       "podman",
       ["rm", "-f", "-v", ...stale.map((c) => c.Id)],
+      { timeout: CLEANUP_COMMAND_TIMEOUT_MS },
       (error) =>
         error
           ? reject(new Error(`podman rm failed: ${error.message}`))

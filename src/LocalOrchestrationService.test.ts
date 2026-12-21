@@ -143,6 +143,40 @@ describe("user-local service lifecycle", () => {
     expect(passes).toBe(count + 1);
   });
 
+  it("settles beforeRelease work while still the owner, then releases even if it fails", async () => {
+    const configuration = localServiceConfiguration();
+    const store = memoryServiceStore();
+    const ownerKey = `service-owner/${orchestrationServiceDigest(configuration.id)}`;
+    const observed: unknown[] = [];
+    let release!: () => void;
+    const handle = await startLocalOrchestrationService({
+      configuration,
+      store,
+      tick: async () => undefined,
+      beforeRelease: async () => {
+        await new Promise<void>((resolve) => (release = resolve));
+        observed.push((store.read(ownerKey).value as { state: string }).state);
+        throw new Error("cleanup failed");
+      },
+    });
+    handles.push(handle);
+    let stopped = false;
+    const stopping = handle.stop().then(() => (stopped = true));
+    await waitForServiceCondition(() => release !== undefined);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stopped).toBe(false);
+    expect((store.read(ownerKey).value as { state: string }).state).toBe(
+      "active",
+    );
+    release();
+    await stopping;
+    expect(observed).toEqual(["active"]);
+    expect(handle.status().state).toBe("stopped");
+    expect((store.read(ownerKey).value as { state: string }).state).toBe(
+      "released",
+    );
+  });
+
   it("persists pause and narrowed focus across restarts without expanding grants", async () => {
     const configuration = localServiceConfiguration();
     const store = memoryServiceStore();

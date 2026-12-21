@@ -173,6 +173,7 @@ export function createWorkspaceServiceCommands(tick: WorkspaceTick) {
             configuration,
             args.controlDirectory,
           );
+          const cleanupSettings = podmanWorkerCleanupFromEnv();
           if (
             restart &&
             readLocalOrchestrationOwnerState(store, configuration.id) ===
@@ -191,7 +192,6 @@ export function createWorkspaceServiceCommands(tick: WorkspaceTick) {
             | undefined;
           let lastNotification: string | undefined;
           let cleanup: PodmanWorkerCleanupHandle | undefined;
-          const cleanupSettings = podmanWorkerCleanupFromEnv();
           try {
             service = await startLocalOrchestrationService({
               configuration,
@@ -217,6 +217,9 @@ export function createWorkspaceServiceCommands(tick: WorkspaceTick) {
               },
               signal: controller.signal,
               reloadConfiguration: () => readWorkspaceConfiguration(store),
+              beforeRelease: async () => {
+                await cleanup?.stop();
+              },
             });
             if (service.status().state !== "blocked") {
               channel = await startLocalOrchestrationControlChannel(
@@ -256,15 +259,18 @@ export function createWorkspaceServiceCommands(tick: WorkspaceTick) {
                         }),
                       ),
                   });
-                  await cleanup.firstRun;
+                  await Promise.race([cleanup.firstRun, service.done]);
                 }
-                console.log(
-                  JSON.stringify({
-                    event: "service-ready",
-                    workspaceId: configuration.id,
-                    status: service.status(),
-                  }),
-                );
+                if (
+                  ["idle", "running", "paused"].includes(service.status().state)
+                )
+                  console.log(
+                    JSON.stringify({
+                      event: "service-ready",
+                      workspaceId: configuration.id,
+                      status: service.status(),
+                    }),
+                  );
               }
             }
             await service.done;

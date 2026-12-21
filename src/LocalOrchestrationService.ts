@@ -200,6 +200,12 @@ export interface LocalOrchestrationServiceOptions<
   signal?: AbortSignal;
   /** Re-parse trusted host configuration before each pass. */
   reloadConfiguration?: () => C;
+  /**
+   * Awaited after the loop ends and before ownership is released, so
+   * ownership-scoped background work can settle while still exclusive.
+   * Failures are recorded and do not prevent the release.
+   */
+  beforeRelease?: () => Promise<void>;
 }
 
 interface Ownership {
@@ -724,6 +730,11 @@ function startOwned<C extends LocalOrchestrationConfiguration>(
     } finally {
       stopping = true;
       options.signal?.removeEventListener("abort", cancel);
+      try {
+        await options.beforeRelease?.();
+      } catch (error) {
+        diagnostic = `service-before-release-failed: ${error instanceof Error ? error.message : String(error)}`;
+      }
       try {
         if (
           !passOutstanding &&

@@ -234,9 +234,12 @@ describe("compiled user-local service commands", () => {
     const recovered = JSON.parse(capture(f.database, "run").stdout);
     expect(recovered.service).toMatchObject({ state: "stopped", passes: 1 });
     expect(recovered.lastPass.configurationRevision).toBe(3);
+    expect(recovered.service.lastFailure.ownerId).not.toBe(
+      recovered.service.ownerId,
+    );
   }, 80_000);
 
-  it("keeps one durable Podman worker scope per journal and rejects invalid cleanup settings before taking ownership", () => {
+  it("keeps one durable Podman worker scope per journal and rejects invalid cleanup settings before taking or stopping ownership", async () => {
     const f = fixture();
     const store = new OrchestrationWorkspaceStore(f.database);
     initializeWorkspace(store);
@@ -275,7 +278,30 @@ describe("compiled user-local service commands", () => {
     expect(read(f.database, "status")).toMatchObject({
       state: "not-running",
     });
-  }, 80_000);
+
+    const live = await start(f.database, f.controls);
+    const restart = spawnSync(
+      process.execPath,
+      args(f.database, "restart", "--control-directory", f.controls),
+      {
+        encoding: "utf8",
+        timeout: 40_000,
+        windowsHide: true,
+        env: { ...process.env, SANDCASTLE_PODMAN_WORKER_CLEANUP: "yes" },
+      },
+    );
+    expect(restart.status).not.toBe(0);
+    expect(`${restart.stdout}\n${restart.stderr}`).toContain(
+      "SANDCASTLE_PODMAN_WORKER_CLEANUP must be 0 or 1",
+    );
+    expect(
+      read(f.database, "status", "--control-directory", f.controls).service,
+    ).toMatchObject({ state: expect.stringMatching(/idle|running/) });
+    expect(
+      read(f.database, "stop", "--control-directory", f.controls).service,
+    ).toMatchObject({ state: "stopped" });
+    expect(await live.done).toBe(0);
+  }, 120_000);
 
   it("reviews a retained fixture proposal through the actual CLI with exact revision and digest bindings", async () => {
     const f = fixture();
