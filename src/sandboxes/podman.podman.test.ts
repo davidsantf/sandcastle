@@ -197,7 +197,7 @@ describe.skipIf(!enabled)("Podman workers (live)", () => {
         /is not mapped to the Podman host/,
       ],
       [`${alias}/../etc`, /is not mapped to the Podman host/],
-      [`${alias}/repo/../../run/user/1000/podman`, /is not mapped/],
+      [`${alias}/repo/../../srv/escaped`, /is not mapped/],
     ] as const)
       await expect(
         create([{ hostPath, sandboxPath: "/home/agent/workspace" }]),
@@ -224,6 +224,11 @@ describe.skipIf(!enabled)("Podman workers (live)", () => {
     const worker = await create([
       { hostPath: `${alias}/repo`, sandboxPath: "/home/agent/workspace" },
       { hostPath: `${alias}/nested`, sandboxPath: "/home/agent/nested" },
+      // Leaves the nested entry through "..", so it must map via the outer one.
+      {
+        hostPath: `${alias}/nested/../repo`,
+        sandboxPath: "/home/agent/escaped",
+      },
     ]);
     try {
       const [containerName] = scopedContainers();
@@ -240,14 +245,16 @@ describe.skipIf(!enabled)("Podman workers (live)", () => {
       ).toMatchObject({
         "/home/agent/workspace": podmanHost(path.join(outer, "repo")),
         "/home/agent/nested": podmanHost(nested),
+        "/home/agent/escaped": podmanHost(path.join(outer, "repo")),
       });
       const result = await worker.exec(
-        "cat /home/agent/workspace/marker.txt /home/agent/nested/marker.txt && echo from-worker > /home/agent/workspace/out.txt && stat -c %u /home/agent/workspace/out.txt",
+        "cat /home/agent/workspace/marker.txt /home/agent/nested/marker.txt /home/agent/escaped/marker.txt && echo from-worker > /home/agent/workspace/out.txt && stat -c %u /home/agent/workspace/out.txt",
       );
       expect(result.exitCode, result.stderr).toBe(0);
       expect(result.stdout.trim().split("\n")).toEqual([
         "outer",
         "nested",
+        "outer",
         "1000",
       ]);
       expect(fs.readFileSync(path.join(outer, "repo", "out.txt"), "utf8")).toBe(
