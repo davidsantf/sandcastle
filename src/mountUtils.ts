@@ -7,7 +7,15 @@
 
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
-import { isAbsolute, resolve, join, posix } from "node:path";
+import {
+  basename,
+  isAbsolute,
+  resolve,
+  join,
+  posix,
+  relative,
+  sep,
+} from "node:path";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { Effect } from "effect";
 import type { MountConfig } from "./MountConfig.js";
@@ -120,6 +128,86 @@ export const resolveUserMounts = (
       ...(m.readonly ? { readonly: true } : {}),
     };
   });
+
+const CONTAINER_ENGINE_SOCKET_NAME = /^(?:docker|podman)[\w.-]*\.sock$/i;
+const WINDOWS_PIPE_PATH = /^(?:\\\\|\/\/)[.?][\\/]pipe[\\/]/i;
+
+/**
+ * Host paths of Podman and Docker control sockets that may exist on this
+ * machine: well-known system locations plus `unix://` endpoints from
+ * `DOCKER_HOST` / `CONTAINER_HOST` and the rootless `XDG_RUNTIME_DIR` sockets.
+ */
+export const containerEngineSocketCandidates = (
+  env: NodeJS.ProcessEnv = process.env,
+): string[] => {
+  const candidates = [
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+    "/var/run/podman/podman.sock",
+    "/run/podman/podman.sock",
+  ];
+  for (const key of ["DOCKER_HOST", "CONTAINER_HOST"]) {
+    const value = env[key];
+    if (value?.startsWith("unix://")) {
+      candidates.push(value.slice("unix://".length));
+    }
+  }
+  if (env.XDG_RUNTIME_DIR) {
+    candidates.push(
+      join(env.XDG_RUNTIME_DIR, "podman", "podman.sock"),
+      join(env.XDG_RUNTIME_DIR, "docker.sock"),
+    );
+  }
+  return candidates;
+};
+
+const pathAndRealpath = (path: string): string[] => {
+  try {
+    const real = realpathSync.native(path);
+    return real === path ? [path] : [path, real];
+  } catch {
+    return [path];
+  }
+};
+
+const isSameOrAncestor = (ancestor: string, path: string): boolean => {
+  const rel = relative(ancestor, path);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+  );
+};
+
+/**
+ * Throw if any mount would expose a Podman or Docker control socket to the
+ * sandbox: a socket-named path, a Windows named pipe, or a path (after
+ * resolving symlinks) that equals or contains an existing known socket.
+ * Sandboxed workers must not be able to drive the host container engine.
+ */
+export const assertNoContainerEngineSocketMounts = (
+  mounts: ReadonlyArray<{ hostPath: string }>,
+  candidates: readonly string[] = containerEngineSocketCandidates(),
+): void => {
+  const sockets = candidates
+    .filter((candidate) => existsSync(candidate))
+    .flatMap(pathAndRealpath);
+  for (const mount of mounts) {
+    const exposed = WINDOWS_PIPE_PATH.test(mount.hostPath)
+      ? mount.hostPath
+      : pathAndRealpath(mount.hostPath).find(
+          (path) =>
+            CONTAINER_ENGINE_SOCKET_NAME.test(basename(path)) ||
+            sockets.some((socket) => isSameOrAncestor(path, socket)),
+        );
+    if (exposed !== undefined) {
+      throw new Error(
+        `Refusing to mount a container engine control socket (or a directory containing one) into the sandbox: ${mount.hostPath}` +
+          (exposed !== mount.hostPath ? ` (resolves to ${exposed})` : "") +
+          ". Sandboxed agents must not control the host Podman or Docker engine.",
+      );
+    }
+  }
+};
 
 /**
  * Normalize mount entries for cross-platform compatibility.
