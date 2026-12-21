@@ -209,6 +209,14 @@ export const assertNoContainerEngineSocketMounts = (
   }
 };
 
+const isRegularFile = (path: string): boolean => {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+};
+
 const STATIC_ENGINE_SOCKETS = [
   "/run/podman/podman.sock",
   "/var/run/podman/podman.sock",
@@ -413,15 +421,34 @@ export const patchGitMountsForWindows = (
         gitMounts.map((mount) => {
           const hostPath = mount.hostPath.replace(/\\/g, "/");
           if (hostPath === parentGitDir.replace(/\\/g, "/")) {
-            return { mount, isParent: true, isGitFile: false };
+            return {
+              mount,
+              isParent: true,
+              isGitFile: false,
+              isHostWorktreePointer: false,
+            };
           }
           if (hostPath === gitEntryPath.replace(/\\/g, "/")) {
-            return { mount, isParent: false, isGitFile: true };
+            return {
+              mount,
+              isParent: false,
+              isGitFile: true,
+              isHostWorktreePointer: false,
+            };
           }
+          const isParent = matchesHostPath(mount.hostPath, parentGitDir);
+          const isGitFile = matchesHostPath(mount.hostPath, gitEntryPath);
           return {
             mount,
-            isParent: matchesHostPath(mount.hostPath, parentGitDir),
-            isGitFile: matchesHostPath(mount.hostPath, gitEntryPath),
+            isParent,
+            isGitFile,
+            // The host repo's own `.git` pointer when it is itself a linked
+            // worktree; the sandbox worktree resolves through the parent mount.
+            isHostWorktreePointer:
+              !isParent &&
+              !isGitFile &&
+              posix.basename(hostPath) === ".git" &&
+              isRegularFile(mount.hostPath),
           };
         }),
       catch: (e) =>
@@ -453,7 +480,13 @@ export const patchGitMountsForWindows = (
       [];
     let replacedGitFile = false;
 
-    for (const { mount: m, isParent, isGitFile } of identifiedMounts) {
+    for (const {
+      mount: m,
+      isParent,
+      isGitFile,
+      isHostWorktreePointer,
+    } of identifiedMounts) {
+      if (isHostWorktreePointer) continue;
       if (isParent) {
         // Remap parent .git dir to deterministic sandbox path
         correctedMounts.push({ ...m, sandboxPath: PARENT_GIT_SANDBOX_DIR });

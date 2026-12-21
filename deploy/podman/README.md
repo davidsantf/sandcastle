@@ -86,32 +86,63 @@ Podman/Docker socket locations, per-user runtime directories
 - Never mount `podman.sock`, `docker.sock`, `$XDG_RUNTIME_DIR` or Windows engine
   pipes into a worker. The Podman provider rejects these mounts.
 - The reference unit does not give the coordinator Podman API access. Worker
-  container execution from the coordinator is not wired yet; it is gated on
-  #34 and #37.
+  container execution from the coordinator is not wired yet.
+
+## Worker labels and stale cleanup
+
+Every Podman worker carries `io.sandcastle.managed=true` and the creating
+process's `io.sandcastle.instance`, plus any caller `labels` (for example a
+workspace scope). `removeStalePodmanWorkers({ scope })` removes managed workers
+that match every scope label but were created by another process instance, such
+as workers orphaned when a coordinator was killed before its shutdown cleanup
+ran. Call it only while holding exclusive ownership of that scope. It refuses an
+empty scope and never touches unmanaged or out-of-scope containers.
+
+## Windows hosts and line endings
+
+Git for Windows defaults to `core.autocrlf=true`, which checks out text files
+with CRLF. Linux workers then see every such file as modified. Set
+`core.autocrlf=false` (or a `.gitattributes` with explicit `eol`) in
+repositories that Podman workers operate on.
 
 ## Verified evidence and known gaps
 
-The opt-in live suite `src/PodmanReferenceDeployment.podman.test.ts` builds on
-this image. Run it with `SANDCASTLE_PODMAN_TESTS=1 npx vitest run
-src/PodmanReferenceDeployment.podman.test.ts`.
+Run the opt-in live suites with:
 
-It was run on Windows 11 with Podman 6.2.1 (WSL machine, rootless, overlay
-storage) and verifies two things:
+```sh
+SANDCASTLE_PODMAN_TESTS=1 npx vitest run \
+  src/PodmanReferenceDeployment.podman.test.ts src/sandboxes/podman.podman.test.ts
+```
+
+They were run on Windows 11 with Podman 6.2.1 (WSL machine, rootless, overlay
+storage) and verify the following:
 
 - A named volume is accepted; the overlay and a 9p Windows share are rejected.
 - A graceful `podman stop` followed by a replacement container with the same
   hostname restarts to `service-ready` on the same journal.
+- After `podman kill -s KILL` (exit 137), a replacement container with the same
+  hostname and PID 1 recovers ownership and reaches `service-ready`. This relies
+  on #33's kernel-held owner lock (#74); an interrupted pass still fails closed.
+- Workers orphaned by a SIGKILLed creator process are removed by scoped cleanup,
+  while a live worker of the current instance and a worker in another scope
+  remain.
+- A worker on a Sandcastle branch worktree created from a host repo that is
+  itself a linked worktree commits, is closed, and is replaced by a new worker.
+  The replacement sees the same HEAD and a clean tree, and the commit is visible
+  from the main repository.
+
+The Quadlet unit was also registered under systemd in the Podman machine
+(Fedora 45, `loginctl` linger on). `start` and `systemctl --user restart`
+reach `service-ready`. After a `podman machine stop` and `start`, the unit
+comes back on its own.
 
 Known gaps:
 
-- **Crash recovery is not supported yet (blocked on #33).** After `SIGKILL`,
-  OOM or a machine reset, the journal keeps an `active` owner record whose
-  PID (1) and pinned hostname match the replacement's. The replacement
-  therefore fails closed with `service-already-owned`, and
-  `Restart=on-failure` cannot recover by itself. Do not edit the journal.
-  Follow the stranded-ownership guidance in
-  [local-orchestration-service.md](../../docs/agents/local-orchestration-service.md#recovery-and-operational-evidence).
-- The Quadlet unit has not been registered under systemd in this evidence. The
-  live tests use equivalent `podman run` flags.
-- Restart from linked worktrees, worker cleanup and path aliases are only
-  covered by unit tests. The coordinator does not yet launch Podman workers.
+- The coordinator does not yet launch Podman workers. The workspace runtime
+  only wires `trusted-local` execution, and container worker execution overlaps
+  #37's isolation and termination criteria.
+- Nothing calls `removeStalePodmanWorkers` automatically yet. It becomes
+  relevant once the coordinator launches workers.
+- The Podman machine (a WSL VM) can stop when idle or on Windows sign-out, which
+  also stops the coordinator. Supervision covers restarts within the machine,
+  not the machine's own lifetime.

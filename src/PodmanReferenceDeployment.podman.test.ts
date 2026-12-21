@@ -127,11 +127,46 @@ describe.skipIf(!enabled)(
       }
     }, 180_000);
 
-    // Known gap (blocked on #33): a SIGKILLed coordinator leaves an "active"
-    // owner record whose PID (1) and pinned hostname match the replacement, so
-    // the replacement fails closed with service-already-owned.
-    it.todo(
-      "recovers ownership after a crashed (SIGKILL) coordinator container",
-    );
+    // #33 (PR #74): a settled coordinator's kernel-held owner lock is released
+    // when the container dies, so a replacement with the same PID 1 and pinned
+    // hostname can take over.
+    it("recovers ownership after a SIGKILLed coordinator container", async () => {
+      const state = volume("sigkill");
+      const mounts = ["-v", `${state}:/var/lib/sandcastle:U`, "--read-only"];
+      expect(cli(mounts, "init", "--database", db)).not.toMatch(/Error:/);
+      const start = (suffix: string) => {
+        const name = `${run}-${suffix}`;
+        created.containers.push(name);
+        expect(
+          podman([
+            "run",
+            "-d",
+            "--name",
+            name,
+            userns,
+            "--hostname",
+            "sandcastle-coordinator",
+            "--tmpfs",
+            "/tmp",
+            ...mounts,
+            image,
+          ]).status,
+        ).toBe(0);
+        return name;
+      };
+      const first = start("k1");
+      expect(await waitForLog(first, /"event":"service-ready"/)).toMatch(
+        /"event":"service-ready"/,
+      );
+      expect(podman(["kill", "-s", "KILL", first]).status).toBe(0);
+      expect(
+        podman(["inspect", "-f", "{{.State.ExitCode}}", first]).stdout.trim(),
+      ).toBe("137");
+      const second = start("k2");
+      const logs = await waitForLog(second, /"event":"service-ready"/);
+      expect(logs).not.toMatch(/service-already-owned/);
+      expect(logs).toMatch(/"event":"service-ready"/);
+      expect(podman(["stop", "-t", "30", second]).status).toBe(0);
+    }, 180_000);
   },
 );

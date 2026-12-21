@@ -1,0 +1,217 @@
+/**
+ * Opt-in live tests for Podman worker cleanup and linked-worktree restart.
+ *
+ * Requires a running rootless Podman. Run with SANDCASTLE_PODMAN_TESTS=1.
+ * Builds a minimal worker image (`localhost/sandcastle-worker-test:dev`, git
+ * plus an `agent` user with uid 1000) from the pinned Node base, creates and
+ * removes its own containers and temporary repositories, and never removes
+ * containers outside its own random test scope.
+ */
+
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createWorktree } from "../createWorktree.js";
+import { podman, removeStalePodmanWorkers } from "./podman.js";
+
+const enabled = process.env.SANDCASTLE_PODMAN_TESTS === "1";
+const image = "localhost/sandcastle-worker-test:dev";
+const baseImage =
+  "docker.io/library/node:22.23.2-bookworm-slim@sha256:43aeff40f4afc22e83f7589a2f37e111cff5ca84529571f1c8415bcc5fcc21b2";
+const scopeKey = "dev.sandcastle-test/run";
+const scope = `live-${randomUUID().slice(0, 8)}`;
+const repoRoot = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "..",
+);
+const temp: string[] = [];
+
+const tmp = (prefix: string) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  temp.push(dir);
+  return dir;
+};
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync(
+    "git",
+    [
+      "-c",
+      "user.name=Sandcastle Test",
+      "-c",
+      "user.email=test@example.invalid",
+      ...args,
+    ],
+    { cwd, encoding: "utf8" },
+  ).trim();
+const scopedContainers = () =>
+  execFileSync(
+    "podman",
+    [
+      "ps",
+      "-a",
+      "--filter",
+      `label=${scopeKey}=${scope}`,
+      "--format",
+      "{{.Names}}",
+    ],
+    { encoding: "utf8" },
+  )
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .sort();
+
+beforeAll(() => {
+  if (!enabled) return;
+  if (spawnSync("podman", ["image", "exists", image]).status === 0) return;
+  const context = tmp("sc-worker-image-");
+  fs.writeFileSync(
+    path.join(context, "Containerfile"),
+    [
+      `FROM ${baseImage}`,
+      "RUN apt-get update && apt-get install -y --no-install-recommends git=1:2.39.5-0+deb12u3 && rm -rf /var/lib/apt/lists/*",
+      "RUN usermod -l agent -d /home/agent -m node && groupmod -n agent node",
+      "USER agent",
+      "",
+    ].join("\n"),
+  );
+  execFileSync("podman", ["build", "-t", image, context], { stdio: "ignore" });
+}, 600_000);
+
+afterAll(() => {
+  if (!enabled) return;
+  const names = scopedContainers();
+  if (names.length) spawnSync("podman", ["rm", "-f", "-v", ...names]);
+  for (const dir of temp) fs.rmSync(dir, { recursive: true, force: true });
+}, 120_000);
+
+describe.skipIf(!enabled)("Podman workers (live)", () => {
+  it("removes workers orphaned by a SIGKILLed creator and leaves other scopes and live instances alone", async () => {
+    const dir = tmp("sc-orphan-");
+    const script = path.join(dir, "create-worker.mts");
+    const providerUrl = new URL("./podman.ts", import.meta.url).href;
+    fs.writeFileSync(
+      script,
+      `import { podman } from ${JSON.stringify(providerUrl)};
+const provider = podman({ imageName: ${JSON.stringify(image)}, selinuxLabel: false, labels: { ${JSON.stringify(scopeKey)}: process.argv[2] } });
+const dir = ${JSON.stringify(dir)};
+await provider.create({ worktreePath: dir, hostRepoPath: dir, mounts: [{ hostPath: dir, sandboxPath: "/home/agent/workspace" }], env: {} });
+console.log("READY");
+setInterval(() => {}, 1000);
+`,
+    );
+    const createOrphan = (label: string) =>
+      new Promise<void>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          ["--import", "tsx", script, label],
+          { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] },
+        );
+        let err = "";
+        child.stderr.on("data", (d) => (err += d));
+        child.stdout.on("data", (d) => {
+          if (String(d).includes("READY")) {
+            child.kill("SIGKILL");
+            child.once("exit", () => resolve());
+          }
+        });
+        child.once("exit", (code) => {
+          if (code !== null)
+            reject(new Error(`creator exited ${code}: ${err}`));
+        });
+      });
+
+    await createOrphan(scope);
+    const otherScope = `${scope}-other`;
+    await createOrphan(otherScope);
+    const live = await podman({
+      imageName: image,
+      selinuxLabel: false,
+      labels: { [scopeKey]: scope },
+    }).create({
+      worktreePath: dir,
+      hostRepoPath: dir,
+      mounts: [{ hostPath: dir, sandboxPath: "/home/agent/workspace" }],
+      env: {},
+    });
+    try {
+      expect(scopedContainers()).toHaveLength(2);
+      const removed = await removeStalePodmanWorkers({
+        scope: { [scopeKey]: scope },
+      });
+      expect(removed).toHaveLength(1);
+      expect(scopedContainers()).toHaveLength(1);
+      expect((await live.exec("echo alive")).stdout.trim()).toBe("alive");
+      expect(
+        execFileSync(
+          "podman",
+          ["ps", "-a", "-q", "--filter", `label=${scopeKey}=${otherScope}`],
+          { encoding: "utf8" },
+        ).trim(),
+      ).not.toBe("");
+    } finally {
+      await live.close();
+      await removeStalePodmanWorkers({ scope: { [scopeKey]: otherScope } });
+    }
+    expect(scopedContainers()).toEqual([]);
+  }, 300_000);
+
+  it("restarts a worker from a nested linked worktree and retains shared Git metadata", async () => {
+    const root = tmp("sc-linked-");
+    const main = path.join(root, "main");
+    fs.mkdirSync(main);
+    git(main, "init", "-q", "-b", "main");
+    // Git for Windows defaults to core.autocrlf=true; Linux workers would then
+    // see every CRLF checkout as modified (see deploy/podman/README.md).
+    git(main, "config", "core.autocrlf", "false");
+    fs.writeFileSync(path.join(main, "README.md"), "seed\n");
+    git(main, "add", "README.md");
+    git(main, "commit", "-q", "-m", "seed");
+    const hostWorktree = path.join(root, "host-wt");
+    git(main, "worktree", "add", "-q", "-b", "host", hostWorktree);
+
+    const provider = podman({
+      imageName: image,
+      selinuxLabel: false,
+      labels: { [scopeKey]: scope },
+    });
+    const wt = await createWorktree({
+      branchStrategy: { type: "branch", branch: "agent/live" },
+      cwd: hostWorktree,
+    });
+    try {
+      const first = await wt.createSandbox({ sandbox: provider });
+      const commit = await first.exec(
+        'echo one > one.txt && git add one.txt && git -c user.name=w -c user.email=w@example.invalid commit -q -m "worker one" && git rev-parse HEAD',
+      );
+      expect(commit.exitCode, commit.stderr).toBe(0);
+      const sha = commit.stdout.trim().split("\n").pop()!;
+      await first.close();
+
+      // Restart: a fresh worker container on the same linked worktree.
+      const second = await wt.createSandbox({ sandbox: provider });
+      const state = await second.exec(
+        "git rev-parse HEAD && git status --porcelain && git log --format=%s -1",
+      );
+      expect(state.exitCode, state.stderr).toBe(0);
+      expect(
+        state.stdout.trim().split("\n"),
+        JSON.stringify(state.stdout),
+      ).toEqual([sha, "worker one"]);
+      await second.close();
+
+      expect(git(main, "rev-parse", "agent/live")).toBe(sha);
+      expect(git(main, "worktree", "list", "--porcelain")).toContain(
+        "branch refs/heads/agent/live",
+      );
+      expect(git(main, "fsck", "--no-progress")).toBe("");
+    } finally {
+      await wt.close();
+    }
+    expect(scopedContainers()).toEqual([]);
+  }, 300_000);
+});

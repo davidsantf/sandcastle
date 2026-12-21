@@ -163,6 +163,13 @@ export interface PodmanOptions {
    * entries) is used if set; otherwise mount sources are passed unchanged.
    */
   readonly hostPathMap?: readonly PodmanHostPathMapping[];
+  /**
+   * Extra `--label` key/value pairs for worker containers, for example a
+   * workspace scope used by {@link removeStalePodmanWorkers}. Keys under the
+   * reserved `io.sandcastle.` prefix are rejected. Every worker also carries
+   * `io.sandcastle.managed=true` and this process's `io.sandcastle.instance`.
+   */
+  readonly labels?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -197,6 +204,11 @@ export const podman = (options?: PodmanOptions): SandboxProvider => {
     userMounts,
     sandboxHomedir,
   );
+  const labelArgs = Object.entries({
+    ...validatedWorkerLabels(options?.labels),
+    [MANAGED_LABEL]: "true",
+    [INSTANCE_LABEL]: PROCESS_INSTANCE,
+  }).flatMap(([key, value]) => ["--label", `${key}=${value}`]);
 
   return createBindMountSandboxProvider({
     name: "podman",
@@ -274,6 +286,7 @@ export const podman = (options?: PodmanOptions): SandboxProvider => {
               "-d",
               "--name",
               containerName,
+              ...labelArgs,
               ...userArgs,
               ...usernsArgs,
               ...networkArgs,
@@ -514,6 +527,82 @@ export const podman = (options?: PodmanOptions): SandboxProvider => {
 
 // Re-export for backwards compatibility
 export { defaultImageName };
+
+const MANAGED_LABEL = "io.sandcastle.managed";
+const INSTANCE_LABEL = "io.sandcastle.instance";
+const PROCESS_INSTANCE = randomUUID();
+const LABEL_KEY = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,252}$/;
+
+/** Value of `io.sandcastle.instance` on workers created by this process. */
+export const podmanWorkerInstanceId = (): string => PROCESS_INSTANCE;
+
+const validatedWorkerLabels = (
+  labels: Readonly<Record<string, string>> | undefined,
+): Record<string, string> => {
+  for (const [key, value] of Object.entries(labels ?? {})) {
+    if (!LABEL_KEY.test(key) || key.startsWith("io.sandcastle."))
+      throw new Error(
+        `Invalid Podman worker label key ${JSON.stringify(key)}; keys under io.sandcastle. are reserved`,
+      );
+    if (/[\r\n\0]/.test(value))
+      throw new Error(`Invalid value for Podman worker label ${key}`);
+  }
+  return { ...labels };
+};
+
+/**
+ * Remove Sandcastle-managed Podman workers that match every `scope` label but
+ * were created by a different process instance, such as workers orphaned when
+ * a previous coordinator crashed before its shutdown cleanup ran.
+ *
+ * Only call this while holding exclusive ownership of the scope (for example
+ * the workspace's service ownership); it assumes no other live process owns
+ * workers in that scope. Containers without `io.sandcastle.managed=true`, or
+ * outside the scope, are never touched. Returns the removed container names.
+ */
+export const removeStalePodmanWorkers = async (options: {
+  readonly scope: Readonly<Record<string, string>>;
+}): Promise<string[]> => {
+  const scope = validatedWorkerLabels(options.scope);
+  if (Object.keys(scope).length === 0)
+    throw new Error("removeStalePodmanWorkers requires a non-empty scope");
+  const filters = Object.entries({ ...scope, [MANAGED_LABEL]: "true" }).flatMap(
+    ([key, value]) => ["--filter", `label=${key}=${value}`],
+  );
+  const stdout = await new Promise<string>((resolve, reject) => {
+    execFile(
+      "podman",
+      ["ps", "-a", ...filters, "--format", "json"],
+      (error, out) =>
+        error
+          ? reject(new Error(`podman ps failed: ${error.message}`))
+          : resolve(out.toString()),
+    );
+  });
+  const containers = (JSON.parse(stdout || "[]") ?? []) as Array<{
+    Id: string;
+    Names?: string[];
+    Labels?: Record<string, string> | null;
+  }>;
+  const stale = containers.filter(
+    (c) =>
+      c.Labels?.[MANAGED_LABEL] === "true" &&
+      Object.entries(scope).every(([k, v]) => c.Labels?.[k] === v) &&
+      c.Labels?.[INSTANCE_LABEL] !== PROCESS_INSTANCE,
+  );
+  if (stale.length === 0) return [];
+  await new Promise<void>((resolve, reject) => {
+    execFile(
+      "podman",
+      ["rm", "-f", "-v", ...stale.map((c) => c.Id)],
+      (error) =>
+        error
+          ? reject(new Error(`podman rm failed: ${error.message}`))
+          : resolve(),
+    );
+  });
+  return stale.map((c) => c.Names?.[0] ?? c.Id);
+};
 
 /**
  * Serialize container environment for `podman run --env-file`.

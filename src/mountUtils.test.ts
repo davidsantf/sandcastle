@@ -491,6 +491,61 @@ describe("patchGitMountsForWindows", () => {
       }
     });
 
+    it("drops the host repo's own worktree pointer when the sandbox uses a separate worktree", async () => {
+      const root = await mkdtemp(join(tmpdir(), "sandcastle-nested-worktree-"));
+      let overlay: string | undefined;
+      try {
+        const repo = join(root, "main");
+        const hostWorktree = join(root, "host-wt");
+        const sandboxWorktree = join(hostWorktree, ".sandcastle", "wt");
+        await mkdir(join(repo, ".git", "worktrees", "host-wt"), {
+          recursive: true,
+        });
+        await mkdir(join(repo, ".git", "worktrees", "wt"), { recursive: true });
+        await mkdir(sandboxWorktree, { recursive: true });
+        await writeFile(
+          join(hostWorktree, ".git"),
+          `gitdir: ${join(repo, ".git", "worktrees", "host-wt")}\n`,
+        );
+        await writeFile(
+          join(sandboxWorktree, ".git"),
+          `gitdir: ${join(repo, ".git", "worktrees", "wt")}\n`,
+        );
+        const hostPointer = {
+          hostPath: join(hostWorktree, ".git"),
+          sandboxPath: join(hostWorktree, ".git"),
+        };
+        const parentMount = {
+          hostPath: join(repo, ".git"),
+          sandboxPath: join(repo, ".git"),
+        };
+        const result = await Effect.runPromise(
+          patchGitMountsForWindows(
+            [hostPointer, parentMount],
+            sandboxWorktree,
+            SANDBOX_REPO_DIR,
+            undefined,
+            undefined,
+            "win32",
+          ),
+        );
+        overlay = result.find(
+          (m) => m.sandboxPath === `${SANDBOX_REPO_DIR}/.git`,
+        )?.hostPath;
+        expect(result).toEqual([
+          { ...parentMount, sandboxPath: PARENT_GIT_SANDBOX_DIR },
+          { hostPath: overlay, sandboxPath: `${SANDBOX_REPO_DIR}/.git` },
+        ]);
+        expect(await readFile(overlay!, "utf-8")).toBe(
+          `gitdir: ${PARENT_GIT_SANDBOX_DIR}/worktrees/wt\n`,
+        );
+      } finally {
+        if (overlay)
+          await rm(dirname(overlay), { recursive: true, force: true });
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
     it("keeps lexical synthetic matches independent of filesystem identity", async () => {
       const native = vi.spyOn(realpathSync, "native").mockImplementation(() => {
         throw new Error("unexpected filesystem identity lookup");

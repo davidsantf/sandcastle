@@ -29,7 +29,12 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
-import { podman, defaultImageName } from "./podman.js";
+import {
+  podman,
+  defaultImageName,
+  podmanWorkerInstanceId,
+  removeStalePodmanWorkers,
+} from "./podman.js";
 import type { BindMountSandboxHandle } from "../SandboxProvider.js";
 
 const mockExecFile = vi.mocked(execFile);
@@ -1176,6 +1181,118 @@ describe("podman() hostPathMap", () => {
         ],
       }).create(createOptions),
     ).rejects.toThrow("Refusing to mount a container engine control socket");
+  });
+});
+
+describe("podman() worker labels and stale cleanup", () => {
+  const createOptions = {
+    worktreePath: "/tmp/worktree",
+    hostRepoPath: "/tmp/repo",
+    mounts: [
+      { hostPath: "/tmp/worktree", sandboxPath: "/home/agent/workspace" },
+    ],
+    env: {},
+  };
+
+  it("labels workers as managed by this process instance plus caller scope", async () => {
+    mockPodmanSuccess();
+    const handle = await podman({
+      labels: { "dev.example/workspace": "ws1" },
+    }).create(createOptions);
+    const args = mockExecFile.mock.calls.find(
+      ([, a]) => Array.isArray(a) && a[0] === "run",
+    )?.[1] as string[];
+    expect(args).toEqual(
+      expect.arrayContaining([
+        "--label",
+        "dev.example/workspace=ws1",
+        "io.sandcastle.managed=true",
+        `io.sandcastle.instance=${podmanWorkerInstanceId()}`,
+      ]),
+    );
+    await handle.close();
+  });
+
+  it("rejects reserved or malformed label keys", () => {
+    expect(() =>
+      podman({ labels: { "io.sandcastle.instance": "spoof" } }),
+    ).toThrow("reserved");
+    expect(() => podman({ labels: { "bad key": "x" } })).toThrow(
+      "Invalid Podman worker label key",
+    );
+  });
+
+  it("removes only scoped managed workers from other instances", async () => {
+    const listed = [
+      {
+        Id: "stale",
+        Names: ["sandcastle-stale"],
+        Labels: {
+          "io.sandcastle.managed": "true",
+          "io.sandcastle.instance": "previous",
+          ws: "1",
+        },
+      },
+      {
+        Id: "mine",
+        Names: ["sandcastle-mine"],
+        Labels: {
+          "io.sandcastle.managed": "true",
+          "io.sandcastle.instance": podmanWorkerInstanceId(),
+          ws: "1",
+        },
+      },
+      {
+        Id: "unmanaged",
+        Labels: { "io.sandcastle.instance": "previous", ws: "1" },
+      },
+      {
+        Id: "other-scope",
+        Labels: {
+          "io.sandcastle.managed": "true",
+          "io.sandcastle.instance": "previous",
+          ws: "2",
+        },
+      },
+    ];
+    mockExecFile.mockImplementation((_c, args, ...rest: any[]) => {
+      const callback = rest[rest.length - 1];
+      callback(
+        null,
+        (args as string[])[0] === "ps" ? JSON.stringify(listed) : "",
+        "",
+      );
+      return undefined as any;
+    });
+    await expect(
+      removeStalePodmanWorkers({ scope: { ws: "1" } }),
+    ).resolves.toEqual(["sandcastle-stale"]);
+    const [ps, rm] = mockExecFile.mock.calls.map(([, a]) => a as string[]);
+    expect(ps).toEqual([
+      "ps",
+      "-a",
+      "--filter",
+      "label=ws=1",
+      "--filter",
+      "label=io.sandcastle.managed=true",
+      "--format",
+      "json",
+    ]);
+    expect(rm).toEqual(["rm", "-f", "-v", "stale"]);
+  });
+
+  it("refuses an empty scope and skips rm when nothing is stale", async () => {
+    await expect(removeStalePodmanWorkers({ scope: {} })).rejects.toThrow(
+      "non-empty scope",
+    );
+    mockExecFile.mockImplementation((_c, _a, ...rest: any[]) => {
+      rest[rest.length - 1](null, "[]", "");
+      return undefined as any;
+    });
+    await expect(
+      removeStalePodmanWorkers({ scope: { ws: "1" } }),
+    ).resolves.toEqual([]);
+    expect(mockExecFile).toHaveBeenCalledTimes(1);
   });
 });
 
