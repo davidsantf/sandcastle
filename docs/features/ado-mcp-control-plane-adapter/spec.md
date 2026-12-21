@@ -26,6 +26,12 @@ or allowing sandbox code to invoke provider operations directly.
 
 ## Conformance
 
+Addendum (issue #18): an optional `pullRequestStatus` decoder enables a
+read-only `getPullRequestCompletionStatus` that invokes only
+`ado-repo_pull_request` `get` with configured scope and maps ADO status and
+reviewer votes through `mapAdoPullRequestCompletionStatus`, rejecting unknown
+values. This is a read; FR-010 still forbids approval, completion, and merge.
+
 Tests cover read-only capability shape, exact request mapping, write mapping,
 allowlist rejection, malformed output, input bounds, accessors, timeout,
 cancellation propagation, late settlement, and sanitized transport failure.

@@ -9,6 +9,11 @@ import type {
   AdoWorkItemId,
   AdoWorkItemUpdate,
 } from "./AdoTeam.js";
+import {
+  mapAdoPullRequestCompletionStatus,
+  type AdoPullRequestStatusPayload,
+} from "./AdoPullRequestCompletionStatus.js";
+import type { DevSquadAdoHumanFinalizationControlPlane } from "./DevSquadAdoHumanFinalization.js";
 
 export type AdoMcpToolName =
   | "ado-wit_work_item"
@@ -45,7 +50,19 @@ export interface AdoMcpResponseDecoders {
   readonly pullRequest: (value: unknown) => AdoPullRequestContext;
   readonly ciStatus: (value: unknown) => AdoCiStatus;
   readonly reviewFeedback: (value: unknown) => AdoReviewFeedback;
+  /**
+   * Optional. Extracts the ADO `GitPullRequest` status payload from an
+   * `ado-repo_pull_request` `get` response. Without it,
+   * `getPullRequestCompletionStatus` rejects (fails closed).
+   */
+  readonly pullRequestStatus?: (value: unknown) => AdoPullRequestStatusPayload;
 }
+
+/** Read-only PR completion observation for `finalizeDevSquadAdoWorkItem`. */
+export type AdoMcpPullRequestCompletionReader = Pick<
+  DevSquadAdoHumanFinalizationControlPlane,
+  "getPullRequestCompletionStatus"
+>;
 
 export interface AdoMcpQueryBuilders {
   readonly ciStatus: (
@@ -479,20 +496,22 @@ export function createAdoMcpControlPlaneAdapter(
 ): Pick<
   AdoControlPlane,
   "fetchWorkItem" | "getPullRequestCiStatus" | "getPullRequestReviewFeedback"
->;
+> &
+  AdoMcpPullRequestCompletionReader;
 export function createAdoMcpControlPlaneAdapter(
   config: AdoMcpControlPlaneConfig & { readonly access: "write" },
-): AdoControlPlane;
+): AdoControlPlane & AdoMcpPullRequestCompletionReader;
 export function createAdoMcpControlPlaneAdapter(
   config: AdoMcpControlPlaneConfig,
 ):
-  | AdoControlPlane
-  | Pick<
+  | (AdoControlPlane & AdoMcpPullRequestCompletionReader)
+  | (Pick<
       AdoControlPlane,
       | "fetchWorkItem"
       | "getPullRequestCiStatus"
       | "getPullRequestReviewFeedback"
-    > {
+    > &
+      AdoMcpPullRequestCompletionReader) {
   if (
     !text(config.orgName) ||
     !text(config.project) ||
@@ -505,6 +524,8 @@ export function createAdoMcpControlPlaneAdapter(
     typeof config.decoders?.pullRequest !== "function" ||
     typeof config.decoders?.ciStatus !== "function" ||
     typeof config.decoders?.reviewFeedback !== "function" ||
+    (config.decoders.pullRequestStatus !== undefined &&
+      typeof config.decoders.pullRequestStatus !== "function") ||
     typeof config.queries?.ciStatus !== "function" ||
     typeof config.queries?.reviewFeedback !== "function"
   )
@@ -619,6 +640,25 @@ export function createAdoMcpControlPlaneAdapter(
         ),
         validateReview,
       ),
+    getPullRequestCompletionStatus: async (pullRequestId: string) => {
+      const decoder = config.decoders.pullRequestStatus;
+      if (decoder === undefined)
+        throw new Error("ADO MCP pull-request status decoder not configured");
+      if (!text(pullRequestId)) throw new Error("invalid-input");
+      return decode(
+        decoder,
+        await invoke(
+          request("ado-repo_pull_request", {
+            action: "get",
+            orgName: config.orgName,
+            project: config.project,
+            repositoryId: config.repositoryId,
+            pullRequestId,
+          }),
+        ),
+        mapAdoPullRequestCompletionStatus,
+      );
+    },
   };
   if (config.access === "read-only") return readOnly;
   return {

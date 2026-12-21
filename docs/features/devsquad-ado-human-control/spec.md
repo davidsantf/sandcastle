@@ -47,4 +47,7 @@ host-injected seams.
 Tests cover confirmed completion, policy-only completion, pending PR, pending
 approval, pending human confirmation, human rejection, abandoned PR, rejected
 approval, malformed observations or decisions, invalid input, and an uncertain
-update. The slice-19 MCP adapter does not yet map `getPullRequestCompletionStatus`.
+update. `createAdoMcpControlPlaneAdapter` maps `getPullRequestCompletionStatus`
+from the read-only `ado-repo_pull_request` `get` tool when a host supplies the
+optional `pullRequestStatus` decoder; unknown provider states fail closed
+(W091).

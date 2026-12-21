@@ -2832,6 +2832,23 @@ policy layouts vary by installation. Their output is still restricted to the
 same tool allowlist. Tests use only an injected fake transport; this repository
 does not perform a live MCP call.
 
+### PR completion status for finalization
+
+With an optional `decoders.pullRequestStatus` that extracts the ADO
+`GitPullRequest` payload from an `ado-repo_pull_request` `get` response, the
+adapter's `getPullRequestCompletionStatus()` can be passed directly as the
+`finalizeDevSquadAdoWorkItem()` control plane. The read uses the configured
+organization/project/repository scope and is available on read-only adapters.
+
+`mapAdoPullRequestCompletionStatus()` maps `status` `active`/`completed`/
+`abandoned` to the merge state and reviewer votes to approval: any `-10` vote is
+`rejected`; any `-5` vote or a required reviewer without an approving vote
+(`10`/`5`) is `pending`; otherwise at least one approving vote is `approved`.
+Any other status, vote, or shape throws, and finalization reports `blocked`
+without updating the work item. Votes are not branch-policy evaluation; a host
+that needs policy results must supply its own `getPullRequestCompletionStatus`.
+Without the decoder the method rejects.
+
 ## Development
 
 ```bash

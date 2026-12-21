@@ -348,7 +348,14 @@ export type {
   AdoMcpResponseDecoders,
   AdoMcpQueryBuilders,
   AdoMcpControlPlaneConfig,
+  AdoMcpPullRequestCompletionReader,
 } from "./AdoMcpControlPlaneAdapter.js";
+
+export { mapAdoPullRequestCompletionStatus } from "./AdoPullRequestCompletionStatus.js";
+export type {
+  AdoPullRequestStatusPayload,
+  AdoPullRequestStatusReviewer,
+} from "./AdoPullRequestCompletionStatus.js";
 
 export { publishAdoPullRequest } from "./AdoPullRequestPublisher.js";
 export type {
