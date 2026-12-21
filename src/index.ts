@@ -617,6 +617,15 @@ export type {
   DevSquadAdoCommentFeedbackRecoveryDependencies,
   DevSquadAdoCommentFeedbackResult,
 } from "./DevSquadAdoCommentFeedbackTypes.js";
+export {
+  routeDevSquadAdoFeedbackPhase,
+  type DevSquadAdoRoutePhase,
+  type DevSquadAdoRouteAuthority,
+  type DevSquadAdoFeedbackSourceContext,
+  type DevSquadAdoLedgerRouteState,
+  type DevSquadAdoFeedbackRouteInput,
+  type DevSquadAdoFeedbackRouteDecision,
+} from "./DevSquadAdoFeedbackRouting.js";
 
 // Slice 18: human decisions authorize bounded local control records, never provider actions.
 export { runDevSquadAdoHumanControl } from "./DevSquadAdoHumanControl.js";
