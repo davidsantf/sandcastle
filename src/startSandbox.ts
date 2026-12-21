@@ -1,5 +1,7 @@
 import { Effect } from "effect";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { join, posix } from "node:path";
 import {
   ContainerStartTimeoutError,
@@ -130,36 +132,39 @@ const startBindMountSandbox = (
   StartSandboxResult,
   DockerError | WorktreeError | ContainerStartTimeoutError
 > =>
-  Effect.tryPromise({
-    try: () => {
-      const rawMounts = [
-        {
-          hostPath: options.worktreeOrRepoPath,
-          sandboxPath: options.repoDir,
+  checkBindMountLineEndings(options.worktreeOrRepoPath).pipe(
+    Effect.zipRight(
+      Effect.tryPromise({
+        try: () => {
+          const rawMounts = [
+            {
+              hostPath: options.worktreeOrRepoPath,
+              sandboxPath: options.repoDir,
+            },
+            ...options.gitMounts,
+          ];
+          const mounts = normalizeMounts(
+            rawMounts,
+            options.worktreeOrRepoPath,
+            SANDBOX_REPO_DIR,
+          );
+          const worktreePath =
+            process.platform === "win32"
+              ? options.worktreeOrRepoPath.replace(/\\/g, "/")
+              : options.worktreeOrRepoPath;
+          return options.provider.create({
+            worktreePath,
+            hostRepoPath: options.hostRepoDir,
+            mounts,
+            env: options.env,
+          });
         },
-        ...options.gitMounts,
-      ];
-      const mounts = normalizeMounts(
-        rawMounts,
-        options.worktreeOrRepoPath,
-        SANDBOX_REPO_DIR,
-      );
-      const worktreePath =
-        process.platform === "win32"
-          ? options.worktreeOrRepoPath.replace(/\\/g, "/")
-          : options.worktreeOrRepoPath;
-      return options.provider.create({
-        worktreePath,
-        hostRepoPath: options.hostRepoDir,
-        mounts,
-        env: options.env,
-      });
-    },
-    catch: (e) =>
-      new WorktreeError({
-        message: `Provider '${options.provider.name}' create failed: ${e instanceof Error ? e.message : String(e)}`,
+        catch: (e) =>
+          new WorktreeError({
+            message: `Provider '${options.provider.name}' create failed: ${e instanceof Error ? e.message : String(e)}`,
+          }),
       }),
-  }).pipe(
+    ),
     Effect.map((handle) => ({
       handle,
       sandbox: makeSandboxFromHandle(handle),
@@ -174,6 +179,78 @@ const startBindMountSandbox = (
         }),
     ),
   );
+
+const checkBindMountLineEndings = (worktreePath: string) =>
+  process.platform !== "win32"
+    ? Effect.void
+    : Effect.tryPromise({
+        try: async (signal) => {
+          try {
+            await stat(join(worktreePath, ".git"));
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+            throw error;
+          }
+
+          const path = await new Promise<string | undefined>(
+            (resolve, reject) => {
+              // External host attributes are not guaranteed to reach the worker.
+              const git = spawn(
+                "git",
+                ["-c", "core.attributesFile=NUL", "ls-files", "--eol", "-z"],
+                {
+                  cwd: worktreePath,
+                  env: { ...process.env, GIT_ATTR_NOSYSTEM: "1" },
+                  signal,
+                  windowsHide: true,
+                  stdio: ["ignore", "pipe", "pipe"],
+                },
+              );
+              let pending = "";
+              let mismatch: string | undefined;
+              let stderr = "";
+              git.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+                if (mismatch !== undefined) return;
+                const entries = (pending + chunk).split("\0");
+                pending = entries.pop() ?? "";
+                for (const entry of entries) {
+                  const match = /^i\/lf +w\/crlf +attr\/ *\t([\s\S]+)$/.exec(
+                    entry,
+                  );
+                  if (match) {
+                    mismatch = match[1];
+                    break;
+                  }
+                }
+              });
+              git.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+                stderr = (stderr + chunk).slice(-4096);
+              });
+              git.once("error", reject);
+              git.once("close", (code, signal) =>
+                code === 0
+                  ? resolve(mismatch)
+                  : reject(
+                      new Error(
+                        stderr.trim() || `git exited with ${code ?? signal}`,
+                      ),
+                    ),
+              );
+            },
+          );
+          if (path !== undefined) {
+            throw new Error(
+              `Tracked file ${JSON.stringify(path)} has CRLF in the checkout but LF in Git, with no text/EOL attribute. ` +
+                "Linux Git can report it as modified. Set core.autocrlf=false in this repository and recreate the checkout after saving any local changes, " +
+                "or define an explicit text/EOL policy in .gitattributes.",
+            );
+          }
+        },
+        catch: (error) =>
+          new WorktreeError({
+            message: `Windows bind-mount Git preflight failed for ${JSON.stringify(worktreePath)}: ${error instanceof Error ? error.message : String(error)}`,
+          }),
+      });
 
 const startIsolatedSandbox = (
   options: StartSandboxIsolatedOptions,

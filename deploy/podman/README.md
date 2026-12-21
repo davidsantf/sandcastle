@@ -100,10 +100,10 @@ empty scope and never touches unmanaged or out-of-scope containers.
 
 ## Windows hosts and line endings
 
-Git for Windows defaults to `core.autocrlf=true`, which checks out text files
-with CRLF. Linux workers then see every such file as modified. Set
-`core.autocrlf=false` (or a `.gitattributes` with explicit `eol`) in
-repositories that Podman workers operate on.
+Git for Windows can check out LF-indexed files with CRLF when
+`core.autocrlf=true`. Sandcastle rejects those files at Windows bind-mount
+startup if no repository Git text/EOL attribute governs them. See the
+[checkout guidance](../../README.md#branch-strategies) for remediation.
 
 ## Verified evidence and known gaps
 
