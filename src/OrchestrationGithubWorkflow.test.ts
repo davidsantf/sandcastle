@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { digest } from "./MultiProjectProtocol.js";
 import {
@@ -13,7 +16,11 @@ import {
 } from "./OrchestrationWorkflowContract.js";
 import { createOrchestrationNativeTick } from "./OrchestrationNativeHost.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
-import { defaultWorkspaceConfiguration } from "./OrchestrationWorkspace.js";
+import {
+  defaultWorkspaceConfiguration,
+  initializeWorkspace,
+  OrchestrationWorkspaceStore,
+} from "./OrchestrationWorkspace.js";
 import {
   orchestrationDiscoverySourceSchema,
   createOrchestrationDiscoveryAdapter,
@@ -22,6 +29,7 @@ import {
   createOrchestrationProposalQueue,
   retainedGithubWorkflowRevision,
   OrchestrationProposalBlockedError,
+  type OrchestrationIntakeStore,
 } from "./OrchestrationProposal.js";
 import {
   intakeTestStore,
@@ -33,8 +41,8 @@ async function fixture(
   labelOnly = false,
   legacyRevision = false,
   artifacts = intakeTestArtifacts,
+  store: OrchestrationIntakeStore = intakeTestStore(),
 ) {
-  const store = intakeTestStore();
   const config = defaultWorkspaceConfiguration("workflow");
   const source = orchestrationDiscoverySourceSchema.parse({
     id: "github",
@@ -317,6 +325,51 @@ it("approves an exact new unedited comment through the existing durable plan bin
   await expect(f.workflow().assertApproved(approved, signal())).rejects.toThrow(
     "missing, changed",
   );
+});
+it("redelivers the same approval comment after a workflow-store reopen without new writes or a changed binding", async () => {
+  const root = fs.mkdtempSync(
+    path.join(os.tmpdir(), "github-workflow-reopen-"),
+  );
+  const database = path.join(root, "orchestration.sqlite");
+  const open = [new OrchestrationWorkspaceStore(database)];
+  try {
+    initializeWorkspace(open[0]!);
+    const f = await fixture(true, false, intakeTestArtifacts, open[0]!);
+    await f.workflow().ready(f.planned, signal());
+    f.comments.push(approvingComment());
+    await f.workflow().ready(f.planned, signal());
+    const approved = f.queue.get(f.planned.id).proposal;
+    expect(approved.status).toBe("approved");
+    const writes = () =>
+      f.transport.mock.calls.filter(([, method]) => method !== "GET");
+    const before = writes().length;
+    const labels = new Set(f.names);
+    const comments = structuredClone(f.comments);
+    // Reopen the actual journal: no in-memory workflow or queue state survives.
+    open.shift()!.close();
+    const store = new OrchestrationWorkspaceStore(database);
+    open.push(store);
+    const workflow = createGithubWorkflow({
+      configuration: f.config,
+      store,
+      transport: f.transport,
+      discoveryTransport: () => f.discoveryTransport,
+    });
+    const queue = createOrchestrationProposalQueue({
+      store,
+      namespace: f.config.id,
+    });
+    expect(queue.get(f.planned.id).proposal).toEqual(approved);
+    await workflow.ready(f.planned, signal());
+    expect(writes()).toHaveLength(before);
+    expect(f.comments).toEqual(comments);
+    expect(f.names).toEqual(labels);
+    expect(queue.get(f.planned.id).proposal).toEqual(approved);
+    await workflow.assertApproved(approved, signal());
+  } finally {
+    for (const store of open.splice(0)) store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 it.each([
   { body: "> plan approved" },

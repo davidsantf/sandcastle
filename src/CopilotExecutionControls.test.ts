@@ -324,6 +324,107 @@ describe("host-owned native execution controls", () => {
       .toBe(false);
     await handle.close();
   }, 15000);
+  it("kills the owned parent and grandchild on caller abort, not the deadline", async () => {
+    const cwd = folder();
+    const parentPid = path.join(cwd, "parent.pid");
+    const childPid = path.join(cwd, "child.pid");
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ESRCH")
+          return false;
+        throw error;
+      }
+    };
+    const recorded = () =>
+      [parentPid, childPid]
+        .filter((file) => fs.existsSync(file))
+        .map((file) => Number(fs.readFileSync(file, "utf8")))
+        .filter((pid) => Number.isInteger(pid) && pid > 0);
+    // PIDs are captured before abort so cleanup never depends on the temp
+    // folder, which afterEach removes.
+    const owned: number[] = [];
+    let aliveAtReady: boolean[] = [];
+    const handle = await noSandbox().create({ worktreePath: cwd, env: {} });
+    // On Windows a non-detached Node grandchild dies with its parent's job, so
+    // only a detached one survives a parent-only kill and needs the tree kill.
+    // On POSIX it stays in the owned process group that cancellation targets.
+    // Ignored stdio lets the run settle even if the grandchild leaks.
+    const script = `const {spawn}=require("node:child_process");const fs=require("node:fs");fs.writeFileSync(${JSON.stringify(parentPid)},String(process.pid));const p=spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore",detached:process.platform==="win32"});fs.writeFileSync(${JSON.stringify(childPid)},String(p.pid));console.log("ready");setInterval(()=>{},1000);`;
+    const controller = new AbortController();
+    const bounded = <T>(promise: Promise<T>, ms: number) => {
+      let timer: NodeJS.Timeout | undefined;
+      return Promise.race([
+        promise,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), ms);
+        }),
+      ]).finally(() => clearTimeout(timer));
+    };
+    try {
+      // Liveness is sampled when execFile settles, so cleanup completing
+      // only after rejection is not accepted.
+      const settled = handle.execFile!(process.execPath, ["-e", script], {
+        signal: controller.signal,
+        // The deadline fallback is longer than the settle bound below, so only
+        // the caller abort can produce a passing result.
+        timeoutMs: 20_000,
+        onLine: (line) => {
+          if (line !== "ready") return;
+          owned.push(...recorded());
+          aliveAtReady = owned.map(alive);
+          controller.abort(new Error("fixture caller cancellation"));
+        },
+      }).then(
+        () => ({ error: undefined as unknown, live: owned.filter(alive) }),
+        (error: unknown) => ({ error, live: owned.filter(alive) }),
+      );
+      const outcome = await bounded(settled, 10_000);
+      expect(
+        outcome,
+        "execFile did not settle after caller abort",
+      ).toBeDefined();
+      expect(controller.signal.reason).toEqual(
+        new Error("fixture caller cancellation"),
+      );
+      expect(outcome!.error).toBeInstanceOf(Error);
+      expect((outcome!.error as Error).message).toMatch(/canceled/);
+      expect(new Set(owned).size).toBe(2);
+      expect(aliveAtReady).toEqual([true, true]);
+      if (process.platform === "win32") {
+        expect(outcome!.live).toEqual([]);
+      } else {
+        // The direct child is reaped before close; the killed orphan may stay
+        // a zombie until init reaps it, as in the deadline case above.
+        expect(outcome!.live).not.toContain(owned[0]);
+        await expect
+          .poll(() => alive(owned[1]!), { timeout: 2000 })
+          .toBe(false);
+      }
+    } finally {
+      try {
+        let fallback: number[] = owned;
+        try {
+          fallback = [...new Set([...owned, ...recorded()])];
+        } catch {
+          // Cleanup still uses the PIDs captured before abort.
+        }
+        for (const pid of fallback) {
+          try {
+            if (alive(pid)) process.kill(pid, "SIGKILL");
+          } catch {
+            // Best effort: try the remaining owned PIDs and close the handle.
+          }
+        }
+      } finally {
+        const closing = handle.close();
+        closing.catch(() => undefined);
+        await bounded(closing, 5_000);
+      }
+    }
+  }, 30_000);
   it("rejects unrepresentable root approvals before spawning", async () => {
     const cwd = path.join(folder(), "root (not a literal rule)");
     fs.mkdirSync(cwd);
