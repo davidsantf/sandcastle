@@ -1630,6 +1630,45 @@ describe("resumeSession on non-Claude providers", () => {
 // ---------------------------------------------------------------------------
 
 describe("copilot factory", () => {
+  it("passes Auto tiers through direct, shell and interactive launches", () => {
+    const direct = copilot("auto", {
+      autoTier: "efficiency",
+      fileScopes: ["src/value.ts"],
+      executionControls: {
+        profile: "local-files",
+        maxAiCredits: 30,
+        maxAutopilotContinues: 0,
+        timeoutMs: 2000,
+        disabledMcpServers: ["fixture"],
+      },
+    }).buildPrintCommand(opts("fixture"));
+    expect(direct.process!.args.slice(0, 6)).toEqual([
+      "--output-format",
+      "json",
+      "--model",
+      "auto",
+      "--auto-tier",
+      "efficiency",
+    ]);
+    expect(
+      copilot("fusion", { autoTier: "balance" }).buildPrintCommand(
+        opts("fixture"),
+      ).command,
+    ).toContain("--model 'fusion' --auto-tier balance");
+    expect(
+      copilot("auto", { autoTier: "intelligence" }).buildInteractiveArgs!(
+        opts("fixture"),
+      ).slice(0, 5),
+    ).toEqual(["copilot", "--model", "auto", "--auto-tier", "intelligence"]);
+    expect(
+      copilot("auto").buildPrintCommand(opts("fixture")).command,
+    ).not.toContain("--auto-tier");
+  });
+  it("rejects an Auto tier on a pinned model", () => {
+    expect(() => copilot("fixture-model", { autoTier: "balance" })).toThrow(
+      "Copilot autoTier requires an auto or fusion model",
+    );
+  });
   it.each([false, true])(
     "generates a read-only named reviewer tool policy (local-files: %s)",
     (controlled) => {

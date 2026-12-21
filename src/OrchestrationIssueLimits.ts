@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { copilotModelIdSchema } from "./CopilotModelRouting.js";
 import { copilotExecutionControlsSchema } from "./CopilotExecutionControls.js";
 import {
   digest,
@@ -27,6 +28,7 @@ export const issueUsageSchema = z
   .strictObject({
     state: z.enum(["complete", "unknown"]),
     sessionId: z.string().uuid().optional(),
+    selectedModel: copilotModelIdSchema.optional(),
     sessionDigest: z
       .string()
       .regex(/^[a-f0-9]{64}$/)

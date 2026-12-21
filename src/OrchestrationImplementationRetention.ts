@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { copilotPhaseModelSchema } from "./CopilotModelRouting.js";
 import {
   digest,
   taskKey,
@@ -309,7 +310,7 @@ export async function retainInterruptedWorkspaceImplementation(
         configurationRevision: z.number(),
         requestedAgent: z.string(),
         configuredDefinitionDigest: sha,
-        requestedModel: z.object({ id: z.string(), family: z.string() }),
+        requestedModel: copilotPhaseModelSchema,
         executionControlsDigest: sha,
         pluginDirectory: z.string().optional(),
         pluginManifestDigest: sha.optional(),

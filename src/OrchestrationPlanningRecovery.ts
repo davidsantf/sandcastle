@@ -9,6 +9,7 @@ import {
   workerReceiptSchema,
 } from "./MultiProjectProtocol.js";
 import { copilot } from "./AgentProvider.js";
+import { copilotPhaseModelSchema } from "./CopilotModelRouting.js";
 import { buildMultiProjectWorkerPrompt } from "./MultiProjectWorker.js";
 import { buildLogFilename } from "./run.js";
 import {
@@ -367,7 +368,7 @@ export async function reconcileUnstartedWorkspacePlanning(
         requestDigest: z.string(),
         requestedAgent: z.string(),
         configuredDefinitionDigest: z.string(),
-        requestedModel: z.object({ id: z.string(), family: z.string() }),
+        requestedModel: copilotPhaseModelSchema,
         executionControlsDigest: z.string(),
         pluginDirectory: z.string().optional(),
         pluginManifestDigest: z.string().optional(),
@@ -444,6 +445,7 @@ export async function reconcileUnstartedWorkspacePlanning(
         "Original PLAN request, admission or capability binding mismatch",
       );
     const command = copilot(bound.requestedModel.id, {
+      autoTier: bound.requestedModel.autoTier,
       agent: bound.requestedAgent,
       pluginDirectory: bound.pluginDirectory,
       executionControls: config.runtime.executionControls,

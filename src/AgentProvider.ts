@@ -2,6 +2,11 @@ import { mkdir, readFile, rm, writeFile, access } from "node:fs/promises";
 import { dirname, join, posix, isAbsolute } from "node:path";
 import { tmpdir } from "node:os";
 import {
+  copilotAutoTierSchema,
+  isCopilotAutoModel,
+  type CopilotAutoTier,
+} from "./CopilotModelRouting.js";
+import {
   claudeHostSessionPath,
   claudeSandboxSessionPath,
   claudeSubagentsDirOnHost,
@@ -1098,6 +1103,8 @@ const parseCopilotStreamLine = (line: string): ParsedStreamEvent[] => {
 
 /** Options for the GitHub Copilot CLI agent provider. */
 export interface CopilotOptions {
+  /** Auto/Fusion routing profile. Maps to the CLI's --auto-tier flag. */
+  readonly autoTier?: CopilotAutoTier;
   /** Installed custom agent selected using the CLI's --agent flag. */
   readonly agent?: string;
   /** Explicit host-selected local plugin; does not install or enable it globally. */
@@ -1118,6 +1125,9 @@ export const copilot = (
   model: string,
   options?: CopilotOptions,
 ): AgentProvider => {
+  const autoTier = copilotAutoTierSchema.optional().parse(options?.autoTier);
+  if (autoTier && !isCopilotAutoModel(model))
+    throw new Error("Copilot autoTier requires an auto or fusion model");
   const controls = options?.executionControls
     ? copilotExecutionControlsSchema.parse(options.executionControls)
     : undefined;
@@ -1159,6 +1169,7 @@ export const copilot = (
     }: AgentCommandOptions): PrintCommand {
       if (controls) {
         const args = ["--output-format", "json", "--model", model];
+        if (autoTier) args.push("--auto-tier", autoTier);
         if (options?.agent) args.push("--agent", options.agent);
         if (options?.pluginDirectory)
           args.push("--plugin-dir", options.pluginDirectory);
@@ -1207,11 +1218,12 @@ export const copilot = (
         ? " --available-tools view read_file --deny-tool apply_patch --deny-tool shell --deny-tool url --deny-tool memory --disable-builtin-mcps"
         : "";
       const effortFlag = options?.effort ? ` --effort ${options.effort}` : "";
+      const autoTierFlag = autoTier ? ` --auto-tier ${autoTier}` : "";
       const agentFlag = options?.agent
         ? ` --agent ${shellEscape(options.agent)}`
         : "";
       return {
-        command: `copilot --output-format json --model ${shellEscape(model)}${allowAll}${effortFlag}${agentFlag}${readOnlyFlags}`,
+        command: `copilot --output-format json --model ${shellEscape(model)}${autoTierFlag}${allowAll}${effortFlag}${agentFlag}${readOnlyFlags}`,
         stdin: prompt,
       };
     },
@@ -1222,6 +1234,7 @@ export const copilot = (
           "local-files execution controls require non-interactive direct execution",
         );
       const args = ["copilot", "--model", model];
+      if (autoTier) args.push("--auto-tier", autoTier);
       if (options?.agent) args.push("--agent", options.agent);
       // Seed the interactive session with `-i`/`--interactive`, NOT `-p`. The
       // `-p`/`--prompt` flag runs the prompt programmatically and exits after

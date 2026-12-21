@@ -1174,6 +1174,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "drift",
     "unknown",
     "quarantine",
+    "quarantine-resolved",
     "review",
     "evidence-revision",
     "evidence-coverage",
@@ -1229,7 +1230,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             },
             runtime: {
               ...current.runtime,
-              ...(mode.startsWith("worker") || mode === "quarantine"
+              ...(mode.startsWith("worker") || mode.startsWith("quarantine")
                 ? {
                     changeRequests: current.runtime.changeRequests!.map(
                       (rule) => ({
@@ -1776,7 +1777,9 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         });
         expect(begun).toMatchObject({ state: "reserved", cycle: 3 });
         const calls = vi.mocked(run).mock.calls.length;
-        if (mode === "quarantine") {
+        if (mode.startsWith("quarantine")) {
+          const selectedModel = "fixture-model";
+          const requestedModel = mode === "quarantine" ? selectedModel : "auto";
           const request: OrchestrationWorkerRequest = {
             stage: "plan",
             invocation: `pr-plan-${command.operationId}`,
@@ -1819,7 +1822,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             stage: "plan",
             outcome: "admitted",
             requestDigest: digest(request),
-            requestedModel: { id: "fixture-model" },
+            requestedModel: { id: requestedModel },
           };
           f.store.compareAndSwap(
             launchKey,
@@ -1853,7 +1856,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                 type: "session.start",
                 data: {
                   sessionId,
-                  selectedModel: "fixture-model",
+                  selectedModel,
                   context: { cwd, gitRoot: cwd, branch: binding.task.branch },
                 },
               },
@@ -1940,15 +1943,18 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           expect(retained.value).toMatchObject({
             state: "blocked",
             revision: head,
-            interruptedPlanClosure: { state: "closed" },
+            interruptedPlanClosure: { state: "closed", selectedModel },
           });
           expect(f.store.read(launchKey)).toMatchObject({
             version: 3,
-            value: { outcome: "unknown", usage: { state: "unknown" } },
+            value: {
+              outcome: "unknown",
+              usage: { state: "unknown", selectedModel },
+            },
           });
           expect(limits.status()!.invocations[0]).toMatchObject({
             state: "quarantined",
-            usage: { state: "unknown" },
+            usage: { state: "unknown", selectedModel },
           });
           const accounting = f.store.read(limitsKey);
           await runWorkspacePrFollowup(f.filename, recovery, { github });
@@ -1956,6 +1962,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           expect(f.store.read(limitsKey)).toEqual(accounting);
           expect(() => limits.reserve(request)).toThrow("no replay");
           expect(vi.mocked(run).mock.calls).toHaveLength(calls);
+          if (mode !== "quarantine") return;
           const sourceOperation = randomUUID();
           const sourceKey = prFollowupKey(
             config.id,

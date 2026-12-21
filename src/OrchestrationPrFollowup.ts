@@ -4,6 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import {
+  copilotModelIdSchema,
+  matchesCopilotSelectedModel,
+} from "./CopilotModelRouting.js";
+import {
   digest,
   humanStop,
   taskKey,
@@ -130,6 +134,7 @@ export const prFollowupRecordSchema = z.object({
       evidenceDigest: hash,
       sessionId: z.string().uuid(),
       sessionDigest: hash,
+      selectedModel: copilotModelIdSchema.optional(),
       at: z.iso.datetime(),
       originalLaunch: z.object({
         version: z.number(),
@@ -680,7 +685,7 @@ export async function runWorkspacePrFollowup(
       const start = z
         .object({
           sessionId: z.literal(command.sessionId),
-          selectedModel: z.string(),
+          selectedModel: copilotModelIdSchema,
           context: z.object({
             cwd: z.string(),
             gitRoot: z.string(),
@@ -749,12 +754,18 @@ export async function runWorkspacePrFollowup(
             stage: z.literal("plan"),
             outcome: z.literal("admitted"),
             requestDigest: z.literal(digest(phase.request)),
-            requestedModel: z.object({ id: z.literal(start.selectedModel) }),
+            requestedModel: z.object({ id: copilotModelIdSchema }),
           })
           .parse(launch.value);
-        if (launch.version !== 2 || record.state !== "plan-reserved")
+        if (
+          launch.version !== 2 ||
+          record.state !== "plan-reserved" ||
+          !matchesCopilotSelectedModel(
+            admitted.requestedModel.id,
+            start.selectedModel,
+          )
+        )
           throw new Error("Exact admitted interrupted plan required");
-        void admitted;
         closure = {
           state: "reserved",
           reason: command.reason,
@@ -765,6 +776,7 @@ export async function runWorkspacePrFollowup(
           }),
           sessionId: command.sessionId,
           sessionDigest: command.sessionDigest,
+          selectedModel: start.selectedModel,
           at: new Date().toISOString(),
           originalLaunch: {
             version: launch.version,
@@ -787,6 +799,9 @@ export async function runWorkspacePrFollowup(
         state: "unknown" as const,
         sessionId: command.sessionId,
         sessionDigest: command.sessionDigest,
+        ...(closure.selectedModel !== undefined
+          ? { selectedModel: closure.selectedModel }
+          : {}),
         diagnostic:
           "Interrupted read-only plan quarantined; no complete billing or successful receipt inferred",
       };

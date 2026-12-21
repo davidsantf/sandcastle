@@ -92,6 +92,7 @@ describe("Agent registry", () => {
     expect(agent).toBeDefined();
     expect(agent!.name).toBe("copilot");
     expect(agent!.factoryImport).toBe("copilot");
+    expect(agent!.defaultModel).toBe("auto");
     expect(agent!.dockerfileTemplate).toContain("FROM");
     expect(agent!.dockerfileTemplate).toContain("@github/copilot");
   });

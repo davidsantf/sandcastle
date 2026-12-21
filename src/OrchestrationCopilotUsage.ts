@@ -3,6 +3,10 @@ import { readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
+import {
+  copilotModelIdSchema,
+  matchesCopilotSelectedModel,
+} from "./CopilotModelRouting.js";
 import type { AgentStreamEvent } from "./AgentStreamEmitter.js";
 import type { OrchestrationWorkerRequest } from "./MultiProjectProtocol.js";
 import {
@@ -35,7 +39,7 @@ export function parseCopilotIssueUsage(
   const start = z
     .object({
       sessionId: z.string(),
-      selectedModel: z.string(),
+      selectedModel: copilotModelIdSchema,
       context: z.object({
         cwd: z.string(),
         gitRoot: z.string(),
@@ -53,7 +57,7 @@ export function parseCopilotIssueUsage(
     start.context.branch !== binding.branch ||
     path.resolve(start.context.gitRoot) !== path.resolve(start.context.cwd) ||
     !relative.startsWith(`.sandcastle${path.sep}worktrees${path.sep}`) ||
-    start.selectedModel !== binding.model
+    !matchesCopilotSelectedModel(binding.model, start.selectedModel)
   )
     throw new Error(
       "Copilot usage session binding is missing, mixed or incomplete",
@@ -68,6 +72,7 @@ export function parseCopilotIssueUsage(
     state: "complete",
     sessionId: binding.sessionId,
     sessionDigest: createHash("sha256").update(content).digest("hex"),
+    selectedModel: start.selectedModel,
     totalNanoAiu: accounting.totalNanoAiu,
     ...(events.some(
       (event) =>

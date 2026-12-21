@@ -425,6 +425,18 @@ describe("explicit installed DevSquad execution", () => {
     expect(command).toContain("--model 'fixture-model'");
     expect(command).not.toContain("generic");
   });
+  it("forwards the resolved capability's Auto tier to the worker", async () => {
+    const host = fixture({
+      ...capability(),
+      model: { id: "auto", family: "auto", autoTier: "balance" },
+    });
+    await expect(host.execute(request(), signal())).resolves.toEqual(receipt);
+    const command = vi.mocked(run).mock.calls[0]![0].agent.buildPrintCommand({
+      prompt: "fixture",
+      dangerouslySkipPermissions: false,
+    }).command;
+    expect(command).toContain("--model 'auto' --auto-tier balance");
+  });
   it("does not dispatch after cancellation or use an agent for host verification", async () => {
     const host = fixture();
     const abort = new AbortController();

@@ -795,7 +795,10 @@ its verified producer-change and cause-bound task append gates.
 `phaseDefinitions`, plus optional `executionTrust` (`independent-backend`, the
 default when omitted, or `trusted-local`), and optional `executionControls`
 described below. Each phase binds `stage`, `agentName`, absolute
-`definitionPath`, SHA256 `definitionDigest`, and `model: {id,family}`.
+`definitionPath`, SHA256 `definitionDigest`, and `model: {id,family,autoTier?}`.
+Use `model: { "id": "auto", "family": "auto" }` for Copilot-managed routing.
+`autoTier` is optional and accepted only with `auto` or its `fusion` alias:
+`efficiency`, `balance`, or `intelligence`. A pinned model remains an exact ID.
 Installed definition checks are not backend execution identity evidence.
 
 ### Explicit trusted-local mode

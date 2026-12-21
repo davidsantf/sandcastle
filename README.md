@@ -293,6 +293,8 @@ workers, use `sandcastle orchestrate --config <trusted-host-module>` with explic
 authorization, validation, sandbox, and native GitHub/ADO evidence adapters.
 Use `createDevsquadOrchestrationWorker()` as the host's `execute` capability
 to select installed named DevSquad phase agents through Copilot CLI `--agent`.
+Use `model: { id: "auto", family: "auto" }` to let Copilot select a model, or
+set `autoTier` on that model to `efficiency`, `balance`, or `intelligence`.
 Unavailable framework capabilities do not fall back to generic workers.
 Trusted-local execution never satisfies independent critic/attestation gates.
 The offline demo does not execute DevSquad.
@@ -1917,7 +1919,7 @@ Removes the Podman image.
 
 | Option                     | Type               | Default                       | Description                                                                                                                                                                                                                  |
 | -------------------------- | ------------------ | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `agent`                    | AgentProvider      | —                             | **Required.** Agent provider (e.g. `claudeCode("claude-opus-4-8")`, `pi("claude-sonnet-4-6")`, `codex("gpt-5.4")`, `cursor("composer-2")`, `opencode("opencode/big-pickle")`, `copilot("claude-sonnet-4.5")`)                |
+| `agent`                    | AgentProvider      | —                             | **Required.** Agent provider (e.g. `claudeCode("claude-opus-4-8")`, `pi("claude-sonnet-4-6")`, `codex("gpt-5.4")`, `cursor("composer-2")`, `opencode("opencode/big-pickle")`, `copilot("auto")`)                             |
 | `sandbox`                  | SandboxProvider    | —                             | **Required.** Sandbox provider (e.g. `docker()`, `podman()`, `docker({ imageName: "sandcastle:local" })`)                                                                                                                    |
 | `cwd`                      | string             | `process.cwd()`               | Host repo directory — anchor for `.sandcastle/` artifacts and git operations. Relative paths resolve against `process.cwd()`.                                                                                                |
 | `prompt`                   | string             | —                             | Inline prompt (mutually exclusive with `promptFile`)                                                                                                                                                                         |

@@ -466,7 +466,7 @@ OPENCODE_API_KEY=`,
   {
     name: "copilot",
     label: "GitHub Copilot CLI",
-    defaultModel: "claude-sonnet-4.5",
+    defaultModel: "auto",
     factoryImport: "copilot",
     dockerfileTemplate: COPILOT_DOCKERFILE,
     envExample: `# GitHub token with the "Copilot Requests" permission
