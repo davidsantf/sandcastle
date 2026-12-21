@@ -12,6 +12,7 @@ Base: `8c032918725ebae80f54c44df31cf68e8da3a6d3`.
 | W087 | Export API, README runbook, and minor changeset                     | Complete |
 | W088 | Run validation and independent code/security review; fix findings   | Complete |
 | W089 | Commit and hand off the exact head for stacked publication          | Complete |
+| W090 | Add injected PR-completion work-item finalization (FR-013-FR-016)   | Complete |
 
 Engineering phases are approved for this slice. Runtime human decisions,
 provider mutations, publication, merge, and ADR acceptance are not.

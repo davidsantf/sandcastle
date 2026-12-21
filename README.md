@@ -2765,6 +2765,38 @@ canonical terminal checkpoint without redispatching the effect.
 The human merge gate remains outside this API. Live ADO MCP transport is
 deferred to slice 19.
 
+### Work-item finalization after PR completion
+
+`finalizeDevSquadAdoWorkItem()` composes an injected PR completion observation,
+an optional host-verified human decision, and one host-supplied work-item
+update. It never merges, approves, or completes a PR, and never reads human
+text; `getHumanDecision` must return an already verified
+`confirmed`/`pending`/`rejected` status.
+
+```ts
+import { finalizeDevSquadAdoWorkItem } from "@ai-hero/sandcastle";
+
+const result = await finalizeDevSquadAdoWorkItem(
+  {
+    workItemId: 137,
+    pullRequestId: "24",
+    policy: { requireHumanConfirmation: true, requireApproval: true },
+    completionWorkItemUpdate: { state: "Closed" },
+  },
+  { controlPlane: hostFinalizationControlPlane, getHumanDecision },
+);
+```
+
+The work item is updated only when the PR is observed `completed`, required
+approval is observed `approved`, and either the human decision is `confirmed`
+or `requireHumanConfirmation` is `false`.
+
+| Result      | Safe host action                                                                                               |
+| ----------- | -------------------------------------------------------------------------------------------------------------- |
+| `completed` | The single work-item update was applied.                                                                       |
+| `pending`   | Show `pendingHumanAction`; for `work-item-update-uncertain`, inspect the work item before any retry.           |
+| `blocked`   | PR abandoned, approval or human finalization rejected, invalid input, or unobservable status; nothing changed. |
+
 ## Host-side ADO MCP adapter
 
 `createAdoMcpControlPlaneAdapter()` bridges an explicitly injected host MCP
