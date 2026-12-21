@@ -668,6 +668,43 @@ describe("patchGitMountsForWindows", () => {
       },
     );
 
+    it.each([
+      ["POSIX separators", "gitdir: ../main/.git/worktrees/wt"],
+      ["Windows separators", "gitdir: ..\\main\\.git\\worktrees\\wt"],
+    ])(
+      "resolves a relative gitdir with %s against the worktree, not cwd",
+      async (_label, pointer) => {
+        let overlay: string | undefined;
+        try {
+          const parentMount = {
+            hostPath: "C:\\work\\main\\.git",
+            sandboxPath: "C:\\work\\main\\.git",
+          };
+          const result = await Effect.runPromise(
+            patchGitMountsForWindows(
+              [parentMount],
+              "C:\\work\\wt",
+              SANDBOX_REPO_DIR,
+              makeReadFile(pointer),
+              makeStatFile("file"),
+              "win32",
+            ),
+          );
+          overlay = result[1]!.hostPath;
+          expect(result).toEqual([
+            { ...parentMount, sandboxPath: PARENT_GIT_SANDBOX_DIR },
+            { hostPath: overlay, sandboxPath: `${SANDBOX_REPO_DIR}/.git` },
+          ]);
+          expect(await readFile(overlay, "utf-8")).toBe(
+            `gitdir: ${PARENT_GIT_SANDBOX_DIR}/worktrees/wt\n`,
+          );
+        } finally {
+          if (overlay)
+            await rm(dirname(overlay), { recursive: true, force: true });
+        }
+      },
+    );
+
     it("returns mounts unchanged when .git is a directory", async () => {
       const mounts = [
         {
