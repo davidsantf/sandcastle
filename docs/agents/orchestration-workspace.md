@@ -574,8 +574,15 @@ can register an already-created PR from a retained PR-create fence. It reads
 the exact branch pair across all PR states and requires one result, an open PR
 with the expected author, title, body, draft status and commit, the issue
 timeline link, and the same remote branch head. The lookup never pushes or
-creates. Missing or ambiguous evidence, changed authority, and legacy or
-push-only reservations remain blocked; ADO behavior is unchanged.
+creates. A retained GitHub `branch-push` fence written by this version can
+continue without another push only when the remote branch is exactly the
+approved revision and no PR exists in any state for the branch pair; it then
+takes the PR-create fence before a single POST. An absent or different branch,
+any existing PR, or changed authority stays held. A lost lease stops only that
+attempt before any POST; a later run that holds the lease may resume the same
+push-only record. Missing or
+ambiguous PR evidence and legacy unnamed effect reservations remain blocked;
+ADO behavior is unchanged.
 
 PR registration precedes remote checks, so there is no
 finished-before-PR circular gate. Pending/missing/failed checks, final review or

@@ -2754,6 +2754,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "unknown",
     "crash-before-pr",
     "crash-after-pr",
+    "crash-after-push",
     "recovery-authority-changed",
     "recovery-checkpoint-race",
     "recovery-lease-lost",
@@ -2917,6 +2918,20 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           },
         );
       }
+      if (mode === "crash-after-push") {
+        let pushed = false;
+        publisher.create.mockImplementation(
+          async (request, intent, _signal, beforeEffect) => {
+            if (!pushed) {
+              await beforeEffect!("branch-push");
+              pushed = true;
+              throw new Error("Interrupted after the branch push was stored");
+            }
+            await beforeEffect!("pr-create");
+            return f.publisher.create(request, intent);
+          },
+        );
+      }
       const invoke = () =>
         publishReviewedWorkspaceImplementation(f.filename, approval, {
           publisher,
@@ -2951,7 +2966,17 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       } else {
         expect(await invoke()).toMatchObject({ state: "unknown" });
         expect(publisher.reconcile).not.toHaveBeenCalled();
-        if (mode === "unknown" || mode === "crash-before-pr") {
+        if (mode === "crash-after-push") {
+          expect(await invoke()).toMatchObject({
+            state: "registered",
+            pullRequest: 91,
+            finished: false,
+            backendAttested: false,
+          });
+          expect(publisher.create).toHaveBeenCalledTimes(2);
+          expect(publisher.reconcile).not.toHaveBeenCalled();
+          expect(f.publisher.create).toHaveBeenCalledOnce();
+        } else if (mode === "unknown" || mode === "crash-before-pr") {
           expect(await invoke()).toMatchObject({ state: "unknown" });
           expect(publisher.create).toHaveBeenCalledOnce();
           expect(publisher.reconcile).toHaveBeenCalledTimes(

@@ -452,7 +452,8 @@ export function createNativeChangeRequestPublisher(options: {
           throw new Error("Existing remote branch differs; refusing overwrite");
         if (prior === undefined) {
           phase = "branch-push";
-          await beforeEffect();
+          if (github) await beforeEffect("branch-push");
+          else await beforeEffect();
           // An empty lease is create-only: a racing branch must never be overwritten.
           await command(
             "push",
