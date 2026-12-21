@@ -9,6 +9,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { Effect } from "effect";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -16,6 +17,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createWorktree } from "../createWorktree.js";
+import { SANDBOX_REPO_DIR } from "../SandboxFactory.js";
+import { startSandbox } from "../startSandbox.js";
 import { podman, removeStalePodmanWorkers } from "./podman.js";
 
 const enabled = process.env.SANDCASTLE_PODMAN_TESTS === "1";
@@ -90,6 +93,64 @@ afterAll(() => {
 }, 120_000);
 
 describe.skipIf(!enabled)("Podman workers (live)", () => {
+  it.skipIf(process.platform !== "win32")(
+    "rejects a Windows CRLF checkout that Linux Git would report as modified",
+    async () => {
+      const dir = tmp("sc-crlf-");
+      git(dir, "init", "-q", "-b", "main");
+      fs.writeFileSync(path.join(dir, "sample.txt"), "seed\n");
+      git(dir, "-c", "core.autocrlf=false", "add", "sample.txt");
+      git(dir, "commit", "-qm", "seed");
+      fs.unlinkSync(path.join(dir, "sample.txt"));
+      git(dir, "-c", "core.autocrlf=true", "checkout", "--", "sample.txt");
+      expect(fs.readFileSync(path.join(dir, "sample.txt"), "utf8")).toBe(
+        "seed\r\n",
+      );
+      expect(
+        git(dir, "-c", "core.autocrlf=true", "status", "--porcelain"),
+      ).toBe("");
+
+      const provider = podman({
+        imageName: image,
+        selinuxLabel: false,
+        labels: { [scopeKey]: scope },
+      });
+      if (provider.tag !== "bind-mount") {
+        throw new Error("Expected a bind-mount Podman provider");
+      }
+      const rawWorker = await provider.create({
+        worktreePath: dir,
+        hostRepoPath: dir,
+        mounts: [{ hostPath: dir, sandboxPath: SANDBOX_REPO_DIR }],
+        env: {},
+      });
+      try {
+        const status = await rawWorker.exec(
+          `git -c safe.directory=${SANDBOX_REPO_DIR} -c core.autocrlf=false -c core.filemode=false status --porcelain`,
+        );
+        expect(status.exitCode, status.stderr).toBe(0);
+        expect(status.stdout.trimEnd()).toBe(" M sample.txt");
+      } finally {
+        await rawWorker.close();
+      }
+
+      await expect(
+        Effect.runPromise(
+          startSandbox({
+            provider,
+            hostRepoDir: dir,
+            env: {},
+            worktreeOrRepoPath: dir,
+            gitMounts: [],
+            repoDir: SANDBOX_REPO_DIR,
+          }),
+        ),
+      ).rejects.toThrow(/Windows bind-mount Git preflight failed.*sample\.txt/);
+      expect(scopedContainers()).toEqual([]);
+    },
+    120_000,
+  );
+
   it("removes workers orphaned by a SIGKILLed creator and leaves other scopes and live instances alone", async () => {
     const dir = tmp("sc-orphan-");
     const script = path.join(dir, "create-worker.mts");

@@ -1641,6 +1641,13 @@ Sandcastle uses a **branch strategy** configured on the sandbox provider to cont
 
 For bind-mount providers (like Docker), the worktree directory is bind-mounted into the container — the agent writes directly to the host filesystem through the mount, so no sync is needed.
 
+On Windows, bind-mount startup rejects tracked files with LF in Git and CRLF in
+the checkout when no repository Git text/EOL attribute governs them: Linux Git can report
+those files as modified. Sandcastle does not rewrite files or Git configuration.
+Set `git config --local core.autocrlf false` and use a fresh checkout after saving
+local changes, or define the intended line endings in `.gitattributes`. Changing
+the setting alone does not rewrite existing checkout files.
+
 From your point of view, you just configure `branchStrategy: { type: 'branch', branch: 'foo' }` on `run()`, and get a commit on branch `foo` once it's complete. All 100% local.
 
 ## Prompts

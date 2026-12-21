@@ -47,6 +47,72 @@ const commitFile = async (
 
 describe("startSandbox", () => {
   describe("bind-mount provider", () => {
+    it.skipIf(process.platform !== "win32")(
+      "rejects a stale CRLF checkout before creating the provider and accepts explicit EOL attributes",
+      async () => {
+        const dir = await mkdtemp(join(tmpdir(), "sandcastle-crlf-"));
+        try {
+          await initRepo(dir);
+          await execAsync("git config --local core.autocrlf false", {
+            cwd: dir,
+          });
+          await commitFile(dir, "host file.txt", "sample\n", "seed");
+          await rm(join(dir, "host file.txt"));
+          await execAsync(
+            'git -c core.autocrlf=true checkout -- "host file.txt"',
+            {
+              cwd: dir,
+            },
+          );
+          const hostAttributes = join(dir, ".git", "host-attributes");
+          await writeFile(hostAttributes, "*.txt text eol=crlf\n");
+          await execAsync(
+            `git config --local core.attributesFile "${hostAttributes}"`,
+            { cwd: dir },
+          );
+          expect(
+            (await execAsync("git ls-files --eol", { cwd: dir })).stdout,
+          ).toContain("attr/text eol=crlf");
+          let starts = 0;
+          const provider = createBindMountSandboxProvider({
+            name: "test",
+            create: async () => {
+              starts++;
+              return {
+                worktreePath: SANDBOX_REPO_DIR,
+                exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+                copyFileIn: async () => {},
+                copyFileOut: async () => {},
+                close: async () => {},
+              };
+            },
+          });
+          const start = () =>
+            Effect.runPromise(
+              startSandbox({
+                provider,
+                hostRepoDir: dir,
+                worktreeOrRepoPath: dir,
+                gitMounts: [],
+                env: {},
+                repoDir: SANDBOX_REPO_DIR,
+              }),
+            );
+
+          await expect(start()).rejects.toThrow(
+            /Windows bind-mount Git preflight failed.*"host file\.txt".*core\.autocrlf=false/,
+          );
+          expect(starts).toBe(0);
+
+          await writeFile(join(dir, ".gitattributes"), "*.txt text eol=crlf\n");
+          await (await start()).handle.close();
+          expect(starts).toBe(1);
+        } finally {
+          await rm(dir, { recursive: true, force: true });
+        }
+      },
+    );
+
     it("calls provider.create with mounts and env", async () => {
       const createCalls: any[] = [];
       const provider = createBindMountSandboxProvider({
