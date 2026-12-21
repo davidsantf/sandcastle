@@ -2752,6 +2752,11 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "source",
     "concurrent",
     "unknown",
+    "crash-before-pr",
+    "crash-after-pr",
+    "recovery-authority-changed",
+    "recovery-checkpoint-race",
+    "recovery-lease-lost",
     "no-opt-in",
     "head",
   ] as const)(
@@ -2840,6 +2845,12 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       }
       const publisher = {
         ...f.publisher,
+        reconcile:
+          vi.fn<
+            NonNullable<
+              CoworkOrchestrationFactoryOptions["changeRequests"]["reconcile"]
+            >
+          >(),
         create: vi.fn<
           CoworkOrchestrationFactoryOptions["changeRequests"]["create"]
         >((request, intent) => f.publisher.create(request, intent)),
@@ -2861,10 +2872,51 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         );
       }
       if (mode === "unknown")
-        publisher.create.mockResolvedValue({
-          state: "unknown",
-          evidence: "Fixture response lost after possible publication",
-        });
+        publisher.create.mockImplementation(
+          async (_request, _intent, _signal, beforeEffect) => {
+            await beforeEffect!();
+            return {
+              state: "unknown",
+              evidence: "Fixture response lost after possible branch push",
+            };
+          },
+        );
+      if (
+        mode === "crash-before-pr" ||
+        mode === "crash-after-pr" ||
+        mode === "recovery-authority-changed" ||
+        mode === "recovery-checkpoint-race" ||
+        mode === "recovery-lease-lost"
+      ) {
+        publisher.create.mockImplementation(
+          async (request, intent, _signal, beforeEffect) => {
+            await beforeEffect!("pr-create");
+            if (mode === "crash-before-pr")
+              throw new Error(
+                "Interrupted after durable fence but before HTTP commit",
+              );
+            const outcome = await f.publisher.create(request, intent);
+            if (outcome.state !== "completed")
+              throw new Error("Expected fixture PR");
+            publisher.reconcile.mockImplementation(async () => {
+              if (mode === "recovery-authority-changed")
+                updateWorkspaceConfiguration(
+                  f.store,
+                  config.revision,
+                  (current) => ({
+                    ...current,
+                    pollIntervalMs: current.pollIntervalMs + 1,
+                  }),
+                );
+              return outcome.receipt;
+            });
+            return {
+              state: "unknown",
+              evidence: "Interrupted after HTTP commit before receipt",
+            };
+          },
+        );
+      }
       const invoke = () =>
         publishReviewedWorkspaceImplementation(f.filename, approval, {
           publisher,
@@ -2898,9 +2950,108 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         expect(publisher.create).toHaveBeenCalledOnce();
       } else {
         expect(await invoke()).toMatchObject({ state: "unknown" });
-        if (mode === "unknown") {
+        expect(publisher.reconcile).not.toHaveBeenCalled();
+        if (mode === "unknown" || mode === "crash-before-pr") {
           expect(await invoke()).toMatchObject({ state: "unknown" });
           expect(publisher.create).toHaveBeenCalledOnce();
+          expect(publisher.reconcile).toHaveBeenCalledTimes(
+            mode === "crash-before-pr" ? 1 : 0,
+          );
+          expect(f.publisher.create).not.toHaveBeenCalled();
+        } else if (
+          mode === "recovery-authority-changed" ||
+          mode === "recovery-checkpoint-race" ||
+          mode === "recovery-lease-lost"
+        ) {
+          const compare =
+            MultiProjectJournal.prototype.compareAndSwapHostRecord;
+          const spy =
+            mode !== "recovery-authority-changed"
+              ? vi
+                  .spyOn(
+                    MultiProjectJournal.prototype,
+                    "compareAndSwapHostRecord",
+                  )
+                  .mockImplementation(function (
+                    this: MultiProjectJournal,
+                    ...args
+                  ) {
+                    const event = args[5];
+                    if (
+                      event &&
+                      typeof event === "object" &&
+                      "kind" in event &&
+                      event.kind === "change-request-reconciled"
+                    ) {
+                      if (mode === "recovery-lease-lost") this.release(args[1]);
+                      else
+                        updateWorkspaceConfiguration(
+                          f.store,
+                          config.revision,
+                          (current) => ({
+                            ...current,
+                            pollIntervalMs: current.pollIntervalMs + 1,
+                          }),
+                        );
+                    }
+                    return compare.apply(this, args);
+                  })
+              : undefined;
+          try {
+            await expect(invoke()).rejects.toThrow(
+              mode === "recovery-checkpoint-race"
+                ? "workspace ownership guard is stale"
+                : mode === "recovery-lease-lost"
+                  ? /lease/i
+                  : "Reviewed publication authority changed",
+            );
+          } finally {
+            spy?.mockRestore();
+          }
+          const journal = new MultiProjectJournal(f.filename);
+          try {
+            expect(
+              journal.states(lifecycle.runId)[0]?.pullRequest,
+            ).toBeUndefined();
+          } finally {
+            journal.close();
+          }
+          expect(publisher.reconcile).toHaveBeenCalledOnce();
+          expect(publisher.create).toHaveBeenCalledOnce();
+        } else if (mode === "crash-after-pr") {
+          const result = await invoke();
+          expect(result).toMatchObject({
+            state: "registered",
+            pullRequest: 91,
+            finished: false,
+            backendAttested: false,
+          });
+          const journal = new MultiProjectJournal(f.filename);
+          try {
+            if (result.state !== "registered")
+              throw new Error("Expected recovered registration");
+            expect(journal.readHostRecord(result.evidence).value).toMatchObject(
+              {
+                state: "completed",
+                receipt: { pullRequest: 91, revision: approval.revision },
+              },
+            );
+            expect(journal.states(lifecycle.runId)[0]).toMatchObject({
+              status: "needs-input",
+              pullRequest: 91,
+            });
+          } finally {
+            journal.close();
+          }
+          await expect(invoke()).resolves.toMatchObject({
+            state: "registered",
+            pullRequest: 91,
+          });
+          expect(publisher.reconcile).toHaveBeenCalledTimes(2);
+          expect(publisher.create).toHaveBeenCalledOnce();
+          expect(f.publisher.create).toHaveBeenCalledOnce();
+          publisher.reconcile.mockResolvedValue(undefined);
+          await expect(invoke()).resolves.toMatchObject({ state: "unknown" });
         }
       }
       expect(vi.mocked(run).mock.calls.length).toBe(callsBefore);

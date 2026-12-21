@@ -569,7 +569,15 @@ Each native transport effect rechecks exact current approval, validation/review
 binding and source head, then fences the original journal lease/reservation.
 Unknown/reserved outcomes cannot be retried
 automatically, including after restart; completed registration is independently
-reattested. PR registration precedes remote checks, so there is no
+reattested. For GitHub only, rerunning `publish-reviewed` with the same authority
+can register an already-created PR from a retained PR-create fence. It reads
+the exact branch pair across all PR states and requires one result, an open PR
+with the expected author, title, body, draft status and commit, the issue
+timeline link, and the same remote branch head. The lookup never pushes or
+creates. Missing or ambiguous evidence, changed authority, and legacy or
+push-only reservations remain blocked; ADO behavior is unchanged.
+
+PR registration precedes remote checks, so there is no
 finished-before-PR circular gate. Pending/missing/failed checks, final review or
 final policy still prevent completion. Publication does not authorize merge,
 deployment, uploads or broader edits.

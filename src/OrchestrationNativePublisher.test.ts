@@ -132,6 +132,7 @@ function fixture(provider: "github" | "ado" = "github") {
           state: "open",
           merged: false,
           draft: true,
+          title: request.task.title,
           body,
           user: { login: account },
           head: {
@@ -243,6 +244,76 @@ function fixture(provider: "github" | "ado" = "github") {
   };
 }
 describe("real host-owned native publication transports (no network writes)", () => {
+  it.each([
+    "exact",
+    "absent",
+    "ambiguous",
+    "changed-title",
+    "changed-body",
+    "changed-actor",
+    "missing-link",
+    "moved-ref",
+    "unavailable",
+  ] as const)(
+    "reconciles an admitted GitHub PR read-only only on exact evidence: %s",
+    async (mode) => {
+      const f = fixture();
+      f.setHead(mode === "moved-ref" ? "f".repeat(40) : revision);
+      const observed = vi.fn<NativePublisherTransport["http"]>(
+        async (request) => {
+          if (request.url.includes("/pulls?")) {
+            expect(request.url).toContain(
+              "state=all&head=fixture%3Awork%2Fissue-1&base=main",
+            );
+            if (mode === "unavailable") return { status: 503, body: {} };
+            return {
+              status: 200,
+              body:
+                mode === "absent"
+                  ? []
+                  : mode === "ambiguous"
+                    ? [{ number: 42 }, { number: 43 }]
+                    : [{ number: 42 }],
+            };
+          }
+          if (request.url.includes("/pulls/42")) {
+            const pr = structuredClone(f.pr);
+            if (!pr.user) throw new Error("Expected GitHub PR");
+            if (mode === "changed-title") pr.title += " changed";
+            if (mode === "changed-body") pr.body += "\nchanged";
+            if (mode === "changed-actor") pr.user.login = "wrong-account";
+            return { status: 200, body: pr };
+          }
+          if (mode === "missing-link" && request.url.includes("/timeline?"))
+            return { status: 200, body: [] };
+          return f.transport.http(request);
+        },
+      );
+      const reconcile = f.make({ http: observed }).reconcile!;
+      const result = reconcile(f.request, intent, signal());
+      if (mode === "unavailable") {
+        await expect(result).rejects.toThrow(
+          "preserve the reservation, do not replay",
+        );
+      } else {
+        await expect(result).resolves.toEqual(
+          mode === "exact"
+            ? {
+                pullRequest: 42,
+                revision,
+                intent,
+                url: "https://github.com/fixture/api/pull/42",
+              }
+            : undefined,
+        );
+      }
+      expect(
+        observed.mock.calls.every(([request]) => request.method === "GET"),
+      ).toBe(true);
+      expect(f.transport.git).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(["github", "ado"] as const)(
     "publishes %s through Git and provider POST, then independently reads branch/PR/link",
     async (provider) => {
@@ -257,6 +328,7 @@ describe("real host-owned native publication transports (no network writes)", ()
       );
       expect(result.state).toBe("completed");
       expect(f.calls).toEqual(["fence", "push", "fence", "pr"]);
+      if (provider === "ado") expect(publisher.reconcile).toBeUndefined();
       const push = f.transport.git.mock.calls.find(([c]) =>
         c.args.includes("push"),
       )![0];
@@ -515,23 +587,38 @@ describe("real host-owned native publication transports (no network writes)", ()
       false,
     );
   });
-  it("does not retry a timed-out/ambiguous PR POST or expose credential errors", async () => {
-    const f = fixture();
-    const read = f.transport.http.getMockImplementation()!;
-    f.transport.http.mockImplementation(async (r) => {
-      if (r.method === "POST") throw new Error("fixture-token lost response");
-      return read(r);
-    });
-    const result = await f.make().create(f.request, intent, signal(), f.fence);
-    expect(result).toMatchObject({
-      state: "unknown",
-      evidence: expect.stringContaining("pr-create"),
-    });
-    expect(JSON.stringify(result)).not.toContain("fixture-token");
-    expect(
-      f.transport.http.mock.calls.filter(([r]) => r.method === "POST"),
-    ).toHaveLength(1);
-  });
+  it.each([false, true])(
+    "never retries a lost PR POST response (provider committed=%s)",
+    async (committed) => {
+      const f = fixture();
+      const read = f.transport.http.getMockImplementation()!;
+      let stored = false;
+      f.transport.http.mockImplementation(async (r) => {
+        if (r.method === "POST") {
+          expect(f.fence).toHaveBeenLastCalledWith("pr-create");
+          stored = committed;
+          throw new Error("fixture-token lost response");
+        }
+        if (stored && r.url.includes("/pulls?"))
+          return { status: 200, body: [{ number: 42 }] };
+        return read(r);
+      });
+      const result = await f
+        .make()
+        .create(f.request, intent, signal(), f.fence);
+      expect(result).toMatchObject({
+        state: "unknown",
+        evidence: expect.stringContaining("pr-create"),
+      });
+      expect(JSON.stringify(result)).not.toContain("fixture-token");
+      const recovered = await f.make().reconcile!(f.request, intent, signal());
+      expect(recovered?.pullRequest).toBe(committed ? 42 : undefined);
+      expect(f.calls.filter((effect) => effect === "push")).toHaveLength(1);
+      expect(
+        f.transport.http.mock.calls.filter(([r]) => r.method === "POST"),
+      ).toHaveLength(1);
+    },
+  );
   it.each(["head", "account", "target", "draft", "link"] as const)(
     "does not attest mismatched %s",
     async (kind) => {

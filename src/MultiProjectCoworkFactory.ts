@@ -123,7 +123,7 @@ export interface CoworkOrchestrationFactoryOptions {
       request: OrchestrationWorkerRequest,
       intent: string,
       signal: AbortSignal,
-      beforeEffect?: () => Promise<void>,
+      beforeEffect?: (effect?: "pr-create") => Promise<void>,
     ): Promise<
       | { state: "completed"; receipt: CoworkChangeRequestReceipt }
       | { state: "unknown" | "failed"; evidence?: string }
@@ -133,6 +133,12 @@ export interface CoworkOrchestrationFactoryOptions {
       receipt: CoworkChangeRequestReceipt,
       signal: AbortSignal,
     ): Promise<boolean>;
+    /** Read-only, fully attested recovery of an already-created PR. Never dispatch effects. */
+    reconcile?(
+      request: OrchestrationWorkerRequest,
+      intent: string,
+      signal: AbortSignal,
+    ): Promise<CoworkChangeRequestReceipt | undefined>;
   };
   /** Configure executed measured gates here; a missing capability fails closed for generated work. */
   readonly validateTask?: (
@@ -170,6 +176,7 @@ export interface CoworkOrchestrationFactoryOptions {
 const registrationSchema = z.strictObject({
   intent: z.string().regex(/^[a-f0-9]{64}$/),
   state: z.enum(["reserved", "completed", "unknown", "blocked"]),
+  prCreateAuthorized: z.literal(true).optional(),
   receipt: z
     .strictObject({
       pullRequest: z.number().int().positive(),
@@ -213,6 +220,15 @@ export function createOrchestrationChangeRequestRegistrar(
     });
     const key = `change-request:${coworkDigest({ runId, task: taskKey(task), source: task.sourceItem })}`;
     const prior = journal.readHostRecord(key);
+    const completion = (receipt: CoworkChangeRequestReceipt) => ({
+      intent,
+      state: "completed" as const,
+      receipt,
+    });
+    const validReceipt = (receipt: CoworkChangeRequestReceipt) =>
+      receipt.intent === intent &&
+      receipt.revision === request.revision &&
+      registrationSchema.safeParse(completion(receipt)).success;
     if (prior.value !== null) {
       const record = registrationSchema.parse(prior.value);
       if (record.intent !== intent)
@@ -225,10 +241,44 @@ export function createOrchestrationChangeRequestRegistrar(
         record.state === "completed" &&
         record.receipt &&
         !signal.aborted &&
-        (await publisher.attest(request, record.receipt, signal)) &&
+        (record.prCreateAuthorized
+          ? !!publisher.reconcile &&
+            digest(
+              (await publisher.reconcile(request, intent, signal)) ?? null,
+            ) === digest(record.receipt)
+          : await publisher.attest(request, record.receipt, signal)) &&
         !signal.aborted
       )
         return { state: "registered", ...record.receipt, evidence: key };
+      if (
+        (record.state === "reserved" || record.state === "unknown") &&
+        record.prCreateAuthorized &&
+        publisher.reconcile &&
+        !signal.aborted
+      ) {
+        const receipt = await publisher.reconcile(request, intent, signal);
+        if (!receipt || !validReceipt(receipt) || signal.aborted)
+          return {
+            state: "unknown",
+            evidence:
+              "Retained PR creation has no exact remote receipt; do not replay",
+          };
+        if (
+          !journal.compareAndSwapHostRecord(
+            runId,
+            lease,
+            key,
+            prior.version,
+            { ...completion(receipt), prCreateAuthorized: true },
+            { kind: "change-request-reconciled" },
+          )
+        )
+          return {
+            state: "unknown",
+            evidence: "Change request reconciliation checkpoint failed",
+          };
+        return { state: "registered", ...receipt, evidence: key };
+      }
       return {
         state: record.state === "blocked" ? "blocked" : "unknown",
         evidence: "Retained registration cannot be redispatched",
@@ -280,22 +330,42 @@ export function createOrchestrationChangeRequestRegistrar(
       };
     let outcome: Awaited<ReturnType<typeof publisher.create>>;
     let publicationVersion = 2;
+    let prCreateAuthorized = false;
+    const unsettled = (
+      state: "reserved" | "unknown",
+      authorized = prCreateAuthorized,
+    ) => ({
+      intent,
+      state,
+      ...(authorized ? { prCreateAuthorized: true } : {}),
+    });
     try {
-      outcome = await publisher.create(request, intent, signal, async () => {
-        signal.throwIfAborted();
-        if (
-          !journal.compareAndSwapHostRecord(
-            runId,
-            lease,
-            key,
-            publicationVersion,
-            { intent, state: "reserved" },
-            { kind: "change-request-effect-authorized" },
+      outcome = await publisher.create(
+        request,
+        intent,
+        signal,
+        async (effect) => {
+          signal.throwIfAborted();
+          const prCreate = effect === "pr-create" && !!publisher.reconcile;
+          if (
+            !journal.compareAndSwapHostRecord(
+              runId,
+              lease,
+              key,
+              publicationVersion,
+              unsettled("reserved", prCreateAuthorized || prCreate),
+              {
+                kind: prCreate
+                  ? "change-request-pr-create-authorized"
+                  : "change-request-effect-authorized",
+              },
+            )
           )
-        )
-          throw new Error("Change request effect reservation lost");
-        publicationVersion++;
-      });
+            throw new Error("Change request effect reservation lost");
+          prCreateAuthorized ||= prCreate;
+          publicationVersion++;
+        },
+      );
     } catch {
       return {
         state: "unknown",
@@ -305,13 +375,7 @@ export function createOrchestrationChangeRequestRegistrar(
     if (
       outcome.state !== "completed" ||
       signal.aborted ||
-      outcome.receipt.intent !== intent ||
-      outcome.receipt.revision !== request.revision ||
-      !registrationSchema.safeParse({
-        intent,
-        state: "completed",
-        receipt: outcome.receipt,
-      }).success ||
+      !validReceipt(outcome.receipt) ||
       !(await publisher.attest(request, outcome.receipt, signal))
     ) {
       journal.compareAndSwapHostRecord(
@@ -319,7 +383,7 @@ export function createOrchestrationChangeRequestRegistrar(
         lease,
         key,
         publicationVersion,
-        { intent, state: "unknown" },
+        unsettled("unknown"),
         { kind: "change-request-unknown" },
       );
       return {
@@ -336,7 +400,7 @@ export function createOrchestrationChangeRequestRegistrar(
         lease,
         key,
         publicationVersion,
-        { intent, state: "completed", receipt: outcome.receipt },
+        completion(outcome.receipt),
         { kind: "change-request-completed" },
       )
     )
