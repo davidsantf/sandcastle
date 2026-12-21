@@ -481,9 +481,18 @@ export async function publishReviewedWorkspaceImplementation(
       finished: false,
     };
   } finally {
-    publicationJournal?.close();
-    if (lease) journal.release(lease);
-    journal.close();
-    store.close();
+    try {
+      publicationJournal?.close();
+    } finally {
+      try {
+        if (lease) journal.release(lease);
+      } finally {
+        try {
+          journal.close();
+        } finally {
+          store.close();
+        }
+      }
+    }
   }
 }
