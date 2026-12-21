@@ -33,7 +33,10 @@ import {
   podman,
   defaultImageName,
   podmanWorkerInstanceId,
+  podmanWorkerCleanupFromEnv,
+  podmanWorkspaceWorkerScope,
   removeStalePodmanWorkers,
+  startPodmanWorkerCleanup,
 } from "./podman.js";
 import type { BindMountSandboxHandle } from "../SandboxProvider.js";
 
@@ -1293,6 +1296,171 @@ describe("podman() worker labels and stale cleanup", () => {
       removeStalePodmanWorkers({ scope: { ws: "1" } }),
     ).resolves.toEqual([]);
     expect(mockExecFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not run podman rm once the signal is aborted and passes the signal to podman", async () => {
+    const controller = new AbortController();
+    mockExecFile.mockImplementation((_c, _a, ...rest: any[]) => {
+      controller.abort();
+      rest[rest.length - 1](
+        null,
+        JSON.stringify([
+          {
+            Id: "stale",
+            Labels: {
+              "io.sandcastle.managed": "true",
+              "io.sandcastle.instance": "dead",
+              ws: "1",
+            },
+          },
+        ]),
+        "",
+      );
+      return undefined as any;
+    });
+    await expect(
+      removeStalePodmanWorkers({
+        scope: { ws: "1" },
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow();
+    expect(mockExecFile).toHaveBeenCalledTimes(1);
+    expect(mockExecFile.mock.calls[0]![2]).toMatchObject({
+      signal: controller.signal,
+      timeout: 120_000,
+    });
+  });
+});
+
+describe("scheduled stale-worker cleanup", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("runs at start and on each interval, skips while not owner, survives failures and stops cleanly", async () => {
+    vi.useFakeTimers();
+    let owner = true;
+    const removed: string[][] = [];
+    const errors: unknown[] = [];
+    const remove = vi
+      .fn()
+      .mockResolvedValueOnce(["orphan-1"])
+      .mockRejectedValueOnce(new Error("podman unavailable"))
+      .mockResolvedValue([]);
+    const handle = startPodmanWorkerCleanup({
+      scope: podmanWorkspaceWorkerScope("ws-a", "journal-1"),
+      intervalMs: 1_000,
+      isOwner: () => owner,
+      onRemoved: (names) => removed.push(names),
+      onError: (error) => errors.push(error),
+      remove,
+    });
+    await handle.firstRun;
+    expect(remove).toHaveBeenCalledWith({
+      scope: {
+        "sandcastle.workspace": "ws-a",
+        "sandcastle.journal": "journal-1",
+      },
+      signal: expect.any(AbortSignal),
+    });
+    expect(removed).toEqual([["orphan-1"]]);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(remove).toHaveBeenCalledTimes(2);
+    expect(errors).toHaveLength(1);
+
+    owner = false;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(remove).toHaveBeenCalledTimes(2);
+
+    owner = true;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(remove).toHaveBeenCalledTimes(3);
+
+    await handle.stop();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(remove).toHaveBeenCalledTimes(3);
+  });
+
+  it("never overlaps runs and aborts an in-flight run on stop without reporting it", async () => {
+    vi.useFakeTimers();
+    let active = 0;
+    let maxActive = 0;
+    let signal: AbortSignal | undefined;
+    const errors: unknown[] = [];
+    const remove = vi.fn(
+      async (options: { signal?: AbortSignal }): Promise<string[]> => {
+        active++;
+        maxActive = Math.max(maxActive, active);
+        signal = options.signal;
+        try {
+          await new Promise<void>((_, reject) =>
+            options.signal?.addEventListener("abort", () =>
+              reject(new Error("killed")),
+            ),
+          );
+          return [];
+        } finally {
+          active--;
+        }
+      },
+    );
+    const handle = startPodmanWorkerCleanup({
+      scope: { ws: "1" },
+      intervalMs: 10,
+      onError: (error) => errors.push(error),
+      remove,
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(signal?.aborted).toBe(false);
+    await handle.stop();
+    expect(signal?.aborted).toBe(true);
+    expect(active).toBe(0);
+    expect(maxActive).toBe(1);
+    expect(errors).toEqual([]);
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects an empty scope, reserved keys and invalid intervals", () => {
+    expect(() =>
+      startPodmanWorkerCleanup({ scope: {}, intervalMs: 1_000 }),
+    ).toThrow("non-empty scope");
+    expect(() =>
+      startPodmanWorkerCleanup({
+        scope: { "io.sandcastle.instance": "x" },
+        intervalMs: 1_000,
+      }),
+    ).toThrow("reserved");
+    expect(() =>
+      startPodmanWorkerCleanup({ scope: { ws: "1" }, intervalMs: 0 }),
+    ).toThrow("positive integer");
+  });
+
+  it("reads opt-in settings from the environment and fails closed on bad values", () => {
+    expect(podmanWorkerCleanupFromEnv({})).toBeUndefined();
+    expect(
+      podmanWorkerCleanupFromEnv({ SANDCASTLE_PODMAN_WORKER_CLEANUP: "0" }),
+    ).toBeUndefined();
+    expect(
+      podmanWorkerCleanupFromEnv({ SANDCASTLE_PODMAN_WORKER_CLEANUP: "1" }),
+    ).toEqual({ intervalMs: 300_000 });
+    expect(
+      podmanWorkerCleanupFromEnv({
+        SANDCASTLE_PODMAN_WORKER_CLEANUP: "1",
+        SANDCASTLE_PODMAN_WORKER_CLEANUP_INTERVAL_MS: "60000",
+      }),
+    ).toEqual({ intervalMs: 60_000 });
+    expect(() =>
+      podmanWorkerCleanupFromEnv({ SANDCASTLE_PODMAN_WORKER_CLEANUP: "yes" }),
+    ).toThrow("must be 0 or 1");
+    for (const bad of ["9999", "86400001", "1e5", "-1", "abc"])
+      expect(() =>
+        podmanWorkerCleanupFromEnv({
+          SANDCASTLE_PODMAN_WORKER_CLEANUP: "1",
+          SANDCASTLE_PODMAN_WORKER_CLEANUP_INTERVAL_MS: bad,
+        }),
+      ).toThrow("10000 to 86400000");
   });
 });
 

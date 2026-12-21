@@ -73,7 +73,7 @@ afterAll(() => {
   for (const c of created.containers) podman(["rm", "-f", "-v", c]);
   for (const v of created.volumes) podman(["volume", "rm", "-f", v]);
   for (const d of created.dirs) fs.rmSync(d, { recursive: true, force: true });
-});
+}, 120_000);
 
 describe.skipIf(!enabled)(
   "Podman coordinator reference deployment (live)",

@@ -2,6 +2,7 @@ import { Command, Options } from "@effect/cli";
 import { Effect, Option } from "effect";
 import path from "node:path";
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import {
   OrchestrationWorkspaceStore,
   readWorkspaceConfiguration,
@@ -26,6 +27,12 @@ import {
 } from "./OrchestrationOperations.js";
 import { workspaceFocusSchema } from "./OrchestrationWorkspaceContract.js";
 import type { WorkspaceNativeTickContext } from "./OrchestrationNativeDispatch.js";
+import {
+  podmanWorkerCleanupFromEnv,
+  podmanWorkspaceWorkerScope,
+  startPodmanWorkerCleanup,
+  type PodmanWorkerCleanupHandle,
+} from "./sandboxes/podman.js";
 
 type WorkspaceTick = (context: WorkspaceNativeTickContext) => Promise<unknown>;
 const database = Options.text("database");
@@ -34,6 +41,37 @@ const controlDirectory = Options.text("control-directory").pipe(
 );
 export const workspacePassKey = (id: string) =>
   `workspace-pass/${orchestrationServiceDigest(id)}`;
+/** Durable random identity that scopes this journal's Podman workers. */
+export function podmanWorkerJournalId(
+  store: OrchestrationWorkspaceStore,
+  workspaceId: string,
+): string {
+  const key = `podman-worker-scope/${orchestrationServiceDigest(workspaceId)}`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const record = store.read(key);
+    const value = record.value as { journalId?: unknown } | null;
+    if (value !== null) {
+      if (
+        typeof value !== "object" ||
+        typeof value.journalId !== "string" ||
+        !/^[0-9a-f-]{36}$/.test(value.journalId)
+      )
+        throw new Error("invalid-podman-worker-scope: inspect journal");
+      return value.journalId;
+    }
+    const journalId = randomUUID();
+    if (
+      store.compareAndSwap(
+        key,
+        record.version,
+        { journalId },
+        { kind: "podman-worker-scope-created", at: new Date().toISOString() },
+      )
+    )
+      return journalId;
+  }
+  throw new Error("podman-worker-scope-conflict");
+}
 const controlOptions = (
   filename: string,
   configuration: WorkspaceConfiguration,
@@ -135,6 +173,7 @@ export function createWorkspaceServiceCommands(tick: WorkspaceTick) {
             configuration,
             args.controlDirectory,
           );
+          const cleanupSettings = podmanWorkerCleanupFromEnv();
           if (
             restart &&
             readLocalOrchestrationOwnerState(store, configuration.id) ===
@@ -152,6 +191,7 @@ export function createWorkspaceServiceCommands(tick: WorkspaceTick) {
             | Awaited<ReturnType<typeof startLocalOrchestrationControlChannel>>
             | undefined;
           let lastNotification: string | undefined;
+          let cleanup: PodmanWorkerCleanupHandle | undefined;
           try {
             service = await startLocalOrchestrationService({
               configuration,
@@ -177,20 +217,61 @@ export function createWorkspaceServiceCommands(tick: WorkspaceTick) {
               },
               signal: controller.signal,
               reloadConfiguration: () => readWorkspaceConfiguration(store),
+              beforeRelease: async () => {
+                await cleanup?.stop();
+              },
             });
             if (service.status().state !== "blocked") {
               channel = await startLocalOrchestrationControlChannel(
                 service,
                 control,
               );
-              if (service.status().state !== "blocked")
-                console.log(
-                  JSON.stringify({
-                    event: "service-ready",
-                    workspaceId: configuration.id,
-                    status: service.status(),
-                  }),
-                );
+              if (service.status().state !== "blocked") {
+                if (cleanupSettings) {
+                  const owned = service;
+                  cleanup = startPodmanWorkerCleanup({
+                    scope: podmanWorkspaceWorkerScope(
+                      configuration.id,
+                      podmanWorkerJournalId(store, configuration.id),
+                    ),
+                    intervalMs: cleanupSettings.intervalMs,
+                    isOwner: () =>
+                      ["idle", "running", "paused"].includes(
+                        owned.status().state,
+                      ),
+                    onRemoved: (removed) =>
+                      console.log(
+                        JSON.stringify({
+                          event: "podman-worker-cleanup",
+                          workspaceId: configuration.id,
+                          removed,
+                        }),
+                      ),
+                    onError: (error) =>
+                      console.error(
+                        JSON.stringify({
+                          event: "podman-worker-cleanup-failed",
+                          workspaceId: configuration.id,
+                          error:
+                            error instanceof Error
+                              ? error.message
+                              : String(error),
+                        }),
+                      ),
+                  });
+                  await Promise.race([cleanup.firstRun, service.done]);
+                }
+                if (
+                  ["idle", "running", "paused"].includes(service.status().state)
+                )
+                  console.log(
+                    JSON.stringify({
+                      event: "service-ready",
+                      workspaceId: configuration.id,
+                      status: service.status(),
+                    }),
+                  );
+              }
             }
             await service.done;
             const status = service.status();
@@ -203,6 +284,7 @@ export function createWorkspaceServiceCommands(tick: WorkspaceTick) {
           } finally {
             process.removeListener("SIGINT", cancel);
             process.removeListener("SIGTERM", cancel);
+            await cleanup?.stop();
             await service?.stop();
             await channel?.close();
           }

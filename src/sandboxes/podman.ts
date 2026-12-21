@@ -560,8 +560,13 @@ const validatedWorkerLabels = (
  * workers in that scope. Containers without `io.sandcastle.managed=true`, or
  * outside the scope, are never touched. Returns the removed container names.
  */
+// Bounds a wedged Podman so cleanup cannot hold coordinator start or stop.
+const CLEANUP_COMMAND_TIMEOUT_MS = 120_000;
+
 export const removeStalePodmanWorkers = async (options: {
   readonly scope: Readonly<Record<string, string>>;
+  /** Kills in-flight podman calls; an aborted run rejects without removing more. */
+  readonly signal?: AbortSignal;
 }): Promise<string[]> => {
   const scope = validatedWorkerLabels(options.scope);
   if (Object.keys(scope).length === 0)
@@ -573,6 +578,7 @@ export const removeStalePodmanWorkers = async (options: {
     execFile(
       "podman",
       ["ps", "-a", ...filters, "--format", "json"],
+      { timeout: CLEANUP_COMMAND_TIMEOUT_MS, signal: options.signal },
       (error, out) =>
         error
           ? reject(new Error(`podman ps failed: ${error.message}`))
@@ -591,10 +597,12 @@ export const removeStalePodmanWorkers = async (options: {
       c.Labels?.[INSTANCE_LABEL] !== PROCESS_INSTANCE,
   );
   if (stale.length === 0) return [];
+  options.signal?.throwIfAborted();
   await new Promise<void>((resolve, reject) => {
     execFile(
       "podman",
       ["rm", "-f", "-v", ...stale.map((c) => c.Id)],
+      { timeout: CLEANUP_COMMAND_TIMEOUT_MS, signal: options.signal },
       (error) =>
         error
           ? reject(new Error(`podman rm failed: ${error.message}`))
@@ -602,6 +610,116 @@ export const removeStalePodmanWorkers = async (options: {
     );
   });
   return stale.map((c) => c.Names?.[0] ?? c.Id);
+};
+
+/**
+ * Worker label scope that ties Podman workers to one orchestration journal.
+ * Workspace ids are not unique per host (the default is `local`), so the scope
+ * also carries a durable per-journal identity.
+ */
+export const podmanWorkspaceWorkerScope = (
+  workspaceId: string,
+  journalId: string,
+): Record<string, string> => {
+  if (!workspaceId || !journalId)
+    throw new Error("workspaceId and journalId are required");
+  return {
+    "sandcastle.workspace": workspaceId,
+    "sandcastle.journal": journalId,
+  };
+};
+
+export interface PodmanWorkerCleanupHandle {
+  /** Settles after the immediate start-up run (success or reported failure). */
+  readonly firstRun: Promise<void>;
+  /** Cancels the schedule and waits for any in-flight run. */
+  stop(): Promise<void>;
+}
+
+/**
+ * Run {@link removeStalePodmanWorkers} immediately and then every
+ * `intervalMs`, one run at a time, until stopped. Runs are skipped whenever
+ * `isOwner()` returns false, so start it only after acquiring exclusive
+ * ownership of the scope and stop it before releasing that ownership.
+ * `stop()` kills an in-flight run instead of waiting for Podman, so it settles
+ * promptly. Failures are passed to `onError` and never stop the schedule.
+ */
+export const startPodmanWorkerCleanup = (options: {
+  readonly scope: Readonly<Record<string, string>>;
+  readonly intervalMs: number;
+  readonly isOwner?: () => boolean;
+  readonly onRemoved?: (names: string[]) => void;
+  readonly onError?: (error: unknown) => void;
+  readonly remove?: typeof removeStalePodmanWorkers;
+}): PodmanWorkerCleanupHandle => {
+  if (!Number.isInteger(options.intervalMs) || options.intervalMs < 1)
+    throw new Error("intervalMs must be a positive integer");
+  const scope = validatedWorkerLabels(options.scope);
+  if (Object.keys(scope).length === 0)
+    throw new Error("startPodmanWorkerCleanup requires a non-empty scope");
+  const remove = options.remove ?? removeStalePodmanWorkers;
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let inFlight: Promise<void> = Promise.resolve();
+  const abort = new AbortController();
+  const runOnce = async () => {
+    if (stopped || (options.isOwner && !options.isOwner())) return;
+    try {
+      const removed = await remove({ scope, signal: abort.signal });
+      if (removed.length > 0) options.onRemoved?.(removed);
+    } catch (error) {
+      if (!stopped) options.onError?.(error);
+    }
+  };
+  const schedule = () => {
+    if (stopped) return;
+    timer = setTimeout(() => {
+      inFlight = runOnce().finally(schedule);
+    }, options.intervalMs);
+    timer.unref?.();
+  };
+  const firstRun = runOnce().finally(schedule);
+  inFlight = firstRun;
+  return {
+    firstRun,
+    async stop() {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      abort.abort();
+      await inFlight;
+    },
+  };
+};
+
+const DEFAULT_CLEANUP_INTERVAL_MS = 300_000;
+
+/**
+ * Read the opt-in coordinator cleanup settings. Returns `undefined` unless
+ * `SANDCASTLE_PODMAN_WORKER_CLEANUP=1`; `SANDCASTLE_PODMAN_WORKER_CLEANUP_INTERVAL_MS`
+ * (10 s to 24 h, default 5 min) sets the schedule. Invalid values throw.
+ */
+export const podmanWorkerCleanupFromEnv = (
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): { intervalMs: number } | undefined => {
+  const enabled = env.SANDCASTLE_PODMAN_WORKER_CLEANUP;
+  if (enabled === undefined || enabled === "" || enabled === "0")
+    return undefined;
+  if (enabled !== "1")
+    throw new Error("SANDCASTLE_PODMAN_WORKER_CLEANUP must be 0 or 1");
+  const raw = env.SANDCASTLE_PODMAN_WORKER_CLEANUP_INTERVAL_MS;
+  if (raw === undefined || raw === "")
+    return { intervalMs: DEFAULT_CLEANUP_INTERVAL_MS };
+  const intervalMs = Number(raw);
+  if (
+    !/^\d+$/.test(raw) ||
+    !Number.isSafeInteger(intervalMs) ||
+    intervalMs < 10_000 ||
+    intervalMs > 86_400_000
+  )
+    throw new Error(
+      "SANDCASTLE_PODMAN_WORKER_CLEANUP_INTERVAL_MS must be an integer from 10000 to 86400000",
+    );
+  return { intervalMs };
 };
 
 /**
