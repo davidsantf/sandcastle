@@ -9,6 +9,8 @@ import { startLocalOrchestrationControlChannel } from "./LocalOrchestrationServi
 const [filename, directory, marker, mode] = process.argv.slice(2);
 if (!filename || !directory || !marker)
   throw new Error("local-service-child-requires-fixture-paths");
+if (mode?.startsWith("pid-1"))
+  Object.defineProperty(process, "pid", { value: 1 });
 const store = new OrchestrationWorkspaceStore(filename);
 const configuration = readWorkspaceConfiguration(store);
 const handle = await startLocalOrchestrationService({
@@ -26,7 +28,8 @@ const handle = await startLocalOrchestrationService({
       async () => {
         appendFileSync(marker, "effect\n");
         process.stdout.write("effect-started\n");
-        if (mode === "crash") await new Promise<void>(() => undefined);
+        if (mode === "crash" || mode === "pid-1-crash")
+          await new Promise<void>(() => undefined);
         return "fixture-receipt";
       },
     );
