@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { runDevSquadAdoCommentFeedback } from "./DevSquadAdoCommentFeedback.js";
 import { makeCommentFeedbackFixture } from "./DevSquadAdoCommentFeedbackTestSupport.js";
 
@@ -13,7 +13,149 @@ async function fixture(kind: "prepare" | "implement" = "prepare") {
   return value;
 }
 
+async function routedFixture() {
+  const value = await makeCommentFeedbackFixture("prepare", {
+    sourceSuccessPhase: "review",
+    sourceFailurePhase: "review",
+  });
+  clean.push(value.dispose);
+  return value;
+}
+
 describe("DevSquad ADO comment feedback routing", () => {
+  it("uses the default router for PR comments and updates routed success phase", async () => {
+    const f = await routedFixture();
+    f.normalizeFeedback.mockImplementationOnce(
+      async (normalizationRequest) => ({
+        kind: "normalized",
+        request: normalizationRequest,
+        content: "/devsquad plan",
+        normalizerId: "host-normalizer",
+        immutableEvidenceId: "normalized-feedback-evidence",
+      }),
+    );
+    const request = {
+      ...f.request,
+      evidence: [
+        {
+          ...f.evidence[0]!,
+          containerId: "pr-42",
+          body: "/devsquad plan",
+        },
+      ],
+      selection: { ...f.request.selection },
+    };
+    const result = await runDevSquadAdoCommentFeedback(request, f.dependencies);
+    expect(result).toMatchObject({
+      state: "delegated",
+      reason: "delegated",
+      phase: { state: "completed", reason: "recorded" },
+    });
+    expect(f.authorizeRoute).toHaveBeenCalledOnce();
+    expect(
+      f.authorizeRoute.mock.calls[0]![0].selectedPhase.success,
+    ).toMatchObject({ phase: "plan", status: "ready" });
+  });
+
+  it("uses the default router for work-item comments", async () => {
+    const f = await routedFixture();
+    f.normalizeFeedback.mockImplementationOnce(
+      async (normalizationRequest) => ({
+        kind: "normalized",
+        request: normalizationRequest,
+        content: "/devsquad review",
+        normalizerId: "host-normalizer",
+        immutableEvidenceId: "normalized-feedback-evidence",
+      }),
+    );
+    const request = {
+      ...f.request,
+      evidence: [
+        {
+          ...f.evidence[0]!,
+          containerId: "work-item-137",
+          body: "/devsquad review",
+        },
+      ],
+      selection: { ...f.request.selection },
+    };
+    const result = await runDevSquadAdoCommentFeedback(request, f.dependencies);
+    expect(result.phase).toMatchObject({ state: "completed" });
+    expect(
+      f.authorizeRoute.mock.calls[0]![0].selectedPhase.success,
+    ).toMatchObject({ phase: "review", status: "ready" });
+  });
+
+  it("routes mixed-intent feedback to clarification instead of guessing", async () => {
+    const f = await routedFixture();
+    f.normalizeFeedback.mockImplementationOnce(
+      async (normalizationRequest) => ({
+        kind: "normalized",
+        request: normalizationRequest,
+        content:
+          "Please move this back to plan for rework before final review.",
+        normalizerId: "host-normalizer",
+        immutableEvidenceId: "normalized-feedback-evidence",
+      }),
+    );
+    const request = {
+      ...f.request,
+      evidence: [
+        {
+          ...f.evidence[0]!,
+          body: "Please move this back to plan for rework before final review.",
+        },
+      ],
+      selection: { ...f.request.selection },
+    };
+    expect(
+      await runDevSquadAdoCommentFeedback(request, f.dependencies),
+    ).toMatchObject({
+      state: "blocked",
+      reason: "clarification-required",
+      phase: null,
+    });
+    expect(f.authorizeRoute).not.toHaveBeenCalled();
+  });
+
+  it("supports host route-selector override injection", async () => {
+    const f = await routedFixture();
+    const selectRoute = vi.fn(async () => ({
+      state: "routed" as const,
+      reason: "routed" as const,
+      route: {
+        phase: "finalize" as const,
+        mode: "freeform" as const,
+        authority: "phase-only" as const,
+        context: {
+          kind: "work-item" as const,
+          provider: "github" as const,
+          organization: "host",
+          project: "sandcastle",
+          workItemId: "137",
+          sourceId: "host-source",
+          branch: null,
+          sessionId: null,
+          pullRequestNumber: null,
+        },
+      },
+    }));
+    const request = {
+      ...f.request,
+      evidence: [{ ...f.evidence[0]!, body: "no-command-here" }],
+      selection: { ...f.request.selection },
+    };
+    const result = await runDevSquadAdoCommentFeedback(request, {
+      ...f.dependencies,
+      selectRoute,
+    });
+    expect(result.phase).toMatchObject({ state: "completed" });
+    expect(selectRoute).toHaveBeenCalledOnce();
+    expect(
+      f.authorizeRoute.mock.calls[0]![0].selectedPhase.success,
+    ).toMatchObject({ phase: "finalize", status: "ready" });
+  });
+
   it("binds comment provenance and delegates preparation to slice 16", async () => {
     const f = await fixture();
     const result = await runDevSquadAdoCommentFeedback(

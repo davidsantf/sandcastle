@@ -19,6 +19,11 @@ import {
   phaseCopy,
   phaseText,
 } from "./DevSquadAdoPhaseProtocol.js";
+import {
+  routeDevSquadAdoFeedbackPhase,
+  type DevSquadAdoFeedbackRouteInput,
+  type DevSquadAdoRoutePhase,
+} from "./DevSquadAdoFeedbackRouting.js";
 import type {
   DevSquadAdoCommentFeedbackDependencies,
   DevSquadAdoCommentFeedbackRecoveryDependencies,
@@ -89,6 +94,75 @@ function linkSignals(...signals: Array<AbortSignal | undefined>) {
   };
 }
 
+function pullRequestNumber(value: string): number | null {
+  const match = /(?:^|[\s:_-])pr[-\s:_#]*(\d+)(?:$|[\s:_-])/i.exec(value);
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+function defaultRouteContext(
+  input: ReturnType<typeof commentFeedbackInput>,
+): DevSquadAdoFeedbackRouteInput["context"] {
+  const firstEvidence = input.normalization.evidence[0];
+  const provider =
+    firstEvidence && /ado|azure/i.test(firstEvidence.provider)
+      ? "azure-devops"
+      : "github";
+  const sourceId = `feedback:${input.source.input.occurrence}`;
+  const branch =
+    input.source.input.phase.kind === "implement"
+      ? input.source.input.phase.execution.branch.sourceBranch
+      : null;
+  const targetBranch =
+    input.source.input.phase.kind === "implement"
+      ? input.source.input.phase.execution.branch.targetBranch
+      : "main";
+  const repository =
+    input.source.input.phase.kind === "implement"
+      ? input.source.input.phase.execution.repo.hostRepoPath
+      : "host-repository";
+  const prNumber =
+    firstEvidence === undefined
+      ? null
+      : pullRequestNumber(firstEvidence.containerId);
+  if (prNumber !== null)
+    return {
+      kind: "pull-request",
+      provider,
+      repository,
+      pullRequestNumber: prNumber,
+      sourceBranch: branch ?? "host-branch",
+      targetBranch,
+      sessionId: null,
+      sourceId,
+      workItemId: input.workItemId,
+    };
+  return {
+    kind: "work-item",
+    provider,
+    organization: "host",
+    project: "sandcastle",
+    workItemId: input.workItemId,
+    sourceId,
+    branch,
+    sessionId: null,
+    pullRequestNumber: null,
+  };
+}
+
+function isRoutePhase(value: string): value is DevSquadAdoRoutePhase {
+  return ["design", "spec", "plan", "implement", "review", "finalize"].includes(
+    value,
+  );
+}
+
+function isRouteStatus(
+  value: string,
+): value is "ready" | "failed" | "paused" | "blocked" | "unknown" {
+  return ["ready", "failed", "paused", "blocked", "unknown"].includes(value);
+}
+
 /**
  * Normalize host-observed evidence, require an exact host route grant, then
  * delegate one selected occurrence to slice 16. Comment content is never a grant.
@@ -106,6 +180,7 @@ export async function runDevSquadAdoCommentFeedback(
       throw new CommentFeedbackFault("invalid-input");
     const normalize = dependencies.normalizeFeedback;
     const authorize = dependencies.authorizeRoute;
+    const selectRoute = dependencies.selectRoute;
     const phase = capturePhaseDependencies(dependencies.phase);
     const utcNow = dependencies.utcNow ?? phase.utcNow ?? Date.now;
     const monotonicNow =
@@ -185,6 +260,58 @@ export async function runDevSquadAdoCommentFeedback(
       normalized.immutableEvidenceId,
     );
     binding = prepared.binding;
+
+    let selectedPhase = prepared.selectedPhase;
+    if (
+      isRoutePhase(input.selection.expected.phase) &&
+      isRouteStatus(input.selection.expected.status)
+    ) {
+      const routeInput: DevSquadAdoFeedbackRouteInput = {
+        text: normalized.content,
+        context: defaultRouteContext(input),
+        ledger: {
+          phase: input.selection.expected.phase,
+          status: input.selection.expected.status,
+        },
+        replay: "fresh",
+        sourceReceiptState: input.source.receipt.state,
+        routeAuthorization: "granted",
+      };
+      const routeSelector =
+        selectRoute ??
+        (async (
+          request: DevSquadAdoFeedbackRouteInput,
+        ): Promise<ReturnType<typeof routeDevSquadAdoFeedbackPhase>> =>
+          routeDevSquadAdoFeedbackPhase(request));
+      const routeDecision = phaseCopy(
+        await lifecycle.call((signal) =>
+          routeSelector(phaseCopy(routeInput), signal),
+        ),
+      );
+      if (routeDecision.state === "clarify")
+        return {
+          state: "blocked",
+          reason: "clarification-required",
+          binding,
+          phase: null,
+        };
+      if (routeDecision.state === "blocked")
+        return {
+          state: "blocked",
+          reason: "route-denied",
+          binding,
+          phase: null,
+        };
+      if (routeDecision.state === "routed" && routeDecision.route !== null)
+        selectedPhase = phaseCopy({
+          ...prepared.selectedPhase,
+          success: {
+            ...prepared.selectedPhase.success,
+            phase: routeDecision.route.phase,
+          },
+        });
+    }
+
     const routeRequest: DevSquadAdoCommentFeedbackRouteAuthorizationRequest = {
       workItemId: input.workItemId,
       source: input.source,
@@ -193,7 +320,7 @@ export async function runDevSquadAdoCommentFeedback(
       normalizedEvidenceId: normalized.immutableEvidenceId,
       normalizedDigest: prepared.normalizedDigest,
       normalizedContent: normalized.content,
-      selectedPhase: prepared.selectedPhase,
+      selectedPhase,
       challenge: randomBytes(32).toString("base64url"),
       ownerId: input.selection.authority.ownerId,
       fencingValue: input.selection.authority.fencingValue,
@@ -277,7 +404,7 @@ export async function runDevSquadAdoCommentFeedback(
       phaseResult = (
         await runDevSquadAdoPhaseStep(
           {
-            ...prepared.selectedPhase,
+            ...selectedPhase,
             authority: input.selection.authority,
             timeoutMs: Math.max(
               1,
