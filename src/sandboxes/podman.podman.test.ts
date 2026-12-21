@@ -21,6 +21,7 @@ import { OrchestrationWorkspaceStore } from "../OrchestrationWorkspace.js";
 import { podmanWorkerJournalId } from "../OrchestrationWorkspaceServiceCli.js";
 import { SANDBOX_REPO_DIR } from "../SandboxFactory.js";
 import { startSandbox } from "../startSandbox.js";
+import type { BindMountSandboxHandle } from "../SandboxProvider.js";
 import { podman, removeStalePodmanWorkers } from "./podman.js";
 
 const enabled = process.env.SANDCASTLE_PODMAN_TESTS === "1";
@@ -29,6 +30,8 @@ const baseImage =
   "docker.io/library/node:22.23.2-bookworm-slim@sha256:43aeff40f4afc22e83f7589a2f37e111cff5ca84529571f1c8415bcc5fcc21b2";
 const scopeKey = "dev.sandcastle-test/run";
 const scope = `live-${randomUUID().slice(0, 8)}`;
+// Second scope value of this run, used to prove scoped cleanup leaves it alone.
+const otherScope = `${scope}-other`;
 const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -53,14 +56,14 @@ const git = (cwd: string, ...args: string[]) =>
     ],
     { cwd, encoding: "utf8" },
   ).trim();
-const scopedContainers = () =>
+const scopedContainers = (value = scope) =>
   execFileSync(
     "podman",
     [
       "ps",
       "-a",
       "--filter",
-      `label=${scopeKey}=${scope}`,
+      `label=${scopeKey}=${value}`,
       "--format",
       "{{.Names}}",
     ],
@@ -69,6 +72,13 @@ const scopedContainers = () =>
     .split(/\r?\n/)
     .filter(Boolean)
     .sort();
+// Remove only containers carrying one of this run's exact scope values.
+const removeRunContainers = () => {
+  for (const value of [scope, otherScope]) {
+    const names = scopedContainers(value);
+    if (names.length) spawnSync("podman", ["rm", "-f", "-v", ...names]);
+  }
+};
 
 beforeAll(() => {
   if (!enabled) return;
@@ -87,12 +97,21 @@ beforeAll(() => {
   execFileSync("podman", ["build", "-t", image, context], { stdio: "ignore" });
 }, 600_000);
 
-afterAll(() => {
+afterAll(async () => {
   if (!enabled) return;
-  const names = scopedContainers();
-  if (names.length) spawnSync("podman", ["rm", "-f", "-v", ...names]);
+  // A killed creator's in-flight `podman run` (or a timed-out create) can still
+  // produce a container after the test ends: sweep until the run's scopes stay
+  // empty for three consecutive checks, bounded at about 90 s.
+  for (let empty = 0, i = 0; empty < 3 && i < 30; i++) {
+    removeRunContainers();
+    empty =
+      scopedContainers(scope).length + scopedContainers(otherScope).length === 0
+        ? empty + 1
+        : 0;
+    if (empty < 3) await new Promise((r) => setTimeout(r, 3_000));
+  }
   for (const dir of temp) fs.rmSync(dir, { recursive: true, force: true });
-}, 120_000);
+}, 180_000);
 
 describe.skipIf(!enabled)("Podman workers (live)", () => {
   it.skipIf(process.platform !== "win32")(
@@ -280,6 +299,7 @@ console.log("READY");
 setInterval(() => {}, 1000);
 `,
     );
+    const creators: ReturnType<typeof spawn>[] = [];
     const createOrphan = (label: string) =>
       new Promise<void>((resolve, reject) => {
         const child = spawn(
@@ -287,34 +307,56 @@ setInterval(() => {}, 1000);
           ["--import", "tsx", script, label],
           { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] },
         );
+        creators.push(child);
         let err = "";
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(new Error(`creator did not become ready: ${err}`));
+        }, 60_000);
         child.stderr.on("data", (d) => (err += d));
         child.stdout.on("data", (d) => {
           if (String(d).includes("READY")) {
+            clearTimeout(timer);
             child.kill("SIGKILL");
             child.once("exit", () => resolve());
           }
         });
         child.once("exit", (code) => {
+          clearTimeout(timer);
           if (code !== null)
             reject(new Error(`creator exited ${code}: ${err}`));
         });
       });
 
-    await createOrphan(scope);
-    const otherScope = `${scope}-other`;
-    await createOrphan(otherScope);
-    const live = await podman({
-      imageName: image,
-      selinuxLabel: false,
-      labels: { [scopeKey]: scope },
-    }).create({
-      worktreePath: dir,
-      hostRepoPath: dir,
-      mounts: [{ hostPath: dir, sandboxPath: "/home/agent/workspace" }],
-      env: {},
-    });
+    let live: BindMountSandboxHandle | undefined;
     try {
+      await createOrphan(scope);
+      await createOrphan(otherScope);
+      const provider = podman({
+        imageName: image,
+        selinuxLabel: false,
+        labels: { [scopeKey]: scope },
+      });
+      if (provider.tag !== "bind-mount")
+        throw new Error("Expected a bind-mount Podman provider");
+      // Bounded so `finally` runs within the test timeout; a handle that
+      // resolves after the deadline is closed as soon as it exists.
+      const creating = provider.create({
+        worktreePath: dir,
+        hostRepoPath: dir,
+        mounts: [{ hostPath: dir, sandboxPath: "/home/agent/workspace" }],
+        env: {},
+      });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      live = await Promise.race([
+        creating,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            creating.then((late) => late.close()).catch(() => undefined);
+            reject(new Error("live worker create timed out"));
+          }, 90_000);
+        }),
+      ]).finally(() => clearTimeout(timer));
       expect(scopedContainers()).toHaveLength(2);
       const removed = await removeStalePodmanWorkers({
         scope: { [scopeKey]: scope },
@@ -322,18 +364,16 @@ setInterval(() => {}, 1000);
       expect(removed).toHaveLength(1);
       expect(scopedContainers()).toHaveLength(1);
       expect((await live.exec("echo alive")).stdout.trim()).toBe("alive");
-      expect(
-        execFileSync(
-          "podman",
-          ["ps", "-a", "-q", "--filter", `label=${scopeKey}=${otherScope}`],
-          { encoding: "utf8" },
-        ).trim(),
-      ).not.toBe("");
+      expect(scopedContainers(otherScope)).toHaveLength(1);
     } finally {
-      await live.close();
-      await removeStalePodmanWorkers({ scope: { [scopeKey]: otherScope } });
+      for (const child of creators)
+        if (child.exitCode === null && child.signalCode === null)
+          child.kill("SIGKILL");
+      await live?.close().catch(() => undefined);
+      removeRunContainers();
     }
     expect(scopedContainers()).toEqual([]);
+    expect(scopedContainers(otherScope)).toEqual([]);
   }, 300_000);
 
   it("restarts a worker from a nested linked worktree and retains shared Git metadata", async () => {
