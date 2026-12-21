@@ -33,7 +33,10 @@ import {
   podman,
   defaultImageName,
   podmanWorkerInstanceId,
+  podmanWorkerCleanupFromEnv,
+  podmanWorkspaceWorkerScope,
   removeStalePodmanWorkers,
+  startPodmanWorkerCleanup,
 } from "./podman.js";
 import type { BindMountSandboxHandle } from "../SandboxProvider.js";
 
@@ -1293,6 +1296,126 @@ describe("podman() worker labels and stale cleanup", () => {
       removeStalePodmanWorkers({ scope: { ws: "1" } }),
     ).resolves.toEqual([]);
     expect(mockExecFile).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("scheduled stale-worker cleanup", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("runs at start and on each interval, skips while not owner, survives failures and stops cleanly", async () => {
+    vi.useFakeTimers();
+    let owner = true;
+    const removed: string[][] = [];
+    const errors: unknown[] = [];
+    const remove = vi
+      .fn()
+      .mockResolvedValueOnce(["orphan-1"])
+      .mockRejectedValueOnce(new Error("podman unavailable"))
+      .mockResolvedValue([]);
+    const handle = startPodmanWorkerCleanup({
+      scope: podmanWorkspaceWorkerScope("ws-a", "journal-1"),
+      intervalMs: 1_000,
+      isOwner: () => owner,
+      onRemoved: (names) => removed.push(names),
+      onError: (error) => errors.push(error),
+      remove,
+    });
+    await handle.firstRun;
+    expect(remove).toHaveBeenCalledWith({
+      scope: {
+        "sandcastle.workspace": "ws-a",
+        "sandcastle.journal": "journal-1",
+      },
+    });
+    expect(removed).toEqual([["orphan-1"]]);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(remove).toHaveBeenCalledTimes(2);
+    expect(errors).toHaveLength(1);
+
+    owner = false;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(remove).toHaveBeenCalledTimes(2);
+
+    owner = true;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(remove).toHaveBeenCalledTimes(3);
+
+    await handle.stop();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(remove).toHaveBeenCalledTimes(3);
+  });
+
+  it("waits for an in-flight run on stop and never overlaps runs", async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    let active = 0;
+    let maxActive = 0;
+    const remove = vi.fn(async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise<void>((resolve) => (release = resolve));
+      active--;
+      return [];
+    });
+    const handle = startPodmanWorkerCleanup({
+      scope: { ws: "1" },
+      intervalMs: 10,
+      remove,
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(remove).toHaveBeenCalledTimes(1);
+    let stopped = false;
+    const stopping = handle.stop().then(() => (stopped = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopped).toBe(false);
+    release();
+    await stopping;
+    expect(maxActive).toBe(1);
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects an empty scope, reserved keys and invalid intervals", () => {
+    expect(() =>
+      startPodmanWorkerCleanup({ scope: {}, intervalMs: 1_000 }),
+    ).toThrow("non-empty scope");
+    expect(() =>
+      startPodmanWorkerCleanup({
+        scope: { "io.sandcastle.instance": "x" },
+        intervalMs: 1_000,
+      }),
+    ).toThrow("reserved");
+    expect(() =>
+      startPodmanWorkerCleanup({ scope: { ws: "1" }, intervalMs: 0 }),
+    ).toThrow("positive integer");
+  });
+
+  it("reads opt-in settings from the environment and fails closed on bad values", () => {
+    expect(podmanWorkerCleanupFromEnv({})).toBeUndefined();
+    expect(
+      podmanWorkerCleanupFromEnv({ SANDCASTLE_PODMAN_WORKER_CLEANUP: "0" }),
+    ).toBeUndefined();
+    expect(
+      podmanWorkerCleanupFromEnv({ SANDCASTLE_PODMAN_WORKER_CLEANUP: "1" }),
+    ).toEqual({ intervalMs: 300_000 });
+    expect(
+      podmanWorkerCleanupFromEnv({
+        SANDCASTLE_PODMAN_WORKER_CLEANUP: "1",
+        SANDCASTLE_PODMAN_WORKER_CLEANUP_INTERVAL_MS: "60000",
+      }),
+    ).toEqual({ intervalMs: 60_000 });
+    expect(() =>
+      podmanWorkerCleanupFromEnv({ SANDCASTLE_PODMAN_WORKER_CLEANUP: "yes" }),
+    ).toThrow("must be 0 or 1");
+    for (const bad of ["9999", "86400001", "1e5", "-1", "abc"])
+      expect(() =>
+        podmanWorkerCleanupFromEnv({
+          SANDCASTLE_PODMAN_WORKER_CLEANUP: "1",
+          SANDCASTLE_PODMAN_WORKER_CLEANUP_INTERVAL_MS: bad,
+        }),
+      ).toThrow("10000 to 86400000");
   });
 });
 

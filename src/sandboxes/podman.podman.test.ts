@@ -16,6 +16,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createWorktree } from "../createWorktree.js";
+import { OrchestrationWorkspaceStore } from "../OrchestrationWorkspace.js";
+import { podmanWorkerJournalId } from "../OrchestrationWorkspaceServiceCli.js";
 import { podman, removeStalePodmanWorkers } from "./podman.js";
 
 const enabled = process.env.SANDCASTLE_PODMAN_TESTS === "1";
@@ -213,5 +215,132 @@ setInterval(() => {}, 1000);
       await wt.close();
     }
     expect(scopedContainers()).toEqual([]);
+  }, 300_000);
+
+  it("removes stale workers of its own journal when the coordinator starts and on its schedule", async () => {
+    const cli = path.join(repoRoot, "dist", "main.js");
+    expect(fs.existsSync(cli), "run npm run build first").toBe(true);
+    const dir = tmp("sc-coordinator-cleanup-");
+    const database = path.join(dir, "workspace.db");
+    execFileSync(
+      process.execPath,
+      [cli, "orchestrate", "workspace", "init", "--database", database],
+      { encoding: "utf8", windowsHide: true },
+    );
+    const store = new OrchestrationWorkspaceStore(database);
+    const journalId = podmanWorkerJournalId(store, "local");
+    store.close();
+    const orphan = (journal: string) =>
+      execFileSync(
+        "podman",
+        [
+          "run",
+          "-d",
+          "--label",
+          "io.sandcastle.managed=true",
+          "--label",
+          `io.sandcastle.instance=${randomUUID()}`,
+          "--label",
+          "sandcastle.workspace=local",
+          "--label",
+          `sandcastle.journal=${journal}`,
+          "--label",
+          `${scopeKey}=${scope}`,
+          image,
+          "sleep",
+          "600",
+        ],
+        { encoding: "utf8" },
+      ).trim();
+    const inJournal = (journal: string) =>
+      execFileSync(
+        "podman",
+        [
+          "ps",
+          "-a",
+          "-q",
+          "--no-trunc",
+          "--filter",
+          `label=sandcastle.journal=${journal}`,
+        ],
+        { encoding: "utf8" },
+      )
+        .split(/\r?\n/)
+        .filter(Boolean);
+    orphan(journalId);
+    const otherJournal = randomUUID();
+    const foreign = orphan(otherJournal);
+
+    const child = spawn(
+      process.execPath,
+      [
+        cli,
+        "orchestrate",
+        "workspace",
+        "start",
+        "--database",
+        database,
+        "--control-directory",
+        path.join(dir, "controls"),
+      ],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        env: {
+          ...process.env,
+          SANDCASTLE_PODMAN_WORKER_CLEANUP: "1",
+          SANDCASTLE_PODMAN_WORKER_CLEANUP_INTERVAL_MS: "10000",
+        },
+      },
+    );
+    const exited = new Promise<void>((resolve) =>
+      child.once("exit", () => resolve()),
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    const waitFor = async (check: () => boolean, ms: number, what: string) => {
+      const deadline = Date.now() + ms;
+      while (!check()) {
+        if (Date.now() > deadline || child.exitCode !== null)
+          throw new Error(`${what} timed out: ${stdout}\n${stderr}`);
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    };
+    try {
+      await waitFor(
+        () => stdout.includes('"event":"service-ready"'),
+        60_000,
+        "service-ready",
+      );
+      const events = stdout
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("{"))
+        .map((line) => JSON.parse(line));
+      const cleanupIndex = events.findIndex(
+        (e) => e.event === "podman-worker-cleanup",
+      );
+      expect(cleanupIndex, stdout).toBeGreaterThanOrEqual(0);
+      expect(events[cleanupIndex].removed).toHaveLength(1);
+      expect(
+        events.findIndex((e) => e.event === "service-ready"),
+      ).toBeGreaterThan(cleanupIndex);
+      expect(inJournal(journalId)).toEqual([]);
+      expect(inJournal(otherJournal)).toEqual([foreign]);
+
+      orphan(journalId);
+      await waitFor(
+        () => inJournal(journalId).length === 0,
+        30_000,
+        "scheduled cleanup",
+      );
+      expect(inJournal(otherJournal)).toEqual([foreign]);
+      expect(stderr).not.toContain("podman-worker-cleanup-failed");
+    } finally {
+      child.kill();
+      await exited;
+      spawnSync("podman", ["rm", "-f", "-v", foreign]);
+    }
   }, 300_000);
 });

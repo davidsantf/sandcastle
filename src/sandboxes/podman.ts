@@ -605,6 +605,113 @@ export const removeStalePodmanWorkers = async (options: {
 };
 
 /**
+ * Worker label scope that ties Podman workers to one orchestration journal.
+ * Workspace ids are not unique per host (the default is `local`), so the scope
+ * also carries a durable per-journal identity.
+ */
+export const podmanWorkspaceWorkerScope = (
+  workspaceId: string,
+  journalId: string,
+): Record<string, string> => {
+  if (!workspaceId || !journalId)
+    throw new Error("workspaceId and journalId are required");
+  return {
+    "sandcastle.workspace": workspaceId,
+    "sandcastle.journal": journalId,
+  };
+};
+
+export interface PodmanWorkerCleanupHandle {
+  /** Settles after the immediate start-up run (success or reported failure). */
+  readonly firstRun: Promise<void>;
+  /** Cancels the schedule and waits for any in-flight run. */
+  stop(): Promise<void>;
+}
+
+/**
+ * Run {@link removeStalePodmanWorkers} immediately and then every
+ * `intervalMs`, one run at a time, until stopped. Runs are skipped whenever
+ * `isOwner()` returns false, so start it only after acquiring exclusive
+ * ownership of the scope and stop it before releasing that ownership.
+ * Failures are passed to `onError` and never stop the schedule.
+ */
+export const startPodmanWorkerCleanup = (options: {
+  readonly scope: Readonly<Record<string, string>>;
+  readonly intervalMs: number;
+  readonly isOwner?: () => boolean;
+  readonly onRemoved?: (names: string[]) => void;
+  readonly onError?: (error: unknown) => void;
+  readonly remove?: typeof removeStalePodmanWorkers;
+}): PodmanWorkerCleanupHandle => {
+  if (!Number.isInteger(options.intervalMs) || options.intervalMs < 1)
+    throw new Error("intervalMs must be a positive integer");
+  const scope = validatedWorkerLabels(options.scope);
+  if (Object.keys(scope).length === 0)
+    throw new Error("startPodmanWorkerCleanup requires a non-empty scope");
+  const remove = options.remove ?? removeStalePodmanWorkers;
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let inFlight: Promise<void> = Promise.resolve();
+  const runOnce = async () => {
+    if (stopped || (options.isOwner && !options.isOwner())) return;
+    try {
+      const removed = await remove({ scope });
+      if (removed.length > 0) options.onRemoved?.(removed);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+  const schedule = () => {
+    if (stopped) return;
+    timer = setTimeout(() => {
+      inFlight = runOnce().finally(schedule);
+    }, options.intervalMs);
+    timer.unref?.();
+  };
+  const firstRun = runOnce().finally(schedule);
+  inFlight = firstRun;
+  return {
+    firstRun,
+    async stop() {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      await inFlight;
+    },
+  };
+};
+
+const DEFAULT_CLEANUP_INTERVAL_MS = 300_000;
+
+/**
+ * Read the opt-in coordinator cleanup settings. Returns `undefined` unless
+ * `SANDCASTLE_PODMAN_WORKER_CLEANUP=1`; `SANDCASTLE_PODMAN_WORKER_CLEANUP_INTERVAL_MS`
+ * (10 s to 24 h, default 5 min) sets the schedule. Invalid values throw.
+ */
+export const podmanWorkerCleanupFromEnv = (
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): { intervalMs: number } | undefined => {
+  const enabled = env.SANDCASTLE_PODMAN_WORKER_CLEANUP;
+  if (enabled === undefined || enabled === "" || enabled === "0")
+    return undefined;
+  if (enabled !== "1")
+    throw new Error("SANDCASTLE_PODMAN_WORKER_CLEANUP must be 0 or 1");
+  const raw = env.SANDCASTLE_PODMAN_WORKER_CLEANUP_INTERVAL_MS;
+  if (raw === undefined || raw === "")
+    return { intervalMs: DEFAULT_CLEANUP_INTERVAL_MS };
+  const intervalMs = Number(raw);
+  if (
+    !/^\d+$/.test(raw) ||
+    !Number.isSafeInteger(intervalMs) ||
+    intervalMs < 10_000 ||
+    intervalMs > 86_400_000
+  )
+    throw new Error(
+      "SANDCASTLE_PODMAN_WORKER_CLEANUP_INTERVAL_MS must be an integer from 10000 to 86400000",
+    );
+  return { intervalMs };
+};
+
+/**
  * Serialize container environment for `podman run --env-file`.
  *
  * Podman reads `KEY=value` lines verbatim but cannot represent line breaks in

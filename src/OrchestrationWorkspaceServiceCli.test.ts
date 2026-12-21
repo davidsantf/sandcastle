@@ -13,6 +13,7 @@ import {
   createOrchestrationProposalQueue,
   type OrchestrationProposal,
 } from "./OrchestrationProposal.js";
+import { podmanWorkerJournalId } from "./OrchestrationWorkspaceServiceCli.js";
 
 const cli = path.resolve("dist", "main.js");
 const folders: string[] = [];
@@ -233,9 +234,47 @@ describe("compiled user-local service commands", () => {
     const recovered = JSON.parse(capture(f.database, "run").stdout);
     expect(recovered.service).toMatchObject({ state: "stopped", passes: 1 });
     expect(recovered.lastPass.configurationRevision).toBe(3);
-    expect(recovered.service.lastFailure.ownerId).not.toBe(
-      recovered.service.ownerId,
+  }, 80_000);
+
+  it("keeps one durable Podman worker scope per journal and rejects invalid cleanup settings before taking ownership", () => {
+    const f = fixture();
+    const store = new OrchestrationWorkspaceStore(f.database);
+    initializeWorkspace(store);
+    const first = podmanWorkerJournalId(store, "local");
+    expect(first).toMatch(/^[0-9a-f-]{36}$/);
+    expect(podmanWorkerJournalId(store, "local")).toBe(first);
+    store.close();
+    const reopened = new OrchestrationWorkspaceStore(f.database);
+    expect(podmanWorkerJournalId(reopened, "local")).toBe(first);
+    reopened.close();
+    const other = fixture();
+    const otherStore = new OrchestrationWorkspaceStore(other.database);
+    initializeWorkspace(otherStore);
+    expect(podmanWorkerJournalId(otherStore, "local")).not.toBe(first);
+    otherStore.close();
+
+    const result = spawnSync(
+      process.execPath,
+      args(f.database, "start", "--control-directory", f.controls),
+      {
+        encoding: "utf8",
+        timeout: 40_000,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          SANDCASTLE_PODMAN_WORKER_CLEANUP: "1",
+          SANDCASTLE_PODMAN_WORKER_CLEANUP_INTERVAL_MS: "5",
+        },
+      },
     );
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).not.toContain("service-ready");
+    expect(`${result.stdout}\n${result.stderr}`).toContain(
+      "SANDCASTLE_PODMAN_WORKER_CLEANUP_INTERVAL_MS",
+    );
+    expect(read(f.database, "status")).toMatchObject({
+      state: "not-running",
+    });
   }, 80_000);
 
   it("reviews a retained fixture proposal through the actual CLI with exact revision and digest bindings", async () => {

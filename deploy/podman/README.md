@@ -98,6 +98,47 @@ as workers orphaned when a coordinator was killed before its shutdown cleanup
 ran. Call it only while holding exclusive ownership of that scope. It refuses an
 empty scope and never touches unmanaged or out-of-scope containers.
 
+### Automatic cleanup in the coordinator
+
+Set `SANDCASTLE_PODMAN_WORKER_CLEANUP=1` for `orchestrate workspace start` (or
+`restart`) to make the coordinator remove stale workers of its own journal. The
+first run happens after the service takes ownership and before it reports
+`service-ready`; further runs follow every
+`SANDCASTLE_PODMAN_WORKER_CLEANUP_INTERVAL_MS` (10000 to 86400000, default 300000) while it still owns the journal, and the schedule stops before
+ownership is released. Invalid values fail the start before ownership is
+taken. Removals are logged as `podman-worker-cleanup` events and failures as
+`podman-worker-cleanup-failed` on stderr; a failed run never stops the service.
+
+The scope is `sandcastle.workspace=<id>` plus `sandcastle.journal=<uuid>`, a
+random identity stored once in the journal, because workspace ids are not
+unique per host (the default is `local`). Workers that a coordinator launches
+must carry `podmanWorkspaceWorkerScope(workspaceId, journalId)` as `labels` to be
+covered. The cleanup needs `podman` on the coordinator's `PATH`, so it applies to
+coordinators that run on the Podman host. The containerized reference
+coordinator has no engine socket by design and cannot own workers, so leave the
+setting off there.
+
+## Keeping the Podman machine running on Windows
+
+On Windows the Podman machine is a WSL distribution. It does not start at
+sign-in, and WSL can stop it while idle, which also stops the coordinator. To
+supervise it for the current user only, run:
+
+```powershell
+powershell -NoProfile -File deploy\podman\windows\Register-PodmanMachineSupervisor.ps1
+```
+
+This copies `Ensure-PodmanMachine.ps1` to `%LOCALAPPDATA%\sandcastle\podman` and
+registers the per-user scheduled task `Sandcastle Podman machine supervisor`. It
+runs at this user's logon and every 5 minutes (`-IntervalMinutes`), and starts
+the machine (`-MachineName`, default `podman-machine-default`) whenever it is
+not running. The task runs with limited rights while the user is signed in, needs
+no elevation or stored password, and changes no machine-wide, `.wslconfig` or
+Podman settings. Recoveries and failures are logged to
+`%LOCALAPPDATA%\sandcastle\podman-machine-supervisor.log`. Remove it with
+`-Unregister`. Once the machine is back, the Quadlet unit restarts the
+coordinator on its own because linger is enabled.
+
 ## Windows hosts and line endings
 
 Git for Windows defaults to `core.autocrlf=true`, which checks out text files
@@ -130,19 +171,27 @@ storage) and verify the following:
   itself a linked worktree commits, is closed, and is replaced by a new worker.
   The replacement sees the same HEAD and a clean tree, and the commit is visible
   from the main repository.
+- With `SANDCASTLE_PODMAN_WORKER_CLEANUP=1`, `orchestrate workspace start`
+  removes a stale worker of its own journal before `service-ready` and another
+  one created later on its schedule. A stale worker of a different journal
+  with the same workspace id stays.
 
 The Quadlet unit was also registered under systemd in the Podman machine
 (Fedora 45, `loginctl` linger on). `start` and `systemctl --user restart`
 reach `service-ready`. After a `podman machine stop` and `start`, the unit
 comes back on its own.
 
+The Windows supervisor task was registered without elevation. After
+`wsl --terminate podman-machine-default` (the same stop that WSL applies to an
+idle distribution), the task started the machine on its next run, and the
+coordinator container came back to `service-ready`.
+
 Known gaps:
 
 - The coordinator does not yet launch Podman workers. The workspace runtime
   only wires `trusted-local` execution, and container worker execution overlaps
-  #37's isolation and termination criteria.
-- Nothing calls `removeStalePodmanWorkers` automatically yet. It becomes
-  relevant once the coordinator launches workers.
-- The Podman machine (a WSL VM) can stop when idle or on Windows sign-out, which
-  also stops the coordinator. Supervision covers restarts within the machine,
-  not the machine's own lifetime.
+  #37's isolation and termination criteria. Until it does, automatic cleanup
+  only removes workers that other processes created with the journal's scope.
+- The supervisor only runs while the user is signed in. A Windows sign-out still
+  stops the machine and the coordinator until the next sign-in. Recovery can
+  take up to one task interval.
