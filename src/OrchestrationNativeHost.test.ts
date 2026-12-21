@@ -774,6 +774,63 @@ describe("native service intake integration", () => {
       true,
     );
   });
+  it("admits a redelivered item once across a real store reopen and restarted operations", async () => {
+    const ctx = context();
+    const planner = vi.fn(async () => artifacts);
+    const row = {
+      number: 1,
+      html_url: item().url,
+      title: item().title,
+      body: item().body,
+      state: "open",
+      updated_at: item().updatedAt,
+      assignees: [{ login: "owner" }],
+    };
+    const transport = vi.fn<OrchestrationDiscoveryTransport>(
+      async (request) => ({
+        status: 200,
+        body: request.url.includes("/issues/1") ? row : [row],
+      }),
+    );
+    const options = { evaluateFocus, planner, transport: () => transport };
+    // Fresh in-memory reservations model a restarted process, so only the
+    // durable journal can suppress a second admission.
+    const performed: string[] = [];
+    const restartedOperations =
+      (): OrchestrationNativeTickContext["operations"] => {
+        const reservations = new Set<string>();
+        return {
+          async perform(request, execute) {
+            performed.push(request.id);
+            if (reservations.has(request.id))
+              return { state: "blocked", diagnostic: "Already attempted" };
+            reservations.add(request.id);
+            return { state: "ready", value: await execute(signal()) };
+          },
+        };
+      };
+    const first = await createOrchestrationNativeTick(options)({
+      ...ctx,
+      operations: restartedOperations(),
+    });
+    expect(first.proposals[0]?.proposal.status).toBe("ready");
+    ctx.store.close();
+    stores.splice(stores.indexOf(ctx.store), 1);
+    const store = new OrchestrationWorkspaceStore(ctx.database);
+    stores.push(store);
+    const second = await createOrchestrationNativeTick(options)({
+      ...ctx,
+      store,
+      operations: restartedOperations(),
+    });
+    expect(transport.mock.calls.length).toBeGreaterThan(1);
+    expect(second.proposals).toEqual(first.proposals);
+    expect(planner).toHaveBeenCalledOnce();
+    expect(performed).toHaveLength(1);
+    expect(
+      store.events().filter((event) => event.kind === "intake-proposed"),
+    ).toHaveLength(1);
+  });
   it("observes without model invocation and denies ungranted discovery", async () => {
     const configuration = config();
     configuration.focus.mode = "observe";
