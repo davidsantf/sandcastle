@@ -44,6 +44,72 @@ import {
   runWorkspacePrWorker,
   type NativePrObserver,
 } from "./OrchestrationPrWorker.js";
+import {
+  probeCopilotModelAvailability,
+  unknownModelAvailability,
+  type CopilotModelAvailabilityStatus,
+  type CopilotModelListingCause,
+} from "./CopilotModelAvailability.js";
+
+export interface WorkspaceModelAvailability {
+  cause: CopilotModelListingCause;
+  listedCount: number;
+  /** The listing's coverage of organization model policy is not established. */
+  policyCoverage: "unverified";
+  models: {
+    stage: WorkspaceConfiguration["runtime"]["phaseDefinitions"][number]["stage"];
+    modelId: string;
+    status: CopilotModelAvailabilityStatus;
+  }[];
+}
+
+/**
+ * Reports each phase model passed to workers against the installed CLI's own
+ * listing. Only explicit live validation requests a listing; results never
+ * block readiness.
+ */
+export async function inspectWorkspaceModelAvailability(
+  configuration: WorkspaceConfiguration,
+  live: boolean,
+  probe: typeof probeCopilotModelAvailability = probeCopilotModelAvailability,
+): Promise<WorkspaceModelAvailability> {
+  const configured = configuration.runtime.phaseDefinitions.map(
+    (definition) => ({
+      stage: definition.stage,
+      modelId: definition.model.id,
+    }),
+  );
+  const modelIds = configured.map((model) => model.modelId);
+  let report;
+  if (!live) report = unknownModelAvailability(modelIds, "not-requested");
+  else if (!modelIds.length)
+    report = unknownModelAvailability(modelIds, "not-requested");
+  else if (configuration.runtime.command !== "copilot")
+    report = unknownModelAvailability(modelIds, "unsupported-command");
+  else
+    try {
+      // Own budget: a slow listing must not consume the caller's validation deadline.
+      report = await probe({
+        modelIds,
+        signal: AbortSignal.timeout(60_000),
+        timeoutMs: 30_000,
+      });
+    } catch {
+      report = unknownModelAvailability(modelIds, "launch-failed");
+    }
+  const statuses = new Map(
+    report.models.map((model) => [model.modelId, model.status]),
+  );
+  return {
+    cause: report.cause,
+    listedCount: report.listedCount,
+    policyCoverage: "unverified",
+    models: configured.map((model) => ({
+      ...model,
+      status: statuses.get(model.modelId) ?? "unknown",
+    })),
+  };
+}
 
 export function workspaceProposalPolicyDecision(
   configuration: WorkspaceConfiguration,
@@ -227,6 +293,7 @@ export async function inspectWorkspaceReadiness(
   signal: AbortSignal,
   live = false,
   store?: OrchestrationIntakeStore,
+  probeModels?: typeof probeCopilotModelAvailability,
 ) {
   const native = await configuredWorkspacePlanner(
     configuration,
@@ -299,8 +366,14 @@ export async function inspectWorkspaceReadiness(
       });
     }
   }
+  const models = await inspectWorkspaceModelAvailability(
+    configuration,
+    live,
+    probeModels,
+  );
   return {
     native,
+    models,
     sources,
     diagnostics,
     evaluatedSources: sources.length,
