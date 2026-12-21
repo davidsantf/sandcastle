@@ -55,18 +55,28 @@ describe("DevSquad ADO feedback routing", () => {
     const result = routeDevSquadAdoFeedbackPhase({
       ...baseInput,
       context: workItemContext,
-      text: "Please move this back to plan for rework before final review.",
+      text: "Please move this back to plan for rework.",
     });
     expect(result).toMatchObject({
       state: "routed",
       reason: "routed",
       route: {
-        phase: "review",
+        phase: "plan",
         mode: "freeform",
         authority: "phase-only",
         context: workItemContext,
       },
     });
+  });
+
+  it("routes mixed freeform intents to human clarification", () => {
+    expect(
+      routeDevSquadAdoFeedbackPhase({
+        ...baseInput,
+        context: workItemContext,
+        text: "Please move this back to plan for rework before final review.",
+      }),
+    ).toMatchObject({ state: "clarify", reason: "ambiguous-intent" });
   });
 
   it("blocks replay, uncertain, denied, and stale flows deterministically", () => {
@@ -130,5 +140,16 @@ describe("DevSquad ADO feedback routing", () => {
         text: "/devsquad finalize",
       }),
     ).toMatchObject({ state: "blocked", reason: "transition-illegal" });
+  });
+
+  it("requires a ready ledger status for legal routing", () => {
+    expect(
+      routeDevSquadAdoFeedbackPhase({
+        ...baseInput,
+        ledger: { phase: "review", status: "paused" },
+        context: prContext,
+        text: "/devsquad review",
+      }),
+    ).toMatchObject({ state: "blocked", reason: "status-illegal" });
   });
 });

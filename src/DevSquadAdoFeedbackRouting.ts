@@ -49,13 +49,15 @@ export interface DevSquadAdoFeedbackRouteInput {
 }
 
 export interface DevSquadAdoFeedbackRouteDecision {
-  readonly state: "routed" | "blocked" | "ignored";
+  readonly state: "routed" | "blocked" | "ignored" | "clarify";
   readonly reason:
     | "routed"
     | "not-a-command"
+    | "ambiguous-intent"
     | "unsupported-command"
     | "authority-prohibited"
     | "transition-illegal"
+    | "status-illegal"
     | "source-uncertain"
     | "route-denied"
     | "route-stale"
@@ -121,6 +123,13 @@ function parseFreeform(text: string): DevSquadAdoRoutePhase | null {
   return null;
 }
 
+function parseFreeformMatches(text: string): readonly DevSquadAdoRoutePhase[] {
+  const phases = new Set<DevSquadAdoRoutePhase>();
+  for (const candidate of freeformVocabulary)
+    if (candidate.pattern.test(text)) phases.add(candidate.phase);
+  return [...phases];
+}
+
 function validContext(context: DevSquadAdoFeedbackSourceContext): boolean {
   if (
     context.kind === "pull-request" &&
@@ -169,6 +178,8 @@ export function routeDevSquadAdoFeedbackPhase(
     return { state: "blocked", reason: "route-denied", route: null };
   if (input.routeAuthorization === "stale")
     return { state: "blocked", reason: "route-stale", route: null };
+  if (input.ledger.status !== "ready")
+    return { state: "blocked", reason: "status-illegal", route: null };
 
   const slash = parseSlash(input.text);
   if (slash !== null) {
@@ -192,6 +203,9 @@ export function routeDevSquadAdoFeedbackPhase(
   if (prohibitedAuthorityPattern.test(input.text))
     return { state: "blocked", reason: "authority-prohibited", route: null };
 
+  const freeformMatches = parseFreeformMatches(input.text);
+  if (freeformMatches.length > 1)
+    return { state: "clarify", reason: "ambiguous-intent", route: null };
   const freeform = parseFreeform(input.text);
   if (freeform === null)
     return { state: "ignored", reason: "not-a-command", route: null };

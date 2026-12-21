@@ -10,6 +10,10 @@ import type {
   DevSquadAdoPhaseResult,
   DevSquadAdoPhaseTerminalReceiptVerifier,
 } from "./DevSquadAdoPhaseTypes.js";
+import type {
+  DevSquadAdoFeedbackRouteDecision,
+  DevSquadAdoFeedbackRouteInput,
+} from "./DevSquadAdoFeedbackRouting.js";
 
 export interface DevSquadAdoCommentFeedbackEvidence {
   readonly kind: "comment" | "review-feedback";
@@ -124,6 +128,14 @@ export interface DevSquadAdoCommentFeedbackDependencies {
       }
     | { readonly kind: "denied" }
   >;
+  /**
+   * Optional host override for route selection. When omitted, core uses the
+   * deterministic default route selector.
+   */
+  readonly selectRoute?: (
+    request: DevSquadAdoFeedbackRouteInput,
+    signal: AbortSignal,
+  ) => Promise<DevSquadAdoFeedbackRouteDecision>;
   /** Slice 16 remains the only mutation/execution protocol. */
   readonly phase: DevSquadAdoPhaseDependencies;
   readonly utcNow?: () => number;
@@ -154,6 +166,7 @@ export interface DevSquadAdoCommentFeedbackResult {
     | "input-limit"
     | "source-unverified"
     | "normalization-rejected"
+    | "clarification-required"
     | "route-denied"
     | "dependency-failed"
     | "deadline"

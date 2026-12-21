@@ -14,10 +14,30 @@ export const feedbackOccurrence = Buffer.alloc(32, 23).toString("base64url");
 
 export async function makeCommentFeedbackFixture(
   sourceKind: "prepare" | "implement" = "prepare",
+  options?: {
+    readonly sourceSuccessPhase?: string;
+    readonly sourceFailurePhase?: string;
+  },
 ) {
   const phase = await makePhaseFixture(sourceKind);
+  const sourceInput = {
+    ...phase.input,
+    success:
+      options?.sourceSuccessPhase === undefined
+        ? phase.input.success
+        : { ...phase.input.success, phase: options.sourceSuccessPhase },
+    failure:
+      options?.sourceFailurePhase === undefined
+        ? phase.input.failure
+        : { ...phase.input.failure, phase: options.sourceFailurePhase },
+  };
+  const sourceRequest = {
+    ...phase.request,
+    success: sourceInput.success,
+    failure: sourceInput.failure,
+  };
   const sourceResult = await runDevSquadAdoPhase(
-    phase.request,
+    sourceRequest,
     phase.dependencies,
   );
   if (
@@ -62,7 +82,7 @@ export async function makeCommentFeedbackFixture(
   const request: RunDevSquadAdoCommentFeedbackRequest = {
     workItemId: phase.input.workItemId,
     source: {
-      input: phase.input,
+      input: sourceInput,
       receipt: receipt(sourceResult),
     },
     evidence,
@@ -71,8 +91,8 @@ export async function makeCommentFeedbackFixture(
       plugin: { id: "devsquad", version: "17" },
       expected: {
         revision: sourceResult.knownRevision,
-        phase: phase.input.success.phase,
-        status: phase.input.success.status,
+        phase: sourceInput.success.phase,
+        status: sourceInput.success.status,
       },
       success: { phase: "host-selected-feedback-ready", status: "ready" },
       failure: { phase: "host-selected-feedback-failed", status: "failed" },
