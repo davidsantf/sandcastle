@@ -207,6 +207,7 @@ interface Ownership {
   pid: number;
   hostname: string;
   state: "active" | "released";
+  lockIdentity?: string;
 }
 
 function ownership(value: unknown): Ownership | null {
@@ -223,19 +224,61 @@ function ownership(value: unknown): Ownership | null {
     !("hostname" in value) ||
     typeof value.hostname !== "string" ||
     !("state" in value) ||
-    (value.state !== "active" && value.state !== "released")
+    (value.state !== "active" && value.state !== "released") ||
+    ("lockIdentity" in value &&
+      (typeof value.lockIdentity !== "string" ||
+        !/^\d+:\d+$/.test(value.lockIdentity)))
   )
     throw new Error("invalid-service-ownership: inspect canonical journal");
   return value as Ownership;
 }
 
-function isDead(prior: Ownership): boolean {
-  if (prior.hostname !== os.hostname()) return false;
+function probePid(prior: Ownership): "active" | "dead" {
   try {
     process.kill(prior.pid, 0);
-    return false;
+    return "active";
   } catch (error) {
-    return error instanceof Error && "code" in error && error.code === "ESRCH";
+    if (error instanceof Error && "code" in error && error.code === "ESRCH")
+      return "dead";
+    throw new Error("service owner liveness could not be confirmed", {
+      cause: error,
+    });
+  }
+}
+
+const serviceOwnerKey = (id: string) =>
+  `service-owner/${orchestrationServiceDigest(id)}`;
+
+export function readLocalOrchestrationOwnerState(
+  store: ServiceWorkspaceStore,
+  id: string,
+): "released" | "active" | "dead" {
+  const prior = ownership(store.read(serviceOwnerKey(id)).value);
+  if (!prior || prior.state === "released") return "released";
+  if (prior.hostname !== os.hostname())
+    throw new Error(
+      "service ownership is unconfirmed or belongs to a different host",
+    );
+  if (prior.lockIdentity === undefined) {
+    const state = probePid(prior);
+    if (process.platform === "linux" && state === "dead")
+      throw new Error(
+        "service ownership is unconfirmed: legacy Linux owner has no namespace proof",
+      );
+    return state;
+  }
+  try {
+    const lock = store.acquireServiceOwnerLock?.(prior.lockIdentity);
+    if (!lock) throw new Error("service-owner-lock-unavailable");
+    lock.release();
+    return "dead";
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.message === "service-already-owned: coordinator lock is held"
+    )
+      return "active";
+    throw error;
   }
 }
 
@@ -303,34 +346,82 @@ function start<C extends LocalOrchestrationConfiguration>(
   options: LocalOrchestrationServiceOptions<C>,
   once: boolean,
 ): LocalOrchestrationServiceHandle {
-  let configuration = snapshot(options.configuration);
+  const configuration = snapshot(options.configuration);
   const store = options.store;
-  const namespace = orchestrationServiceDigest(configuration.id);
-  const ownerKey = `service-owner/${namespace}`;
-  const controlKey = `service-control/${namespace}`;
+  const ownerKey = serviceOwnerKey(configuration.id);
+  const passKey = `service-in-flight/${orchestrationServiceDigest(configuration.id)}`;
   const prior = store.read(ownerKey);
   const previousOwner = ownership(prior.value);
-  if (previousOwner?.state === "active" && !isDead(previousOwner))
-    throw new Error(
-      "service-already-owned: live, inaccessible, or foreign-host owner",
+  const hostname = os.hostname();
+  if (previousOwner?.state === "active" && previousOwner.hostname !== hostname)
+    throw new Error("service-already-owned: foreign-host owner");
+  const expectedLock =
+    previousOwner?.state === "active" ? previousOwner.lockIdentity : undefined;
+  const lock = store.acquireServiceOwnerLock?.(expectedLock);
+  try {
+    if (previousOwner?.state === "active") {
+      if (expectedLock !== undefined) {
+        if (!lock) throw new Error("service-owner-lock-unavailable");
+      } else if (lock || probePid(previousOwner) !== "dead") {
+        throw new Error(
+          "service-already-owned: live or unverified legacy owner",
+        );
+      }
+    }
+    // A released kernel lock proves the coordinator is gone, not its workers.
+    if (store.read(passKey).value !== null)
+      throw new Error(
+        "service-already-owned: interrupted pass may still have a writer",
+      );
+    const owner: Ownership = {
+      ownerId: randomUUID(),
+      pid: process.pid,
+      hostname,
+      state: "active",
+      ...(lock ? { lockIdentity: lock.identity } : {}),
+    };
+    const handle = startOwned(
+      options,
+      once,
+      configuration,
+      owner,
+      prior.version,
+      passKey,
     );
-  const owner: Ownership = {
-    ownerId: randomUUID(),
-    pid: process.pid,
-    hostname: os.hostname(),
-    state: "active",
-  };
+    if (!lock) return handle;
+    const done = handle.done.finally(() => lock.release());
+    return {
+      ...handle,
+      done,
+      async stop() {
+        await handle.stop();
+        await done;
+      },
+    };
+  } catch (error) {
+    lock?.release();
+    throw error;
+  }
+}
+
+function startOwned<C extends LocalOrchestrationConfiguration>(
+  options: LocalOrchestrationServiceOptions<C>,
+  once: boolean,
+  configuration: C,
+  owner: Ownership,
+  priorVersion: number,
+  passKey: string,
+): LocalOrchestrationServiceHandle {
+  const store = options.store;
+  const namespace = orchestrationServiceDigest(configuration.id);
+  const ownerKey = serviceOwnerKey(configuration.id);
+  const controlKey = `service-control/${namespace}`;
   const event = (kind: string) => ({ kind, at: new Date().toISOString() });
   if (
-    !store.compareAndSwap(
-      ownerKey,
-      prior.version,
-      owner,
-      event("service-owned"),
-    )
+    !store.compareAndSwap(ownerKey, priorVersion, owner, event("service-owned"))
   )
     throw new Error("service-ownership-conflict");
-  const ownerVersion = prior.version + 1;
+  const ownerVersion = priorVersion + 1;
   const guarded = store.withGuard({
     key: ownerKey,
     version: ownerVersion,
@@ -351,6 +442,7 @@ function start<C extends LocalOrchestrationConfiguration>(
   let failureEvidence: LocalOrchestrationServiceStatus["failureEvidence"] =
     "none";
   let currentPassId: string | null = null;
+  let passOutstanding = false;
   let wake: (() => void) | undefined;
 
   function recordFailure(phase: FailurePhase, error: unknown) {
@@ -555,7 +647,26 @@ function start<C extends LocalOrchestrationConfiguration>(
           activeOperations = operations;
           state = "running";
           phase = "tick";
+          const trackPass = (value: string | null) => {
+            if (owner.lockIdentity === undefined) return;
+            const { version } = guarded.read(passKey);
+            if (
+              !guarded.compareAndSwap(
+                passKey,
+                version,
+                value,
+                event(
+                  value === null
+                    ? "service-pass-settled"
+                    : "service-pass-started",
+                ),
+              )
+            )
+              throw new Error("service-pass-ownership-conflict");
+            passOutstanding = value !== null;
+          };
           try {
+            trackPass(passId);
             await options.tick({
               configuration: freezeOrchestrationValue({
                 ...structuredClone(configuration),
@@ -573,6 +684,7 @@ function start<C extends LocalOrchestrationConfiguration>(
               active.abort();
               settling.abort();
               await operations.settle();
+              trackPass(null);
               lastEvidence = operations.evidence();
               activeOperations = undefined;
               clearTimeout(timer);
@@ -614,6 +726,7 @@ function start<C extends LocalOrchestrationConfiguration>(
       options.signal?.removeEventListener("abort", cancel);
       try {
         if (
+          !passOutstanding &&
           !guarded.compareAndSwap(
             ownerKey,
             ownerVersion,

@@ -65,7 +65,7 @@ const json = (value: unknown) => {
 export class OrchestrationWorkspaceStore implements WorkspaceStore {
   private readonly db: DatabaseSync;
   constructor(
-    filename: string,
+    private readonly filename: string,
     private readonly now: () => number = Date.now,
     private readonly options: { readOnly?: boolean } = {},
   ) {
@@ -132,6 +132,60 @@ export class OrchestrationWorkspaceStore implements WorkspaceStore {
   }
   close() {
     this.db.close();
+  }
+  acquireServiceOwnerLock(expected?: string) {
+    if (this.filename === ":memory:" || process.platform !== "linux") {
+      if (expected !== undefined)
+        throw new Error("service-owner-lock-unavailable");
+      return null;
+    }
+    const lockPath = `${this.filename}.service-owner`;
+    if (expected === undefined) {
+      try {
+        fs.closeSync(fs.openSync(lockPath, "wx", 0o600));
+      } catch (error) {
+        if (
+          !(
+            error instanceof Error &&
+            "code" in error &&
+            error.code === "EEXIST"
+          )
+        )
+          throw error;
+      }
+    }
+    const identity = () => {
+      const stat = fs.lstatSync(lockPath, { bigint: true });
+      if (
+        !stat.isFile() ||
+        stat.nlink !== 1n ||
+        stat.uid !== BigInt(process.getuid!()) ||
+        (stat.mode & 0o077n) !== 0n
+      )
+        throw new Error("unsafe-service-owner-lock");
+      return `${stat.dev}:${stat.ino}`;
+    };
+    const before = identity();
+    if (expected !== undefined && before !== expected)
+      throw new Error("service-owner-lock-identity-changed");
+    const sqlite: typeof import("node:sqlite") = createRequire(import.meta.url)(
+      "node:sqlite",
+    );
+    const lock = new sqlite.DatabaseSync(lockPath);
+    try {
+      // The separate SQLite file holds an OS lock without blocking journal writes.
+      lock.exec("BEGIN IMMEDIATE");
+      if (identity() !== before)
+        throw new Error("service-owner-lock-identity-changed");
+      return { identity: before, release: () => lock.close() };
+    } catch (error) {
+      lock.close();
+      if (error instanceof Error && "errcode" in error && error.errcode === 5)
+        throw new Error("service-already-owned: coordinator lock is held", {
+          cause: error,
+        });
+      throw error;
+    }
   }
   /** Bounded projection metadata for read-only operational inspection. */
   inspectRecords(prefix: string, limit = 100) {

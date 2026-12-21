@@ -11,9 +11,15 @@ import {
   readWorkspaceConfiguration,
   registerWorkspaceProject,
 } from "./OrchestrationWorkspace.js";
-import { runLocalOrchestrationPass } from "./LocalOrchestrationService.js";
+import {
+  readLocalOrchestrationOwnerState,
+  runLocalOrchestrationPass,
+} from "./LocalOrchestrationService.js";
 import { sendLocalOrchestrationControl } from "./LocalOrchestrationServiceControl.js";
-import { readOrchestrationOperationSummary } from "./OrchestrationOperations.js";
+import {
+  orchestrationServiceDigest,
+  readOrchestrationOperationSummary,
+} from "./OrchestrationOperations.js";
 import { waitForServiceCondition } from "./LocalOrchestrationServiceTestSupport.js";
 
 const children: ChildProcess[] = [];
@@ -100,7 +106,105 @@ function fixture() {
 }
 
 describe("real subprocess ownership, controls, and restart", () => {
-  it("recovers a killed owner but never repeats its uncertain external intent", async () => {
+  it.runIf(process.platform === "linux")(
+    "does not interpret a missing legacy PID as death on Linux",
+    async () => {
+      const f = fixture();
+      const key = `service-owner/${orchestrationServiceDigest(f.configuration.id)}`;
+      const prior = {
+        ownerId: "legacy-owner",
+        pid: 2147483647,
+        hostname: os.hostname(),
+        state: "active",
+      };
+      expect(
+        f.store.compareAndSwap(key, 0, prior, {
+          kind: "service-owned",
+          at: new Date().toISOString(),
+        }),
+      ).toBe(true);
+      await expect(
+        runLocalOrchestrationPass({
+          configuration: f.configuration,
+          store: f.store,
+          tick: async () => {
+            throw new Error("legacy owner unexpectedly displaced");
+          },
+        }),
+      ).rejects.toThrow("unverified legacy owner");
+      expect(f.store.read(key)).toEqual({ value: prior, version: 1 });
+    },
+  );
+
+  it.runIf(process.platform === "linux")(
+    "distinguishes a live PID-1 coordinator from a settled, killed coordinator with the same recorded identity",
+    async () => {
+      const f = fixture();
+      const first = f.start("pid-1");
+      await first.ready();
+      await sendLocalOrchestrationControl(
+        { directory: f.controls, workspaceId: f.configuration.id },
+        { action: "pause" },
+      );
+      const passKey = `service-in-flight/${orchestrationServiceDigest(f.configuration.id)}`;
+      await waitForServiceCondition(() => {
+        const pass = f.store.read(passKey);
+        return pass.version > 0 && pass.value === null;
+      });
+      const competing = f.start("pid-1");
+      await waitForServiceCondition(() => competing.child.exitCode !== null);
+      expect(competing.errors()).toContain("coordinator lock is held");
+      expect(
+        readLocalOrchestrationOwnerState(f.store, f.configuration.id),
+      ).toBe("active");
+
+      first.child.kill("SIGKILL");
+      await new Promise<void>((resolve) =>
+        first.child.once("exit", () => resolve()),
+      );
+      expect(
+        readLocalOrchestrationOwnerState(f.store, f.configuration.id),
+      ).toBe("dead");
+      const second = f.start("pid-1");
+      await second.ready();
+      expect(readFileSync(f.marker, "utf8")).toBe("effect\n");
+      await sendLocalOrchestrationControl(
+        { directory: f.controls, workspaceId: f.configuration.id },
+        { action: "stop" },
+      );
+      await waitForServiceCondition(() => second.child.exitCode !== null);
+      expect(second.child.exitCode).toBe(0);
+    },
+    45_000,
+  );
+
+  it.runIf(process.platform === "linux")(
+    "refuses ambiguous PID-1 takeover of an interrupted pass",
+    async () => {
+      const f = fixture();
+      const first = f.start("pid-1-crash");
+      await first.ready();
+      await waitForServiceCondition(() =>
+        first.output().includes("effect-started"),
+      );
+      first.child.kill("SIGKILL");
+      await new Promise<void>((resolve) =>
+        first.child.once("exit", () => resolve()),
+      );
+      const second = f.start("pid-1");
+      await waitForServiceCondition(() => second.child.exitCode !== null);
+      expect(second.errors()).toContain(
+        "interrupted pass may still have a writer",
+      );
+      expect(readFileSync(f.marker, "utf8")).toBe("effect\n");
+      expect(
+        readOrchestrationOperationSummary(f.store, f.configuration.id).reserved,
+      ).toBe(1);
+    },
+    45_000,
+  );
+
+  it("never repeats a killed owner's uncertain external intent", async () => {
     const f = fixture();
     const first = f.start("crash");
     await first.ready();
@@ -122,6 +226,14 @@ describe("real subprocess ownership, controls, and restart", () => {
       readOrchestrationOperationSummary(f.store, f.configuration.id).reserved,
     ).toBe(1);
     const second = f.start();
+    if (process.platform === "linux") {
+      await waitForServiceCondition(() => second.child.exitCode !== null);
+      expect(second.errors()).toContain(
+        "interrupted pass may still have a writer",
+      );
+      expect(readFileSync(f.marker, "utf8")).toBe("effect\n");
+      return;
+    }
     await second.ready();
     await waitForServiceCondition(() =>
       second.output().includes("pass-blocked"),

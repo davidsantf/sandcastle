@@ -164,10 +164,17 @@ reopens the effect identity. A truly new action requires a newly approved exact
 intent, not a retry nonce. Reconciliation is deliberately not exposed over the
 ordinary control channel.
 
-Same-host takeover requires a confirmed dead PID (`ESRCH`). An inaccessible
-process, another machine's hostname, malformed ownership, and PID reuse all fail
-closed. For stranded ownership, verify the OS process and journal evidence
-offline; do not time-steal or edit the database while a host might still run.
+On Linux, file-backed services hold a kernel-backed SQLite write lock in the
+private `<database>.service-owner` sidecar for their lifetime. Keep it alongside
+the database on the same supported local volume; do not delete, move, or replace
+it to force a restart. A replacement with the same hostname and PID 1 can recover
+a settled pass once the lock is released. If the previous pass was interrupted,
+takeover fails closed even when the coordinator's PID is gone: it may have left
+a worker behind. Stop older Linux services gracefully before upgrading; an
+active legacy record has no cross-namespace proof of death. Do not mix service
+versions on the same database. Non-Linux services still use same-host PID checks.
+For stranded ownership, verify the OS process and journal evidence offline; do
+not time-steal or edit the database while a host might still run.
 Use machine-local, nonsynchronized storage; network/cloud-synchronized paths
 violate the ownership assumptions even if they look like local drive paths.
 

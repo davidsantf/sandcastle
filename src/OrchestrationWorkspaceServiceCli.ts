@@ -1,6 +1,5 @@
 import { Command, Options } from "@effect/cli";
 import { Effect, Option } from "effect";
-import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 import {
@@ -12,6 +11,7 @@ import {
   startLocalOrchestrationService,
   runLocalOrchestrationPass,
   readLocalOrchestrationFailure,
+  readLocalOrchestrationOwnerState,
   type LocalOrchestrationServiceStatus,
 } from "./LocalOrchestrationService.js";
 import {
@@ -49,40 +49,6 @@ const controlOptions = (
     ),
   ),
 });
-const ownerState = (
-  store: OrchestrationWorkspaceStore,
-  id: string,
-): "released" | "active" | "dead" => {
-  const record = store.read(
-    `service-owner/${orchestrationServiceDigest(id)}`,
-  ).value;
-  if (record === null) return "released";
-  if (
-    !record ||
-    typeof record !== "object" ||
-    !("state" in record) ||
-    !("pid" in record) ||
-    typeof record.pid !== "number" ||
-    !("hostname" in record) ||
-    typeof record.hostname !== "string"
-  )
-    throw new Error("invalid-service-ownership: inspect canonical journal");
-  if (record.state === "released") return "released";
-  if (record.state !== "active" || record.hostname !== os.hostname())
-    throw new Error(
-      "service ownership is unconfirmed or belongs to a different host",
-    );
-  try {
-    process.kill(record.pid, 0);
-    return "active";
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ESRCH")
-      return "dead";
-    throw new Error("service owner liveness could not be confirmed", {
-      cause: error,
-    });
-  }
-};
 const withStore = (
   filename: string,
   action: (
@@ -169,7 +135,11 @@ export function createWorkspaceServiceCommands(tick: WorkspaceTick) {
             configuration,
             args.controlDirectory,
           );
-          if (restart && ownerState(store, configuration.id) === "active")
+          if (
+            restart &&
+            readLocalOrchestrationOwnerState(store, configuration.id) ===
+              "active"
+          )
             await sendLocalOrchestrationControl(control, { action: "stop" });
           const controller = new AbortController();
           const cancel = () => controller.abort();
@@ -241,7 +211,7 @@ export function createWorkspaceServiceCommands(tick: WorkspaceTick) {
   const control = (action: "status" | "pause" | "resume" | "stop") =>
     Command.make(action, { database, controlDirectory }, (args) =>
       withStore(args.database, async (store, configuration) => {
-        const owner = ownerState(store, configuration.id);
+        const owner = readLocalOrchestrationOwnerState(store, configuration.id);
         if (action === "status" && owner !== "active")
           return {
             state: owner === "dead" ? "crashed" : "not-running",
