@@ -17,13 +17,16 @@ const binding = {
   branch: "issue/306",
   model: "cloud-model",
 };
-const transcript = (patch: Record<string, unknown> = {}) =>
+const transcript = (
+  patch: Record<string, unknown> = {},
+  model: { selectedModel?: unknown } = { selectedModel: binding.model },
+) =>
   [
     {
       type: "session.start",
       data: {
         sessionId,
-        selectedModel: binding.model,
+        ...model,
         context: { cwd, gitRoot: cwd, branch: binding.branch },
       },
     },
@@ -46,10 +49,46 @@ it("retains complete native AI-credit usage and the first actionable session-lim
   expect(parseCopilotIssueUsage(transcript(), binding)).toMatchObject({
     state: "complete",
     sessionId,
+    selectedModel: binding.model,
     totalNanoAiu: 30_206_480_000,
     diagnostic:
       "Copilot session credit limit exhausted (30.20648 AI credits used)",
   });
+});
+it.each([
+  ["auto", "auto"],
+  ["auto", "fusion"],
+  ["auto", "resolved-model"],
+  ["fusion", "auto"],
+  ["fusion", "fusion"],
+  ["fusion", "resolved-model"],
+])(
+  "accounts for an %s request with recorded model %s",
+  (model, selectedModel) => {
+    expect(
+      parseCopilotIssueUsage(transcript({}, { selectedModel }), {
+        ...binding,
+        model,
+      }),
+    ).toMatchObject({
+      state: "complete",
+      totalNanoAiu: 30_206_480_000,
+      selectedModel,
+    });
+  },
+);
+it.each([
+  {},
+  { selectedModel: "" },
+  { selectedModel: "not a model" },
+  { selectedModel: 42 },
+])("rejects absent or invalid Auto model evidence: %j", (start) => {
+  expect(() =>
+    parseCopilotIssueUsage(transcript({}, start), {
+      ...binding,
+      model: "auto",
+    }),
+  ).toThrow();
 });
 it("rejects partial, absent, malformed, mixed and wrong-session/model/worktree evidence", () => {
   for (const content of [

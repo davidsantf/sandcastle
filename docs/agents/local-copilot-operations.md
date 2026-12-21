@@ -115,6 +115,35 @@ Do not print control descriptors, because they contain a secret.
 | Ownership               | `status` → `owner` (`active`, `dead` or released). Control directories must be current-user and private, and unsafe paths are rejected, not repaired ([private control channel](local-orchestration-service.md#private-control-channel)).                                                        | A remote host's liveness                                                             |
 | Worker reachability     | `status` reaches the live service only through the authenticated named pipe or Unix socket. `service-ready` means the control endpoint is live, **not** that worker execution is available ([polling and control](orchestration-workspace.md#polling-and-local-control)).                        | A successful worker run                                                              |
 
+## Auto/Fusion routing
+
+Set a worker phase's `model` to `{ "id": "auto", "family": "auto" }` to
+let Copilot choose from its available models. The CLI also accepts `fusion`
+as an alias. To select a routing profile for that launch, add `autoTier` to
+the phase's `model`: `efficiency`, `balance`, or `intelligence`. Sandcastle
+uses `--auto-tier` rather than editing Copilot's global config
+([provider launch code](../../src/AgentProvider.ts)). CLI source: GitHub
+Copilot CLI 1.0.129 `copilot --help` describes `--model auto` and
+`--auto-tier <preference>`; see also the
+[GitHub CLI command reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference).
+
+Usage accounting and interrupted-plan quarantine retain the session's recorded
+`selectedModel`. A pinned request still requires an exact match; an Auto/Fusion
+request accepts either routing alias or a syntactically valid resolved model ID.
+Missing or malformed IDs still fail the evidence check. The recorded field is
+CLI-reported, not independent evidence of the executing model. These cases are
+covered by synthetic tests only; the `selectedModel` shape of a live Fusion run
+has not been verified
+([usage parser](../../src/OrchestrationCopilotUsage.ts),
+[recovery](../../src/OrchestrationPrFollowup.ts)).
+
+Workspace model settings live in the workspace SQLite database, not the
+Windows launcher JSON. For an installed worker, find its database via
+`database` in `%LOCALAPPDATA%\Sandcastle\Workers\<name>\launcher.json`
+([worker installer](../../scripts/worker-startup/Install-Worker.ps1)).
+Use the revision-checked [runtime update](orchestration-workspace.md#explicit-trusted-local-mode)
+to change it; upgrading Sandcastle does not rewrite installed settings.
+
 ## Credential separation
 
 - **What reaches workers.** A trusted-local worker inherits the full host environment (`src/sandboxes/no-sandbox.ts:67`). Prompt restrictions are not credential enforcement, and the preflight warns that no credential or network isolation exists (`src/OrchestrationNativeHost.ts:926-930`).

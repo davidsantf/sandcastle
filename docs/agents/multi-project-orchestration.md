@@ -183,7 +183,7 @@ installation, not guessed aliases. Execute the trusted module with
   capabilityId: "host-registry-phase-id",
   agentName: "actual-installed-agent-name",
   definitionDigest: "sha256-of-verified-installed-agent-definition",
-  model: { id: "configured-supported-model", family: "canonical-model-family" },
+  model: { id: "auto", family: "auto" },
   available: true
 }
 ```
@@ -197,7 +197,8 @@ the executed agent/model/definition using host-owned backend evidence. Merely
 echoing a requested model or accepting the worker receipt is not attestation.
 
 The adapter calls the existing bounded Sandcastle `run` API using
-`copilot(model.id, { agent: agentName })`, which sends the real `--agent` flag.
+`copilot(model.id, { agent: agentName, autoTier: model.autoTier })`, which sends
+the real `--agent` flag and an optional `--auto-tier` for Auto/Fusion only.
 It supports named specify/plan/decompose/implement/fix/review agents; verification
 remains host-owned. This does not invoke the implementation-only ADO DevSquad
 adapter as a reviewer. Missing/mismatched capabilities and denied authorization

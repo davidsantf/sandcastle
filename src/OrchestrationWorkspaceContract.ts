@@ -1,5 +1,6 @@
 import path from "node:path";
 import { z } from "zod";
+import { copilotPhaseModelSchema } from "./CopilotModelRouting.js";
 import { githubAccountAuthenticationSchema } from "./OrchestrationGithubAccount.js";
 import {
   issueLimitsPolicySchema,
@@ -186,10 +187,7 @@ export const workspacePhaseDefinitionSchema = z.strictObject({
     .string()
     .regex(/^[a-f0-9]{64}$/)
     .optional(),
-  model: z.strictObject({
-    id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}$/),
-    family: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}$/),
-  }),
+  model: copilotPhaseModelSchema,
 });
 export const workspaceLocalValidationSchema = z.strictObject({
   projectId: identifier,

@@ -7,6 +7,10 @@ import {
   type CopilotExecutionControls,
 } from "./CopilotExecutionControls.js";
 import { copilot, type AgentProvider } from "./AgentProvider.js";
+import {
+  copilotPhaseModelSchema,
+  type CopilotAutoTier,
+} from "./CopilotModelRouting.js";
 import type { SandboxProvider } from "./SandboxProvider.js";
 import { run, type RunResult } from "./run.js";
 import { Output, StructuredOutputError } from "./Output.js";
@@ -199,7 +203,11 @@ export interface DevsquadPhaseCapability {
   readonly definitionDigest: string;
   readonly pluginDirectory?: string;
   readonly pluginManifestDigest?: string;
-  readonly model: { readonly id: string; readonly family: string };
+  readonly model: {
+    readonly id: string;
+    readonly family: string;
+    readonly autoTier?: CopilotAutoTier;
+  };
   readonly available: boolean;
 }
 
@@ -220,7 +228,7 @@ export interface OrchestrationLocalExecutionEvidence {
   configuredDefinitionDigest: string;
   pluginDirectory?: string;
   pluginManifestDigest?: string;
-  requestedModel: { readonly id: string; readonly family: string };
+  requestedModel: DevsquadPhaseCapability["model"];
   outcome: "reserved" | "admitted" | "completed" | "failed" | "unknown";
   executionControlsDigest?: string;
   usage?: IssueUsage;
@@ -280,8 +288,11 @@ export function createDevsquadOrchestrationWorker(options: {
       !identifier.test(resolved.capabilityId) ||
       !identifier.test(resolved.agentName) ||
       !resolved.model ||
-      !identifier.test(resolved.model.id) ||
-      !identifier.test(resolved.model.family) ||
+      !copilotPhaseModelSchema.safeParse({
+        id: resolved.model.id,
+        family: resolved.model.family,
+        autoTier: resolved.model.autoTier,
+      }).success ||
       !/^[a-f0-9]{64}$/.test(resolved.definitionDigest) ||
       (resolved.pluginDirectory !== undefined &&
         (!executionControls ||
@@ -310,6 +321,9 @@ export function createDevsquadOrchestrationWorker(options: {
       model: Object.freeze({
         id: resolved.model.id,
         family: resolved.model.family,
+        ...(resolved.model.autoTier !== undefined
+          ? { autoTier: resolved.model.autoTier }
+          : {}),
       }),
       available: resolved.available,
     });
@@ -418,6 +432,7 @@ export function createDevsquadOrchestrationWorker(options: {
           });
           receipt = await createSandcastleOrchestrationWorker({
             agent: copilot(capability.model.id, {
+              autoTier: capability.model.autoTier,
               agent: capability.agentName,
               pluginDirectory: capability.pluginDirectory,
               executionControls: launchControls,
@@ -476,6 +491,7 @@ export function createDevsquadOrchestrationWorker(options: {
     }
     return createSandcastleOrchestrationWorker({
       agent: copilot(capability.model.id, {
+        autoTier: capability.model.autoTier,
         agent: capability.agentName,
         pluginDirectory: capability.pluginDirectory,
         executionControls,

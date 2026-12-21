@@ -17,6 +17,7 @@ import {
 import {
   parseWorkspaceConfiguration,
   workspaceDiscoverySourceSchema,
+  workspacePhaseDefinitionSchema,
 } from "./OrchestrationWorkspaceContract.js";
 import { digest, parseOrchestrationCatalog } from "./MultiProjectProtocol.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
@@ -61,6 +62,31 @@ const route = {
 };
 
 describe("versioned orchestration workspace", () => {
+  it("only accepts supported Auto tiers on Auto phase models", () => {
+    const phase = {
+      stage: "plan",
+      agentName: "devsquad.plan",
+      definitionPath: path.resolve("plan.agent.md"),
+      definitionDigest: "a".repeat(64),
+    };
+    for (const id of ["auto", "fusion"])
+      expect(
+        workspacePhaseDefinitionSchema.parse({
+          ...phase,
+          model: { id, family: "auto", autoTier: "balance" },
+        }).model.autoTier,
+      ).toBe("balance");
+    for (const [id, autoTier] of [
+      ["auto", "fastest"],
+      ["fixture-model", "balance"],
+    ])
+      expect(() =>
+        workspacePhaseDefinitionSchema.parse({
+          ...phase,
+          model: { id, family: "fixture", autoTier },
+        }),
+      ).toThrow(/autoTier/);
+  });
   it("rejects ambiguous account bindings across sources for the same repository", () => {
     const { store, directory } = setup();
     const config = initializeWorkspace(store);
