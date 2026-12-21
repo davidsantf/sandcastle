@@ -123,7 +123,7 @@ export interface CoworkOrchestrationFactoryOptions {
       request: OrchestrationWorkerRequest,
       intent: string,
       signal: AbortSignal,
-      beforeEffect?: (effect?: "pr-create") => Promise<void>,
+      beforeEffect?: (effect?: "branch-push" | "pr-create") => Promise<void>,
     ): Promise<
       | { state: "completed"; receipt: CoworkChangeRequestReceipt }
       | { state: "unknown" | "failed"; evidence?: string }
@@ -176,6 +176,7 @@ export interface CoworkOrchestrationFactoryOptions {
 const registrationSchema = z.strictObject({
   intent: z.string().regex(/^[a-f0-9]{64}$/),
   state: z.enum(["reserved", "completed", "unknown", "blocked"]),
+  branchPushAuthorized: z.literal(true).optional(),
   prCreateAuthorized: z.literal(true).optional(),
   receipt: z
     .strictObject({
@@ -229,6 +230,107 @@ export function createOrchestrationChangeRequestRegistrar(
       receipt.intent === intent &&
       receipt.revision === request.revision &&
       registrationSchema.safeParse(completion(receipt)).success;
+    const dispatch = async (
+      startVersion: number,
+      branchPushResume: boolean,
+    ): ReturnType<NonNullable<MultiProjectHost["registerChangeRequest"]>> => {
+      let outcome: Awaited<ReturnType<typeof publisher.create>>;
+      let publicationVersion = startVersion;
+      let branchPushAuthorized = branchPushResume;
+      let prCreateAuthorized = false;
+      const unsettled = (
+        state: "reserved" | "unknown",
+        branchPush = branchPushAuthorized,
+        prCreate = prCreateAuthorized,
+      ) => ({
+        intent,
+        state,
+        ...(branchPush ? { branchPushAuthorized: true as const } : {}),
+        ...(prCreate ? { prCreateAuthorized: true as const } : {}),
+      });
+      try {
+        outcome = await publisher.create(
+          request,
+          intent,
+          signal,
+          async (effect) => {
+            signal.throwIfAborted();
+            // A resumed push hold may only continue to an exactly fenced PR creation.
+            if (branchPushResume && effect !== "pr-create")
+              throw new Error("Interrupted branch push cannot be replayed");
+            const recoverable = !!publisher.reconcile;
+            const prCreate = effect === "pr-create" && recoverable;
+            const branchPush = effect === "branch-push" && recoverable;
+            if (
+              !journal.compareAndSwapHostRecord(
+                runId,
+                lease,
+                key,
+                publicationVersion,
+                unsettled(
+                  "reserved",
+                  branchPushAuthorized || branchPush,
+                  prCreateAuthorized || prCreate,
+                ),
+                {
+                  kind: prCreate
+                    ? "change-request-pr-create-authorized"
+                    : branchPush
+                      ? "change-request-branch-push-authorized"
+                      : "change-request-effect-authorized",
+                },
+              )
+            )
+              throw new Error("Change request effect reservation lost");
+            branchPushAuthorized ||= branchPush;
+            prCreateAuthorized ||= prCreate;
+            publicationVersion++;
+          },
+        );
+      } catch {
+        return {
+          state: "unknown",
+          evidence: "Change request transport outcome is unresolved",
+        };
+      }
+      if (
+        outcome.state !== "completed" ||
+        signal.aborted ||
+        !validReceipt(outcome.receipt) ||
+        !(await publisher.attest(request, outcome.receipt, signal))
+      ) {
+        journal.compareAndSwapHostRecord(
+          runId,
+          lease,
+          key,
+          publicationVersion,
+          unsettled("unknown"),
+          { kind: "change-request-unknown" },
+        );
+        return {
+          state: "unknown",
+          evidence:
+            outcome.state !== "completed" && outcome.evidence
+              ? outcome.evidence
+              : "Change request creation lacks independent current attestation",
+        };
+      }
+      if (
+        !journal.compareAndSwapHostRecord(
+          runId,
+          lease,
+          key,
+          publicationVersion,
+          completion(outcome.receipt),
+          { kind: "change-request-completed" },
+        )
+      )
+        return {
+          state: "unknown",
+          evidence: "Change request receipt checkpoint failed",
+        };
+      return { state: "registered", ...outcome.receipt, evidence: key };
+    };
     if (prior.value !== null) {
       const record = registrationSchema.parse(prior.value);
       if (record.intent !== intent)
@@ -279,6 +381,14 @@ export function createOrchestrationChangeRequestRegistrar(
           };
         return { state: "registered", ...receipt, evidence: key };
       }
+      if (
+        (record.state === "reserved" || record.state === "unknown") &&
+        record.branchPushAuthorized &&
+        !record.prCreateAuthorized &&
+        publisher.reconcile &&
+        !signal.aborted
+      )
+        return dispatch(prior.version, true);
       return {
         state: record.state === "blocked" ? "blocked" : "unknown",
         evidence: "Retained registration cannot be redispatched",
@@ -328,87 +438,7 @@ export function createOrchestrationChangeRequestRegistrar(
         state: "unknown",
         evidence: "Change request authorization fence changed",
       };
-    let outcome: Awaited<ReturnType<typeof publisher.create>>;
-    let publicationVersion = 2;
-    let prCreateAuthorized = false;
-    const unsettled = (
-      state: "reserved" | "unknown",
-      authorized = prCreateAuthorized,
-    ) => ({
-      intent,
-      state,
-      ...(authorized ? { prCreateAuthorized: true } : {}),
-    });
-    try {
-      outcome = await publisher.create(
-        request,
-        intent,
-        signal,
-        async (effect) => {
-          signal.throwIfAborted();
-          const prCreate = effect === "pr-create" && !!publisher.reconcile;
-          if (
-            !journal.compareAndSwapHostRecord(
-              runId,
-              lease,
-              key,
-              publicationVersion,
-              unsettled("reserved", prCreateAuthorized || prCreate),
-              {
-                kind: prCreate
-                  ? "change-request-pr-create-authorized"
-                  : "change-request-effect-authorized",
-              },
-            )
-          )
-            throw new Error("Change request effect reservation lost");
-          prCreateAuthorized ||= prCreate;
-          publicationVersion++;
-        },
-      );
-    } catch {
-      return {
-        state: "unknown",
-        evidence: "Change request transport outcome is unresolved",
-      };
-    }
-    if (
-      outcome.state !== "completed" ||
-      signal.aborted ||
-      !validReceipt(outcome.receipt) ||
-      !(await publisher.attest(request, outcome.receipt, signal))
-    ) {
-      journal.compareAndSwapHostRecord(
-        runId,
-        lease,
-        key,
-        publicationVersion,
-        unsettled("unknown"),
-        { kind: "change-request-unknown" },
-      );
-      return {
-        state: "unknown",
-        evidence:
-          outcome.state !== "completed" && outcome.evidence
-            ? outcome.evidence
-            : "Change request creation lacks independent current attestation",
-      };
-    }
-    if (
-      !journal.compareAndSwapHostRecord(
-        runId,
-        lease,
-        key,
-        publicationVersion,
-        completion(outcome.receipt),
-        { kind: "change-request-completed" },
-      )
-    )
-      return {
-        state: "unknown",
-        evidence: "Change request receipt checkpoint failed",
-      };
-    return { state: "registered", ...outcome.receipt, evidence: key };
+    return dispatch(2, false);
   };
 }
 

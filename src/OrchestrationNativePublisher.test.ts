@@ -588,6 +588,44 @@ describe("real host-owned native publication transports (no network writes)", ()
     );
   });
   it.each([false, true])(
+    "names the GitHub push fence and resumes only through PR creation (provider stored=%s)",
+    async (stored) => {
+      const f = fixture();
+      const git = f.transport.git.getMockImplementation()!;
+      f.transport.git.mockImplementation(async (command) => {
+        if (!command.args.includes("push")) return git(command);
+        await git(command);
+        if (!stored) f.setHead(undefined);
+        throw new Error("fixture-token lost push response");
+      });
+      expect(
+        await f.make().create(f.request, intent, signal(), f.fence),
+      ).toMatchObject({
+        state: "unknown",
+        evidence: expect.stringContaining("branch-push"),
+      });
+      expect(f.fence.mock.calls).toEqual([["branch-push"]]);
+      const resume = vi.fn(async (effect?: string) => {
+        if (effect !== "pr-create") throw new Error("Push replay refused");
+      });
+      expect(
+        (await f.make().create(f.request, intent, signal(), resume)).state,
+      ).toBe(stored ? "completed" : "unknown");
+      expect(resume.mock.calls).toEqual([
+        [stored ? "pr-create" : "branch-push"],
+      ]);
+      expect(f.calls.filter((effect) => effect === "push")).toHaveLength(1);
+      expect(
+        f.transport.http.mock.calls.filter(([r]) => r.method === "POST"),
+      ).toHaveLength(stored ? 1 : 0);
+    },
+  );
+  it("keeps ADO effect fences unnamed", async () => {
+    const f = fixture("ado");
+    await f.make().create(f.request, intent, signal(), f.fence);
+    expect(f.fence.mock.calls).toEqual([[], []]);
+  });
+  it.each([false, true])(
     "never retries a lost PR POST response (provider committed=%s)",
     async (committed) => {
       const f = fixture();

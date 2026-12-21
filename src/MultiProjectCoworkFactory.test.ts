@@ -320,6 +320,121 @@ describe("composed durable compatibility orchestration", () => {
     expect(f.create).not.toHaveBeenCalled();
     f.journal.release(lease);
   });
+  it.each([
+    "before-store",
+    "after-store",
+    "existing-pr",
+    "changed-branch",
+    "lease-lost",
+    "legacy",
+    "no-reconcile",
+  ] as const)(
+    "resumes an interrupted branch push only from exact remote state without another push: %s",
+    async (mode) => {
+      const f = fixture();
+      const request = {
+        invocation: "fixture-invocation",
+        intent: "fixture-intent",
+        stage: "verify" as const,
+        project: f.catalog.projects[0]!,
+        task: f.catalog.tasks[0]!,
+        artifacts: {},
+        contracts: {},
+        revision: initial,
+        baseRevision: initial,
+        failures: [],
+      };
+      const provider = {
+        head: undefined as string | undefined,
+        pulls: 0,
+        pushes: 0,
+        posts: 0,
+        crash: true,
+      };
+      let onPrFence = () => {};
+      const create = vi.fn<
+        CoworkOrchestrationFactoryOptions["changeRequests"]["create"]
+      >(async (req, intent, signal, beforeEffect) => {
+        try {
+          if (provider.pulls) return { state: "unknown" };
+          if (provider.head !== undefined && provider.head !== req.revision)
+            return { state: "unknown" };
+          if (provider.head === undefined) {
+            await (mode === "legacy"
+              ? beforeEffect!()
+              : beforeEffect!("branch-push"));
+            provider.pushes++;
+            if (provider.crash && mode === "before-store")
+              throw new Error("Injected crash before the provider stores");
+            provider.head = req.revision;
+          }
+          if (provider.crash)
+            throw new Error("Injected crash after the provider stores");
+          onPrFence();
+          await beforeEffect!("pr-create");
+          provider.posts++;
+          provider.pulls++;
+          return f.create(req, intent, signal);
+        } catch (error) {
+          if (provider.crash) throw error;
+          return { state: "unknown" };
+        }
+      });
+      const reconcile =
+        vi.fn<
+          NonNullable<
+            CoworkOrchestrationFactoryOptions["changeRequests"]["reconcile"]
+          >
+        >();
+      const publisher = {
+        ...f.options.changeRequests,
+        create,
+        ...(mode === "no-reconcile" ? {} : { reconcile }),
+      };
+      const register = (lease: ReturnType<MultiProjectJournal["claim"]>) =>
+        createOrchestrationChangeRequestRegistrar(
+          { runId: f.catalog.id, journal: f.journal, lease },
+          publisher,
+        )(request, new AbortController().signal);
+      const lease = f.journal.claim(30_000);
+      f.journal.initialize(f.catalog, lease);
+      expect(await register(lease)).toMatchObject({ state: "unknown" });
+      f.journal.release(lease);
+      provider.crash = false;
+      if (mode === "existing-pr") provider.pulls = 1;
+      if (mode === "changed-branch") provider.head = "d".repeat(40);
+      const recoveredLease = f.journal.claim(30_000);
+      if (mode === "lease-lost")
+        onPrFence = () => {
+          onPrFence = () => {};
+          f.journal.release(recoveredLease);
+        };
+      const recoverable = mode === "after-store" || mode === "lease-lost";
+      if (mode === "lease-lost")
+        await expect(register(recoveredLease)).rejects.toThrow(/lease/i);
+      else
+        expect(await register(recoveredLease)).toMatchObject({
+          state: mode === "after-store" ? "registered" : "unknown",
+        });
+      const nextLease =
+        mode === "lease-lost" ? f.journal.claim(30_000) : recoveredLease;
+      expect(await register(nextLease)).toMatchObject({
+        state: recoverable ? "registered" : "unknown",
+      });
+      expect(provider.pushes).toBe(1);
+      expect(provider.posts).toBe(recoverable ? 1 : 0);
+      expect(create).toHaveBeenCalledTimes(
+        mode === "legacy" || mode === "no-reconcile"
+          ? 1
+          : mode === "after-store"
+            ? 2
+            : 3,
+      );
+      expect(reconcile).not.toHaveBeenCalled();
+      expect(f.create).toHaveBeenCalledTimes(recoverable ? 1 : 0);
+      f.journal.release(nextLease);
+    },
+  );
   it.each([false, true])(
     "fences each native publication effect and preserves no-replay after ownership loss=%s",
     async (loseOwner) => {
