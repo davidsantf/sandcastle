@@ -15,7 +15,18 @@ vi.mock("node:child_process", async () => {
 });
 
 import { execFile, execFileSync } from "node:child_process";
-import { writeFileSync, mkdtempSync, unlinkSync, rmdirSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+  mkdtempSync,
+  unlinkSync,
+  rmdirSync,
+} from "node:fs";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { podman, defaultImageName } from "./podman.js";
@@ -907,6 +918,169 @@ describe("podman()", () => {
     expect(process.listenerCount("SIGINT")).toBe(sigintBefore);
     expect(process.listenerCount("SIGTERM")).toBe(sigtermBefore);
     expect(process.listenerCount("exit")).toBe(exitBefore);
+  });
+});
+
+describe("podman() secret and control-socket hardening", () => {
+  const worktreeMount = {
+    hostPath: "/tmp/worktree",
+    sandboxPath: "/home/agent/workspace",
+  };
+
+  it("keeps env values out of argv and passes them via a removed owner-only env file", async () => {
+    const secret = "s3cr3t-token-value";
+    const multiline = "line-one\nline-two-secret";
+    let envFilePath: string | undefined;
+    let envFileContent: string | undefined;
+    let envFileMode: number | undefined;
+    let runOptions: { env?: NodeJS.ProcessEnv } | undefined;
+    mockExecFile.mockImplementation((_command, args, ...rest: any[]) => {
+      const callback = rest[rest.length - 1];
+      if (Array.isArray(args) && args[0] === "run") {
+        envFilePath = args[args.indexOf("--env-file") + 1];
+        envFileContent = readFileSync(envFilePath!, "utf8");
+        envFileMode = statSync(envFilePath!).mode & 0o777;
+        runOptions = rest[0];
+      }
+      callback(null, podmanStdout(args), "");
+      return undefined as any;
+    });
+
+    const handle = await podman().create({
+      worktreePath: "/tmp/worktree",
+      hostRepoPath: "/tmp/repo",
+      mounts: [worktreeMount],
+      env: { API_TOKEN: secret, PEM: multiline },
+    });
+
+    const allArgs = mockExecFile.mock.calls.flatMap(([, args]) =>
+      Array.isArray(args) ? (args as string[]) : [],
+    );
+    for (const arg of allArgs) {
+      expect(arg).not.toContain(secret);
+      expect(arg).not.toContain("line-two-secret");
+    }
+    expect(allArgs).not.toContain("-e");
+    expect(envFileContent).toBe(`API_TOKEN=${secret}\nPEM\nHOME=/home/agent\n`);
+    expect(runOptions?.env?.PEM).toBe(multiline);
+    expect(runOptions?.env?.API_TOKEN).toBeUndefined();
+    if (process.platform !== "win32") expect(envFileMode).toBe(0o600);
+    expect(existsSync(envFilePath!)).toBe(false);
+
+    await handle.close();
+  });
+
+  it("removes the env file when podman run fails", async () => {
+    let envFilePath: string | undefined;
+    mockExecFile.mockImplementation((_command, args, ...rest: any[]) => {
+      const callback = rest[rest.length - 1];
+      if (Array.isArray(args) && args[0] === "run") {
+        envFilePath = args[args.indexOf("--env-file") + 1];
+        callback(new Error("boom"), "", "");
+      } else {
+        callback(null, podmanStdout(args), "");
+      }
+      return undefined as any;
+    });
+
+    await expect(
+      podman().create({
+        worktreePath: "/tmp/worktree",
+        hostRepoPath: "/tmp/repo",
+        mounts: [worktreeMount],
+        env: { API_TOKEN: "x" },
+      }),
+    ).rejects.toThrow("podman run failed");
+    expect(envFilePath).toMatch(/sandcastle-podman-env-/);
+    expect(existsSync(envFilePath!)).toBe(false);
+  });
+
+  it("rejects env names Podman would misparse without echoing values", async () => {
+    mockPodmanSuccess();
+    const create = podman().create({
+      worktreePath: "/tmp/worktree",
+      hostRepoPath: "/tmp/repo",
+      mounts: [worktreeMount],
+      env: { "BAD=NAME": "hidden-value" },
+    });
+    await expect(create).rejects.toThrow(
+      'Invalid environment variable name for Podman: "BAD=NAME"',
+    );
+    await expect(create).rejects.not.toThrow("hidden-value");
+    expect(
+      mockExecFile.mock.calls.some(
+        ([, args]) => (args as string[])[0] === "run",
+      ),
+    ).toBe(false);
+  });
+
+  describe("control socket mounts", () => {
+    let dir: string;
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const setup = () => {
+      dir = mkdtempSync(join(tmpdir(), "podman-sock-test-"));
+      const engineDir = join(dir, "engine");
+      mkdirSync(engineDir);
+      writeFileSync(join(engineDir, "podman.sock"), "");
+      writeFileSync(join(engineDir, "custom-endpoint"), "");
+      return engineDir;
+    };
+
+    it("rejects a user mount of a podman/docker socket path", () => {
+      const engineDir = setup();
+      expect(() =>
+        podman({
+          mounts: [
+            {
+              hostPath: join(engineDir, "podman.sock"),
+              sandboxPath: "/var/run/docker.sock",
+            },
+          ],
+        }),
+      ).toThrow("Refusing to mount a container engine control socket");
+    });
+
+    it("rejects a symlinked directory that resolves to one containing the DOCKER_HOST socket", () => {
+      const engineDir = setup();
+      vi.stubEnv("DOCKER_HOST", `unix://${join(engineDir, "custom-endpoint")}`);
+      const alias = join(dir, "innocent");
+      symlinkSync(engineDir, alias, "junction");
+      expect(() =>
+        podman({ mounts: [{ hostPath: alias, sandboxPath: "/mnt/x" }] }),
+      ).toThrow(/control socket.*resolves to/);
+    });
+
+    it("rejects internal mounts at create time before running podman", async () => {
+      const engineDir = setup();
+      mockPodmanSuccess();
+      await expect(
+        podman().create({
+          worktreePath: "/tmp/worktree",
+          hostRepoPath: "/tmp/repo",
+          mounts: [
+            worktreeMount,
+            {
+              hostPath: join(engineDir, "podman.sock"),
+              sandboxPath: "/run/podman/podman.sock",
+            },
+          ],
+          env: {},
+        }),
+      ).rejects.toThrow("Refusing to mount a container engine control socket");
+      expect(mockExecFile).not.toHaveBeenCalled();
+    });
+
+    it("still accepts unrelated directory mounts", () => {
+      setup();
+      const data = join(dir, "data");
+      mkdirSync(data);
+      expect(
+        podman({ mounts: [{ hostPath: data, sandboxPath: "/mnt/data" }] }).tag,
+      ).toBe("bind-mount");
+    });
   });
 });
 

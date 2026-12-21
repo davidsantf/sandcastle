@@ -13,6 +13,9 @@ import {
   type StdioOptions,
 } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import {
   createBindMountSandboxProvider,
@@ -25,6 +28,7 @@ import {
 import type { MountConfig } from "../MountConfig.js";
 import type { SelinuxLabel } from "../mountUtils.js";
 import {
+  assertNoContainerEngineSocketMounts,
   defaultImageName,
   resolveUserMounts,
   formatVolumeMount,
@@ -72,9 +76,16 @@ export interface PodmanOptions {
    *
    * Each entry specifies a `hostPath` (tilde-expanded) and `sandboxPath`.
    * If `hostPath` does not exist, sandbox creation fails with a clear error.
+   * Mounting a Podman or Docker control socket (or a directory containing a
+   * known one, after resolving symlinks) is rejected.
    */
   readonly mounts?: readonly MountConfig[];
-  /** Environment variables injected by this provider. Merged at launch time with env resolver and agent provider env. */
+  /**
+   * Environment variables injected by this provider. Merged at launch time with env resolver and agent provider env.
+   *
+   * Values are passed to `podman run` through a temporary owner-only
+   * `--env-file`, never on the command line.
+   */
   readonly env?: Record<string, string>;
   /**
    * Podman network(s) to attach the container to.
@@ -94,8 +105,8 @@ export interface PodmanOptions {
    * - `[999]` → `--group-add 999`
    * - `["docker", 999]` → `--group-add docker --group-add 999`
    *
-   * Useful for granting access to a bind-mounted Docker socket (Docker-outside-of-Docker).
-   * When omitted, no `--group-add` flags are added.
+   * Podman and Docker control sockets cannot be mounted into a Podman
+   * sandbox (see `mounts`). When omitted, no `--group-add` flags are added.
    */
   readonly groups?: readonly (string | number)[];
   /**
@@ -155,6 +166,7 @@ export const podman = (options?: PodmanOptions): SandboxProvider => {
     : [];
   // Validate file mounts and collect parent dirs to create at container start.
   // Throws at construction time if any file mount parent is outside sandboxHomedir.
+  assertNoContainerEngineSocketMounts(userMounts);
   const parentDirsToCreate = processFileMountParents(
     userMounts,
     sandboxHomedir,
@@ -173,6 +185,8 @@ export const podman = (options?: PodmanOptions): SandboxProvider => {
         createOptions.mounts.find(
           (m) => m.hostPath === createOptions.worktreePath,
         )?.sandboxPath ?? "/home/agent/workspace";
+
+      assertNoContainerEngineSocketMounts(createOptions.mounts);
 
       // Build volume mount strings with optional SELinux label (internal + user mounts)
       const allMounts = [...createOptions.mounts, ...userMounts];
@@ -193,10 +207,8 @@ export const podman = (options?: PodmanOptions): SandboxProvider => {
       await checkImageExists(imageName);
 
       const env = { ...createOptions.env, HOME: "/home/agent" };
-      const envArgs = Object.entries(env).flatMap(([key, value]) => [
-        "-e",
-        `${key}=${value}`,
-      ]);
+      const { content: envFileContent, inherited: inheritedEnv } =
+        formatPodmanEnvFile(env);
       const volumeArgs = volumeMounts.flatMap((v) => ["-v", v]);
       const usernsArgs = userns
         ? [`--userns=keep-id:uid=${containerUid},gid=${containerGid}`]
@@ -219,39 +231,54 @@ export const podman = (options?: PodmanOptions): SandboxProvider => {
       const cpusArgs =
         options?.cpus !== undefined ? ["--cpus", String(options.cpus)] : [];
 
-      // Start container via podman run
-      await new Promise<void>((resolve, reject) => {
-        execFile(
-          "podman",
-          [
-            "run",
-            "-d",
-            "--name",
-            containerName,
-            ...userArgs,
-            ...usernsArgs,
-            ...networkArgs,
-            ...groupArgs,
-            ...deviceArgs,
-            ...cpusArgs,
-            "-w",
-            worktreePath,
-            ...envArgs,
-            ...volumeArgs,
-            "--entrypoint",
-            "sleep",
-            imageName,
-            "infinity",
-          ],
-          (error) => {
-            if (error) {
-              reject(new Error(`podman run failed: ${error.message}`));
-            } else {
-              resolve();
-            }
-          },
-        );
-      });
+      // Start container via podman run. Environment values go through an
+      // owner-only env file so they never appear in argv or process listings.
+      const envDir = await mkdtemp(join(tmpdir(), "sandcastle-podman-env-"));
+      try {
+        const envFile = join(envDir, "env");
+        await writeFile(envFile, envFileContent, { mode: 0o600, flag: "wx" });
+        await new Promise<void>((resolve, reject) => {
+          execFile(
+            "podman",
+            [
+              "run",
+              "-d",
+              "--name",
+              containerName,
+              ...userArgs,
+              ...usernsArgs,
+              ...networkArgs,
+              ...groupArgs,
+              ...deviceArgs,
+              ...cpusArgs,
+              "-w",
+              worktreePath,
+              "--env-file",
+              envFile,
+              ...volumeArgs,
+              "--entrypoint",
+              "sleep",
+              imageName,
+              "infinity",
+            ],
+            {
+              env:
+                Object.keys(inheritedEnv).length > 0
+                  ? { ...process.env, ...inheritedEnv }
+                  : process.env,
+            },
+            (error) => {
+              if (error) {
+                reject(new Error(`podman run failed: ${error.message}`));
+              } else {
+                resolve();
+              }
+            },
+          );
+        });
+      } finally {
+        await rm(envDir, { recursive: true, force: true });
+      }
 
       // Create parent directories for file mounts and chown to the container user
       for (const dir of parentDirsToCreate) {
@@ -458,6 +485,40 @@ export const podman = (options?: PodmanOptions): SandboxProvider => {
 
 // Re-export for backwards compatibility
 export { defaultImageName };
+
+/**
+ * Serialize container environment for `podman run --env-file`.
+ *
+ * Podman reads `KEY=value` lines verbatim but cannot represent line breaks in
+ * a value. Such values are written as key-only lines and supplied through the
+ * Podman client's own environment (`inherited`), which Podman resolves for
+ * key-only entries; they still never appear in argv.
+ */
+export const formatPodmanEnvFile = (
+  env: Readonly<Record<string, string>>,
+): { content: string; inherited: Record<string, string> } => {
+  const lines: string[] = [];
+  const inherited: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (
+      key === "" ||
+      /[=\r\n\0]/.test(key) ||
+      /^[\s#]/.test(key) ||
+      key.endsWith("*")
+    ) {
+      throw new Error(
+        `Invalid environment variable name for Podman: ${JSON.stringify(key)}`,
+      );
+    }
+    if (/[\r\n]/.test(value)) {
+      lines.push(key);
+      inherited[key] = value;
+    } else {
+      lines.push(`${key}=${value}`);
+    }
+  }
+  return { content: lines.length ? `${lines.join("\n")}\n` : "", inherited };
+};
 
 const checkImageExists = (imageName: string): Promise<void> =>
   new Promise<void>((resolve, reject) => {

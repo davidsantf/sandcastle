@@ -12,6 +12,8 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import {
+  assertNoContainerEngineSocketMounts,
+  containerEngineSocketCandidates,
   defaultImageName,
   expandTilde,
   resolveHostPath,
@@ -983,5 +985,47 @@ describe("processFileMountParents", () => {
     ];
     const result = processFileMountParents(mounts, sandboxHomedir, fileStatFn);
     expect(result).toEqual(["/home/agent/.config/deep/nested"]);
+  });
+});
+
+describe("assertNoContainerEngineSocketMounts", () => {
+  it("rejects Windows named-pipe engine endpoints", () => {
+    for (const hostPath of [
+      "\\\\.\\pipe\\docker_engine",
+      "//./pipe/podman-machine-default",
+    ]) {
+      expect(() =>
+        assertNoContainerEngineSocketMounts([{ hostPath }], []),
+      ).toThrow("Refusing to mount a container engine control socket");
+    }
+  });
+
+  it("rejects a directory containing an existing candidate socket and accepts siblings", () => {
+    // existsSync is mocked: only "/existing/path" exists.
+    expect(() =>
+      assertNoContainerEngineSocketMounts(
+        [{ hostPath: "/existing" }],
+        ["/existing/path"],
+      ),
+    ).toThrow("Refusing to mount a container engine control socket");
+    expect(() =>
+      assertNoContainerEngineSocketMounts(
+        [{ hostPath: "/existing-other" }, { hostPath: "/home/testuser/data" }],
+        ["/existing/path", "/missing/docker-endpoint"],
+      ),
+    ).not.toThrow();
+  });
+  it("derives candidates from DOCKER_HOST, CONTAINER_HOST and XDG_RUNTIME_DIR", () => {
+    const candidates = containerEngineSocketCandidates({
+      DOCKER_HOST: "unix:///custom/docker.sock",
+      CONTAINER_HOST: "ssh://user@host/run/podman/podman.sock",
+      XDG_RUNTIME_DIR: "/run/user/1000",
+    });
+    expect(candidates).toContain("/var/run/docker.sock");
+    expect(candidates).toContain("/custom/docker.sock");
+    expect(candidates).toContain(
+      join("/run/user/1000", "podman", "podman.sock"),
+    );
+    expect(candidates).not.toContain("ssh://user@host/run/podman/podman.sock");
   });
 });
