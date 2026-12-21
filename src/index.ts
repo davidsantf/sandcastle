@@ -646,3 +646,19 @@ export type {
   DevSquadAdoHumanControlSnapshot,
   DevSquadAdoHumanControlResult,
 } from "./DevSquadAdoHumanControlTypes.js";
+
+// Issue 18: work-item finalization after observed PR completion; never merges or approves.
+export { finalizeDevSquadAdoWorkItem } from "./DevSquadAdoHumanFinalization.js";
+export type {
+  DevSquadAdoPullRequestMergeState,
+  DevSquadAdoPullRequestApprovalState,
+  DevSquadAdoPullRequestCompletionStatus,
+  DevSquadAdoHumanFinalizationDecision,
+  DevSquadAdoHumanFinalizationPolicy,
+  DevSquadAdoHumanFinalizationControlPlane,
+  DevSquadAdoHumanDecisionRequest,
+  DevSquadAdoHumanFinalizationDependencies,
+  FinalizeDevSquadAdoWorkItemRequest,
+  DevSquadAdoHumanFinalizationReason,
+  DevSquadAdoHumanFinalizationResult,
+} from "./DevSquadAdoHumanFinalization.js";

@@ -30,3 +30,21 @@ Tests cover read-only status/audit, exact replay, denied human evidence, stale
 fencing, occurrence equivocation, pending-phase isolation, and explicit
 completed/failed adjudication. All provider and human systems remain injected
 fakes.
+
+## Addendum: work-item finalization after PR completion (issue #18)
+
+FR-011 continues to bind `runDevSquadAdoHumanControl`. The separate
+`finalizeDevSquadAdoWorkItem` composition adds no live operation: it calls only
+host-injected seams.
+
+| ID     | Requirement                                                                                                                                                                                   |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| FR-013 | Observe PR merge state (`active`/`completed`/`abandoned`) and approval (`approved`/`pending`/`rejected`) only through an injected `getPullRequestCompletionStatus` seam; reject other values. |
+| FR-014 | Require explicit `requireHumanConfirmation` and `requireApproval` policy booleans. A required human decision comes only from an injected verifier returning `confirmed`/`pending`/`rejected`. |
+| FR-015 | Apply the single host-supplied work-item update only after observed completion, required approval, and confirmation or policy permission. Never merge, approve, complete, or comment.         |
+| FR-016 | Return `completed`, `pending` with `pendingHumanAction`, or `blocked`; sanitize seam failures and report a failed update as uncertain without retrying it.                                    |
+
+Tests cover confirmed completion, policy-only completion, pending PR, pending
+approval, pending human confirmation, human rejection, abandoned PR, rejected
+approval, malformed observations or decisions, invalid input, and an uncertain
+update. The slice-19 MCP adapter does not yet map `getPullRequestCompletionStatus`.
