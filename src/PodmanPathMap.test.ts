@@ -57,6 +57,9 @@ describe("createPodmanHostPathMapper", () => {
           },
         ]);
         expect(aliasMap(path.join(dir, "alias"))).toBe("/host/real");
+        expect(aliasMap(path.join(dir, "alias", "not-yet", "file"))).toBe(
+          "/host/real/not-yet/file",
+        );
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }

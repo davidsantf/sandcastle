@@ -29,6 +29,7 @@ import type { MountConfig } from "../MountConfig.js";
 import type { SelinuxLabel } from "../mountUtils.js";
 import {
   assertNoContainerEngineSocketMounts,
+  assertNoPodmanHostSocketMounts,
   defaultImageName,
   resolveUserMounts,
   formatVolumeMount,
@@ -217,7 +218,7 @@ export const podman = (options?: PodmanOptions): SandboxProvider => {
       const allMounts = [...createOptions.mounts, ...userMounts].map((m) =>
         toPodmanHostPath ? { ...m, hostPath: toPodmanHostPath(m.hostPath) } : m,
       );
-      if (toPodmanHostPath) assertNoContainerEngineSocketMounts(allMounts, []);
+      if (toPodmanHostPath) assertNoPodmanHostSocketMounts(allMounts);
       const volumeMounts = allMounts.map((m) =>
         formatVolumeMount(m, selinuxLabel),
       );

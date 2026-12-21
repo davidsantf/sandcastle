@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import {
   assertNoContainerEngineSocketMounts,
+  assertNoPodmanHostSocketMounts,
   containerEngineSocketCandidates,
   defaultImageName,
   expandTilde,
@@ -1027,5 +1028,37 @@ describe("assertNoContainerEngineSocketMounts", () => {
       join("/run/user/1000", "podman", "podman.sock"),
     );
     expect(candidates).not.toContain("ssh://user@host/run/podman/podman.sock");
+  });
+});
+
+describe("assertNoPodmanHostSocketMounts", () => {
+  it.each([
+    "/run/user/1000",
+    "/run/user/1000/podman",
+    "/run/user/1000/podman/podman.sock",
+    "/var/run/user/1000/",
+    "/run",
+    "/var/run",
+    "/",
+    "/run/podman",
+    "/var/run/docker.sock",
+    "/srv/custom/docker-rootless.sock",
+  ])("rejects host path %s", (hostPath) => {
+    expect(() => assertNoPodmanHostSocketMounts([{ hostPath }])).toThrow(
+      "Refusing to mount a container engine control socket",
+    );
+  });
+
+  it("accepts ordinary Podman-host data paths", () => {
+    expect(() =>
+      assertNoPodmanHostSocketMounts([
+        {
+          hostPath:
+            "/home/user/.local/share/containers/storage/volumes/ws/_data",
+        },
+        { hostPath: "/run/user-data" },
+        { hostPath: "/srv/repos/a" },
+      ]),
+    ).not.toThrow();
   });
 });

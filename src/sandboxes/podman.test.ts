@@ -1149,6 +1149,27 @@ describe("podman() hostPathMap", () => {
         hostPathMap: [
           { coordinatorPath: "/workspace", podmanHostPath: "/srv/ws" },
           {
+            coordinatorPath: "/workspace/repo/.sandcastle/worktrees/w1",
+            podmanHostPath: "/run/user/1000",
+          },
+        ],
+      }).create(createOptions),
+    ).rejects.toThrow("Refusing to mount a container engine control socket");
+    expect(mockExecFile).not.toHaveBeenCalled();
+  });
+
+  it("names the env var when SANDCASTLE_PODMAN_HOST_PATH_MAP is malformed", () => {
+    vi.stubEnv("SANDCASTLE_PODMAN_HOST_PATH_MAP", "{not json");
+    expect(() => podman()).toThrow("Invalid SANDCASTLE_PODMAN_HOST_PATH_MAP");
+  });
+
+  it("rejects a mapping that lands on a named engine socket", async () => {
+    mockPodmanSuccess();
+    await expect(
+      podman({
+        hostPathMap: [
+          { coordinatorPath: "/workspace", podmanHostPath: "/srv/ws" },
+          {
             coordinatorPath: "/workspace/repo/.git",
             podmanHostPath: "/run/podman/podman.sock",
           },

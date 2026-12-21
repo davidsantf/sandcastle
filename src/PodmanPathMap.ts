@@ -37,7 +37,16 @@ const normalizedAbsolute = (value: unknown, field: string): string => {
 export const parsePodmanHostPathMap = (
   value: unknown,
 ): PodmanHostPathMapping[] => {
-  const entries = typeof value === "string" ? JSON.parse(value) : value;
+  let entries: unknown = value;
+  if (typeof value === "string") {
+    try {
+      entries = JSON.parse(value);
+    } catch (error) {
+      throw new Error(
+        `Invalid ${PODMAN_HOST_PATH_MAP_ENV}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
   if (!Array.isArray(entries) || entries.length === 0)
     throw new Error("Podman host path map must be a non-empty array");
   const seen = new Set<string>();
@@ -64,10 +73,19 @@ export const parsePodmanHostPathMap = (
 const canonical = (path: string): string => {
   // Mapping targets a Linux coordinator; native Windows paths are never POSIX.
   if (process.platform === "win32") return posix.normalize(path);
-  try {
-    return realpathSync.native(path);
-  } catch {
-    return posix.normalize(path);
+  // Resolve the deepest existing ancestor so missing children of a symlinked
+  // directory still map to the real location.
+  const missing: string[] = [];
+  let current = posix.normalize(path);
+  for (;;) {
+    try {
+      return posix.join(realpathSync.native(current), ...missing.reverse());
+    } catch {
+      const parent = posix.dirname(current);
+      if (parent === current) return posix.normalize(path);
+      missing.push(posix.basename(current));
+      current = parent;
+    }
   }
 };
 

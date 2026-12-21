@@ -73,8 +73,10 @@ the Podman host. Configure `podman({ hostPathMap })` or
 
 Every worktree, Git-metadata, temporary and user mount must fall under an entry.
 Unmapped paths are rejected before any `podman` call. Symlink aliases map to
-their real location. A mapping that lands on a Podman or Docker socket is also
-rejected.
+their real location, including paths that do not exist yet under a symlinked
+directory. After mapping, the provider rejects socket-named paths, well-known
+Podman/Docker socket locations, per-user runtime directories
+(`/run/user/<uid>`) and any of their ancestors (`/run`, `/`).
 
 ## Secrets and control access
 
