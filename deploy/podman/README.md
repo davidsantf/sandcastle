@@ -103,10 +103,14 @@ empty scope and never touches unmanaged or out-of-scope containers.
 Set `SANDCASTLE_PODMAN_WORKER_CLEANUP=1` for `orchestrate workspace start` (or
 `restart`) to make the coordinator remove stale workers of its own journal. The
 first run happens after the service takes ownership and before it reports
-`service-ready`; further runs follow every
+`service-ready`. Further runs follow every
 `SANDCASTLE_PODMAN_WORKER_CLEANUP_INTERVAL_MS` (10000 to 86400000, default 300000) while it still owns the journal, and the schedule stops before
-ownership is released. Invalid values fail `start` before ownership is taken, and fail `restart` before it stops the running coordinator. Removals are logged as `podman-worker-cleanup` events and failures as
-`podman-worker-cleanup-failed` on stderr; a failed run never stops the service. Each `podman` call times out after 2 minutes, and stopping the coordinator kills an in-flight cleanup call instead of waiting for it, so a wedged engine cannot hold start-up or shutdown.
+ownership is released. Invalid values fail `start` before ownership is taken,
+and fail `restart` before it stops the running coordinator. Removals are logged
+as `podman-worker-cleanup` events and failures as `podman-worker-cleanup-failed`
+on stderr; a failed run never stops the service. Each `podman` call times out
+after 2 minutes, and stopping the coordinator kills an in-flight cleanup call
+instead of waiting for it, so a wedged engine cannot hold start-up or shutdown.
 
 The scope is `sandcastle.workspace=<id>` plus `sandcastle.journal=<uuid>`, a
 random identity stored once in the journal, because workspace ids are not
@@ -140,10 +144,10 @@ coordinator on its own because linger is enabled.
 
 ## Windows hosts and line endings
 
-Git for Windows defaults to `core.autocrlf=true`, which checks out text files
-with CRLF. Linux workers then see every such file as modified. Set
-`core.autocrlf=false` (or a `.gitattributes` with explicit `eol`) in
-repositories that Podman workers operate on.
+Git for Windows can check out LF-indexed files with CRLF when
+`core.autocrlf=true`. Sandcastle rejects those files at Windows bind-mount
+startup if no repository Git text/EOL attribute governs them. See the
+[checkout guidance](../../README.md#branch-strategies) for remediation.
 
 ## Verified evidence and known gaps
 

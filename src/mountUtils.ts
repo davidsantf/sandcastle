@@ -15,6 +15,7 @@ import {
   posix,
   relative,
   sep,
+  win32,
 } from "node:path";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { Effect } from "effect";
@@ -400,7 +401,11 @@ export const patchGitMountsForWindows = (
     const match = content.match(/^gitdir:\s*(.+)$/);
     if (!match) return gitMounts;
 
-    const gitdirPath = match[1]!;
+    // Relative pointers (`git worktree add --relative-paths`) are relative to
+    // the directory containing the .git file, not the process cwd.
+    const gitdirPath = win32.isAbsolute(match[1]!)
+      ? match[1]!
+      : win32.resolve(worktreeHostPath, match[1]!);
     const { parentGitDir, worktreeName } = parseGitdirPath(gitdirPath);
 
     // T2 / AC1 / AC2: WorktreeManager canonicalizes existing paths, but Git

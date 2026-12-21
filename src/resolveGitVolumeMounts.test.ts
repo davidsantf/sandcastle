@@ -1,6 +1,6 @@
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { Effect } from "effect";
 import { NodeFileSystem } from "@effect/platform-node";
 import { afterEach, describe, expect, it } from "vitest";
@@ -46,6 +46,25 @@ describe("resolveGitMounts", () => {
     const worktreeDir = await makeTempDir();
     const gitFile = join(worktreeDir, ".git");
     await writeFile(gitFile, `gitdir: ${parentGitDir}/worktrees/my-worktree\n`);
+
+    const mounts = await run(gitFile);
+
+    expect(mounts).toEqual([
+      { hostPath: gitFile, sandboxPath: gitFile },
+      { hostPath: parentGitDir, sandboxPath: parentGitDir },
+    ]);
+  });
+
+  it("resolves a relative gitdir against the .git file's directory, not cwd", async () => {
+    const root = await makeTempDir();
+    const parentGitDir = join(root, "main", ".git");
+    await mkdir(join(parentGitDir, "worktrees", "wt"), { recursive: true });
+    const worktreeDir = join(root, "wt");
+    await mkdir(worktreeDir);
+    const gitFile = join(worktreeDir, ".git");
+    // Format written by `git worktree add --relative-paths`.
+    await writeFile(gitFile, "gitdir: ../main/.git/worktrees/wt\n");
+    expect(resolve(process.cwd())).not.toBe(resolve(worktreeDir));
 
     const mounts = await run(gitFile);
 
