@@ -97,11 +97,21 @@ beforeAll(() => {
   execFileSync("podman", ["build", "-t", image, context], { stdio: "ignore" });
 }, 600_000);
 
-afterAll(() => {
+afterAll(async () => {
   if (!enabled) return;
-  removeRunContainers();
+  // A killed creator's in-flight `podman run` (or a timed-out create) can still
+  // produce a container after the test ends: sweep until the run's scopes stay
+  // empty for three consecutive checks, bounded at about 90 s.
+  for (let empty = 0, i = 0; empty < 3 && i < 30; i++) {
+    removeRunContainers();
+    empty =
+      scopedContainers(scope).length + scopedContainers(otherScope).length === 0
+        ? empty + 1
+        : 0;
+    if (empty < 3) await new Promise((r) => setTimeout(r, 3_000));
+  }
   for (const dir of temp) fs.rmSync(dir, { recursive: true, force: true });
-}, 120_000);
+}, 180_000);
 
 describe.skipIf(!enabled)("Podman workers (live)", () => {
   it.skipIf(process.platform !== "win32")(
@@ -302,7 +312,7 @@ setInterval(() => {}, 1000);
         const timer = setTimeout(() => {
           child.kill("SIGKILL");
           reject(new Error(`creator did not become ready: ${err}`));
-        }, 120_000);
+        }, 60_000);
         child.stderr.on("data", (d) => (err += d));
         child.stdout.on("data", (d) => {
           if (String(d).includes("READY")) {
@@ -329,12 +339,24 @@ setInterval(() => {}, 1000);
       });
       if (provider.tag !== "bind-mount")
         throw new Error("Expected a bind-mount Podman provider");
-      live = await provider.create({
+      // Bounded so `finally` runs within the test timeout; a handle that
+      // resolves after the deadline is closed as soon as it exists.
+      const creating = provider.create({
         worktreePath: dir,
         hostRepoPath: dir,
         mounts: [{ hostPath: dir, sandboxPath: "/home/agent/workspace" }],
         env: {},
       });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      live = await Promise.race([
+        creating,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            creating.then((late) => late.close()).catch(() => undefined);
+            reject(new Error("live worker create timed out"));
+          }, 90_000);
+        }),
+      ]).finally(() => clearTimeout(timer));
       expect(scopedContainers()).toHaveLength(2);
       const removed = await removeStalePodmanWorkers({
         scope: { [scopeKey]: scope },
