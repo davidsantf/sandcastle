@@ -153,6 +153,112 @@ describe.skipIf(!enabled)("Podman workers (live)", () => {
     120_000,
   );
 
+  it("maps explicit coordinator path aliases to Podman-host paths and rejects unmapped, traversal and socket paths before creating a worker", async () => {
+    const outer = tmp("sc-alias-outer-");
+    const nested = tmp("sc-alias-nested-");
+    fs.mkdirSync(path.join(outer, "repo"));
+    fs.writeFileSync(path.join(outer, "repo", "marker.txt"), "outer\n");
+    fs.writeFileSync(path.join(nested, "marker.txt"), "nested\n");
+    // Path of the same directory on the Podman host: the WSL machine sees
+    // Windows drives under /mnt/<drive>; a Linux host sees it unchanged.
+    const podmanHost = (dir: string) =>
+      process.platform === "win32"
+        ? `/mnt/${dir[0]!.toLowerCase()}${dir.slice(2).replaceAll("\\", "/")}`
+        : dir;
+    // A coordinator-only alias that exists on neither the test host nor the
+    // Podman host, as when the coordinator runs in its own container.
+    const alias = `/sandcastle-alias-${scope}`;
+    const hostPathMap = [
+      { coordinatorPath: alias, podmanHostPath: podmanHost(outer) },
+      {
+        coordinatorPath: `${alias}/nested`,
+        podmanHostPath: podmanHost(nested),
+      },
+    ];
+    const provider = podman({
+      imageName: image,
+      selinuxLabel: false,
+      labels: { [scopeKey]: scope },
+      hostPathMap,
+    });
+    if (provider.tag !== "bind-mount")
+      throw new Error("Expected a bind-mount Podman provider");
+    const create = (mounts: { hostPath: string; sandboxPath: string }[]) =>
+      provider.create({
+        worktreePath: mounts[0]!.hostPath,
+        hostRepoPath: mounts[0]!.hostPath,
+        mounts,
+        env: {},
+      });
+
+    for (const [hostPath, message] of [
+      [
+        `/sandcastle-unmapped-${scope}/repo`,
+        /is not mapped to the Podman host/,
+      ],
+      [`${alias}/../etc`, /is not mapped to the Podman host/],
+      [`${alias}/repo/../../run/user/1000/podman`, /is not mapped/],
+    ] as const)
+      await expect(
+        create([{ hostPath, sandboxPath: "/home/agent/workspace" }]),
+      ).rejects.toThrow(message);
+    await expect(
+      podman({
+        imageName: image,
+        selinuxLabel: false,
+        labels: { [scopeKey]: scope },
+        hostPathMap: [
+          { coordinatorPath: alias, podmanHostPath: "/run/user/1000" },
+        ],
+      }).create({
+        worktreePath: `${alias}/podman`,
+        hostRepoPath: `${alias}/podman`,
+        mounts: [
+          { hostPath: `${alias}/podman`, sandboxPath: "/home/agent/workspace" },
+        ],
+        env: {},
+      }),
+    ).rejects.toThrow(/container engine control socket/);
+    expect(scopedContainers()).toEqual([]);
+
+    const worker = await create([
+      { hostPath: `${alias}/repo`, sandboxPath: "/home/agent/workspace" },
+      { hostPath: `${alias}/nested`, sandboxPath: "/home/agent/nested" },
+    ]);
+    try {
+      const [containerName] = scopedContainers();
+      expect(containerName).toBeDefined();
+      const inspected = JSON.parse(
+        execFileSync(
+          "podman",
+          ["inspect", "--format", "{{json .Mounts}}", containerName!],
+          { encoding: "utf8" },
+        ),
+      ) as { Source: string; Destination: string }[];
+      expect(
+        Object.fromEntries(inspected.map((m) => [m.Destination, m.Source])),
+      ).toMatchObject({
+        "/home/agent/workspace": podmanHost(path.join(outer, "repo")),
+        "/home/agent/nested": podmanHost(nested),
+      });
+      const result = await worker.exec(
+        "cat /home/agent/workspace/marker.txt /home/agent/nested/marker.txt && echo from-worker > /home/agent/workspace/out.txt && stat -c %u /home/agent/workspace/out.txt",
+      );
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stdout.trim().split("\n")).toEqual([
+        "outer",
+        "nested",
+        "1000",
+      ]);
+      expect(fs.readFileSync(path.join(outer, "repo", "out.txt"), "utf8")).toBe(
+        "from-worker\n",
+      );
+    } finally {
+      await worker.close();
+    }
+    expect(scopedContainers()).toEqual([]);
+  }, 300_000);
+
   it("removes workers orphaned by a SIGKILLed creator and leaves other scopes and live instances alone", async () => {
     const dir = tmp("sc-orphan-");
     const script = path.join(dir, "create-worker.mts");
