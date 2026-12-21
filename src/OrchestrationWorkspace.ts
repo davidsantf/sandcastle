@@ -11,6 +11,10 @@ import {
   type WorkspaceContractRoute,
 } from "./OrchestrationWorkspaceContract.js";
 import { digest, type OrchestrationProject } from "./MultiProjectProtocol.js";
+import {
+  assertPodmanDurableStorage,
+  isPodmanDurableProfile,
+} from "./PodmanDurableStorage.js";
 
 export const workspaceConfigurationKey = "workspace:configuration";
 const eventMetadata = (row: Record<string, unknown>): WorkspaceEvent => {
@@ -85,6 +89,8 @@ export class OrchestrationWorkspaceStore implements WorkspaceStore {
           fs.lstatSync(filename).isSymbolicLink())
       )
         throw new Error("workspace database must be a regular local file");
+      if (isPodmanDurableProfile())
+        assertPodmanDurableStorage(path.dirname(filename));
     }
     const sqlite: typeof import("node:sqlite") = createRequire(import.meta.url)(
       "node:sqlite",
