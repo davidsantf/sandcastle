@@ -1,0 +1,35 @@
+# Quadlet unit for the Sandcastle coordinator (rootless Podman).
+# Install to ~/.config/containers/systemd/ inside the Podman host (Linux,
+# Ubuntu WSL with systemd, or the Podman machine), together with the two
+# .volume files, then: systemctl --user daemon-reload &&
+# systemctl --user start sandcastle-coordinator.service
+
+[Unit]
+Description=Sandcastle orchestration coordinator (Podman reference)
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+ContainerName=sandcastle-coordinator
+Image=localhost/sandcastle-coordinator:dev
+# Ownership records include the hostname; keep it stable across replacements.
+HostName=sandcastle-coordinator
+UserNS=keep-id:uid=1000,gid=1000
+User=1000:1000
+Volume=sandcastle-state.volume:/var/lib/sandcastle:U
+Volume=sandcastle-evidence.volume:/var/lib/sandcastle-evidence:U
+ReadOnly=true
+Tmpfs=/tmp:rw,mode=1777
+NoNewPrivileges=true
+DropCapability=ALL
+# Runtime-only credentials. Create with: printf %s "$TOKEN" | podman secret create sandcastle-gh-token -
+# Secret=sandcastle-gh-token,type=env,target=GH_TOKEN
+# Never add a Volume= for podman.sock, docker.sock or $XDG_RUNTIME_DIR here.
+
+[Service]
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target

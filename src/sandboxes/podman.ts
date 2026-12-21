@@ -29,6 +29,7 @@ import type { MountConfig } from "../MountConfig.js";
 import type { SelinuxLabel } from "../mountUtils.js";
 import {
   assertNoContainerEngineSocketMounts,
+  assertNoPodmanHostSocketMounts,
   defaultImageName,
   resolveUserMounts,
   formatVolumeMount,
@@ -36,6 +37,12 @@ import {
 } from "../mountUtils.js";
 import { BoundedTail, MAX_TAIL_CHARS } from "../boundedTail.js";
 import { registerShutdown } from "../shutdownRegistry.js";
+import {
+  createPodmanHostPathMapper,
+  parsePodmanHostPathMap,
+  PODMAN_HOST_PATH_MAP_ENV,
+  type PodmanHostPathMapping,
+} from "../PodmanPathMap.js";
 
 export interface PodmanOptions {
   /** Podman image name (default: derived from repo directory name). */
@@ -143,6 +150,19 @@ export interface PodmanOptions {
    * When omitted, no `--cpus` flag is added and the container is unconstrained.
    */
   readonly cpus?: number;
+  /**
+   * Translate coordinator-visible mount sources to Podman-host paths.
+   *
+   * Use when this process runs in a container and drives Podman through its
+   * API socket, so `-v` sources resolve on the Podman host. Every mount
+   * (worktree, Git metadata, temporary files and user mounts) must fall under
+   * an entry; unmapped paths are rejected. Longest prefix wins, and existing
+   * paths are canonicalized so symlink aliases map to their real location.
+   *
+   * When omitted, `SANDCASTLE_PODMAN_HOST_PATH_MAP` (a JSON array of the same
+   * entries) is used if set; otherwise mount sources are passed unchanged.
+   */
+  readonly hostPathMap?: readonly PodmanHostPathMapping[];
 }
 
 /**
@@ -167,6 +187,12 @@ export const podman = (options?: PodmanOptions): SandboxProvider => {
   // Validate file mounts and collect parent dirs to create at container start.
   // Throws at construction time if any file mount parent is outside sandboxHomedir.
   assertNoContainerEngineSocketMounts(userMounts);
+  const hostPathMapEnv = process.env[PODMAN_HOST_PATH_MAP_ENV];
+  const toPodmanHostPath = options?.hostPathMap
+    ? createPodmanHostPathMapper(options.hostPathMap)
+    : hostPathMapEnv
+      ? createPodmanHostPathMapper(parsePodmanHostPathMap(hostPathMapEnv))
+      : undefined;
   const parentDirsToCreate = processFileMountParents(
     userMounts,
     sandboxHomedir,
@@ -189,7 +215,10 @@ export const podman = (options?: PodmanOptions): SandboxProvider => {
       assertNoContainerEngineSocketMounts(createOptions.mounts);
 
       // Build volume mount strings with optional SELinux label (internal + user mounts)
-      const allMounts = [...createOptions.mounts, ...userMounts];
+      const allMounts = [...createOptions.mounts, ...userMounts].map((m) =>
+        toPodmanHostPath ? { ...m, hostPath: toPodmanHostPath(m.hostPath) } : m,
+      );
+      if (toPodmanHostPath) assertNoPodmanHostSocketMounts(allMounts);
       const volumeMounts = allMounts.map((m) =>
         formatVolumeMount(m, selinuxLabel),
       );

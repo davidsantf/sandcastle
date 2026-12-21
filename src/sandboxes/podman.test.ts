@@ -1084,6 +1084,101 @@ describe("podman() secret and control-socket hardening", () => {
   });
 });
 
+describe("podman() hostPathMap", () => {
+  afterEach(() => vi.unstubAllEnvs());
+  const createOptions = {
+    worktreePath: "/workspace/repo/.sandcastle/worktrees/w1",
+    hostRepoPath: "/workspace/repo",
+    mounts: [
+      {
+        hostPath: "/workspace/repo/.sandcastle/worktrees/w1",
+        sandboxPath: "/home/agent/workspace",
+      },
+      {
+        hostPath: "/workspace/repo/.git",
+        sandboxPath: "/.sandcastle-parent-git",
+      },
+    ],
+    env: {},
+  };
+  const runArgs = () =>
+    mockExecFile.mock.calls.find(
+      ([, args]) => Array.isArray(args) && args[0] === "run",
+    )?.[1] as string[];
+
+  it("translates every mount source to the Podman host", async () => {
+    mockPodmanSuccess();
+    const handle = await podman({
+      selinuxLabel: false,
+      hostPathMap: [
+        { coordinatorPath: "/workspace", podmanHostPath: "/srv/ws" },
+      ],
+    }).create(createOptions);
+    expect(runArgs()).toContain(
+      "/srv/ws/repo/.sandcastle/worktrees/w1:/home/agent/workspace",
+    );
+    expect(runArgs()).toContain("/srv/ws/repo/.git:/.sandcastle-parent-git");
+    expect(runArgs()).toContain("-w");
+    expect(runArgs()[runArgs().indexOf("-w") + 1]).toBe(
+      "/home/agent/workspace",
+    );
+    await handle.close();
+  });
+
+  it("reads the map from SANDCASTLE_PODMAN_HOST_PATH_MAP and rejects unmapped mounts before calling podman", async () => {
+    mockPodmanSuccess();
+    vi.stubEnv(
+      "SANDCASTLE_PODMAN_HOST_PATH_MAP",
+      JSON.stringify([
+        {
+          coordinatorPath: "/workspace/repo/.sandcastle",
+          podmanHostPath: "/srv/wt",
+        },
+      ]),
+    );
+    await expect(podman().create(createOptions)).rejects.toThrow(
+      "Path /workspace/repo/.git is not mapped to the Podman host",
+    );
+    expect(mockExecFile).not.toHaveBeenCalled();
+  });
+
+  it("rejects a mapping that lands on an engine socket", async () => {
+    mockPodmanSuccess();
+    await expect(
+      podman({
+        hostPathMap: [
+          { coordinatorPath: "/workspace", podmanHostPath: "/srv/ws" },
+          {
+            coordinatorPath: "/workspace/repo/.sandcastle/worktrees/w1",
+            podmanHostPath: "/run/user/1000",
+          },
+        ],
+      }).create(createOptions),
+    ).rejects.toThrow("Refusing to mount a container engine control socket");
+    expect(mockExecFile).not.toHaveBeenCalled();
+  });
+
+  it("names the env var when SANDCASTLE_PODMAN_HOST_PATH_MAP is malformed", () => {
+    vi.stubEnv("SANDCASTLE_PODMAN_HOST_PATH_MAP", "{not json");
+    expect(() => podman()).toThrow("Invalid SANDCASTLE_PODMAN_HOST_PATH_MAP");
+  });
+
+  it("rejects a mapping that lands on a named engine socket", async () => {
+    mockPodmanSuccess();
+    await expect(
+      podman({
+        hostPathMap: [
+          { coordinatorPath: "/workspace", podmanHostPath: "/srv/ws" },
+          {
+            coordinatorPath: "/workspace/repo/.git",
+            podmanHostPath: "/run/podman/podman.sock",
+          },
+        ],
+      }).create(createOptions),
+    ).rejects.toThrow("Refusing to mount a container engine control socket");
+  });
+});
+
 describe("defaultImageName()", () => {
   it("derives image name from repo directory", () => {
     expect(defaultImageName("/home/user/my-repo")).toBe("sandcastle:my-repo");

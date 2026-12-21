@@ -1,0 +1,39 @@
+# Sandcastle coordinator: Podman reference image.
+#
+# Build from the repository root with rootless Podman:
+#   podman build -f deploy/podman/Containerfile \
+#     --ignorefile deploy/podman/Containerfile.containerignore \
+#     -t localhost/sandcastle-coordinator:dev .
+#
+# The base image is pinned by digest, npm dependencies by package-lock.json and
+# Debian packages by exact version. No credentials are copied into the image;
+# inject them at runtime with `podman secret` (see README.md).
+
+ARG NODE_IMAGE=docker.io/library/node:22.23.2-bookworm-slim@sha256:43aeff40f4afc22e83f7589a2f37e111cff5ca84529571f1c8415bcc5fcc21b2
+
+FROM ${NODE_IMAGE} AS build
+WORKDIR /src
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+COPY . .
+RUN npm run build && npm prune --omit=dev --ignore-scripts
+
+FROM ${NODE_IMAGE}
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      git=1:2.39.5-0+deb12u3 \
+      ca-certificates=20250419~deb12u2 \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /opt/sandcastle
+COPY --from=build /src/package.json ./package.json
+COPY --from=build /src/node_modules ./node_modules
+COPY --from=build /src/dist ./dist
+# Durable state lives only on mounted volumes; the workspace store rejects
+# image layers, host shares and foreign ownership under this profile.
+ENV SANDCASTLE_DURABLE_PROFILE=podman \
+    NODE_ENV=production
+RUN install -d -o node -g node -m 0700 /var/lib/sandcastle /var/lib/sandcastle-evidence
+USER node
+VOLUME ["/var/lib/sandcastle", "/var/lib/sandcastle-evidence"]
+ENTRYPOINT ["node", "/opt/sandcastle/dist/main.js"]
+CMD ["orchestrate", "workspace", "start", "--database", "/var/lib/sandcastle/workspace/workspace.db", "--control-directory", "/var/lib/sandcastle/control"]

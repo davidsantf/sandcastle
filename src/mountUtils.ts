@@ -209,6 +209,41 @@ export const assertNoContainerEngineSocketMounts = (
   }
 };
 
+const STATIC_ENGINE_SOCKETS = [
+  "/run/podman/podman.sock",
+  "/var/run/podman/podman.sock",
+  "/run/docker.sock",
+  "/var/run/docker.sock",
+  "/run/user",
+  "/var/run/user",
+];
+const PER_USER_RUNTIME_DIR = /^(?:\/var)?\/run\/user\/[^/]+(?:\/podman)?$/;
+
+/**
+ * Static variant for paths that exist only on the Podman host (for example
+ * after coordinator-to-host path mapping), where the sockets cannot be
+ * probed. Rejects socket-named paths, well-known engine socket locations and
+ * any of their ancestors, including per-user runtime directories.
+ */
+export const assertNoPodmanHostSocketMounts = (
+  mounts: ReadonlyArray<{ hostPath: string }>,
+): void => {
+  for (const { hostPath } of mounts) {
+    const path = posix.normalize(hostPath).replace(/(.)\/+$/, "$1");
+    const exposed =
+      CONTAINER_ENGINE_SOCKET_NAME.test(posix.basename(path)) ||
+      PER_USER_RUNTIME_DIR.test(path) ||
+      STATIC_ENGINE_SOCKETS.some((socket) => {
+        const rel = posix.relative(path, socket);
+        return rel === "" || (!rel.startsWith("..") && !posix.isAbsolute(rel));
+      });
+    if (exposed)
+      throw new Error(
+        `Refusing to mount a container engine control socket (or a directory containing one) from the Podman host into the sandbox: ${hostPath}. Sandboxed agents must not control the host Podman or Docker engine.`,
+      );
+  }
+};
+
 /**
  * Normalize mount entries for cross-platform compatibility.
  *
