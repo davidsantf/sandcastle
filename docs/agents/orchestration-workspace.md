@@ -8,6 +8,8 @@ legacy unbound sources retain the current native account. The CLI's ADO read
 transport uses an existing host-only `AZURE_DEVOPS_EXT_PAT`; embedded trusted
 hosts may instead inject a bearer/PAT transport. Never put credentials in
 configuration or generated prompts. This command does not log in or install tools.
+For a consolidated operator runbook with diagnostics and supported profiles, see
+[local Copilot lifecycle operations](local-copilot-operations.md).
 
 ## Onboarding
 

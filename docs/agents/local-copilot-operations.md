@@ -1,0 +1,169 @@
+# Local Copilot lifecycle operations runbook
+
+This runbook consolidates operation of the user-local orchestration workspace
+with the installed GitHub Copilot CLI. It links to the detailed guides rather
+than repeating them. Every behavior is cited to source. Anything this repository
+cannot establish is marked **unverified**.
+
+Detailed references:
+[workspace guide](orchestration-workspace.md),
+[service and controls](local-orchestration-service.md),
+[native intake](orchestration-intake.md).
+
+## Supported profiles
+
+| Profile                                                             | Status                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Host, trusted-local** (`runtime.executionTrust: "trusted-local"`) | The only profile in which the workspace CLI registers an execution backend. It uses `noSandbox()` (`src/OrchestrationWorkspaceHost.ts:208`). Workers run as host processes with host access.                                                                                                                                                                                                                            |
+| **Host, strict / independent-backend** (default)                    | Preflight always reports `Backend lacks independent executed agent/model/definition evidence; live execution is blocked` (`src/OrchestrationNativeHost.ts:917`). Observe-mode intake works, but no worker executes.                                                                                                                                                                                                     |
+| **Docker / Podman**                                                 | **Documented but unverified for this lifecycle.** The Docker and Podman sandboxes exist for the library `run()`, `createSandbox()` and `createWorktree()` APIs ([README: Sandbox Providers](../../README.md#sandbox-providers)). However, the workspace CLI does not wire any container sandbox into the orchestration lifecycle (`src/OrchestrationWorkspaceHost.ts:206-220`). No container lifecycle evidence exists. |
+
+## Installation
+
+- **Prerequisites:** Node 22.13+ and Git ([workspace guide](orchestration-workspace.md#user-local-orchestration-workspace)), plus the installed `copilot` command.
+- **Copilot CLI:** preflight requires the command to be exactly `copilot`. It never installs or upgrades the CLI (`src/OrchestrationNativeHost.ts:848-889`).
+- **Building from source:** `npx tsup`, then `node .\dist\main.js orchestrate workspace ...`. The published bin is `sandcastle` → `dist/main.js` (`package.json` `bin`).
+- **Workspace setup:** `workspace init`, `add`, `discovery-add`, `focus`, `runtime` and `task-template-add` ([onboarding](orchestration-workspace.md#onboarding), `src/OrchestrationWorkspaceCli.ts`). Registration needs an existing exact Git checkout root, and it never clones a repository.
+- **Database path:** must be an absolute local path; UNC paths are rejected (`src/OrchestrationWorkspace.ts:73`). Use machine-local, non-synchronized storage ([service guide](local-orchestration-service.md#recovery-and-operational-evidence)).
+- **Pinned runtime:** set `runtime.expectedVersion`. A mismatching installed CLI then blocks execution (`src/OrchestrationNativeHost.ts:891-894`).
+
+## Credential preflight
+
+| Credential                                 | Mechanism                                                                                                                                             | Source                                                                                                                |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| GitHub discovery and workflow reads/writes | Linked named `gh` account with an allowlist (`discovery-authentication`). Legacy unbound sources use the current native account.                      | [Linked allowed accounts](orchestration-workspace.md#linked-allowed-accounts), `src/OrchestrationWorkspaceCli.ts:299` |
+| ADO reads                                  | Host-only `AZURE_DEVOPS_EXT_PAT`, identity-bound Azure CLI authentication, or an injected transport. `validate` blocks the source if none is present. | `src/OrchestrationWorkspaceHost.ts:129-132`, `:258-269`                                                               |
+| Copilot model access                       | Whatever login the installed `copilot` CLI already holds. Sandcastle passes no model credential.                                                      | `src/sandboxes/no-sandbox.ts:67` (inherits the host environment). **Unverified:** how the CLI resolves its own login. |
+
+Run the preflight:
+
+```powershell
+sandcastle orchestrate workspace validate --database C:\work\orchestration.sqlite
+sandcastle orchestrate workspace validate --database C:\work\orchestration.sqlite --live
+```
+
+`--live` performs only granted repository read preflights. It never launches a
+worker or writes to a hub, and it always reports `liveExecutionVerified: false`
+(`src/OrchestrationWorkspaceCli.ts:392-443`, `src/OrchestrationWorkspaceHost.ts:225-310`).
+
+## One admission, status, pause, resume and cancel
+
+```powershell
+sandcastle orchestrate workspace run    --database C:\work\orchestration.sqlite   # one bounded pass
+sandcastle orchestrate workspace start  --database C:\work\orchestration.sqlite   # attached polling service
+sandcastle orchestrate workspace status --database C:\work\orchestration.sqlite
+sandcastle orchestrate workspace pause  --database C:\work\orchestration.sqlite
+sandcastle orchestrate workspace resume --database C:\work\orchestration.sqlite
+sandcastle orchestrate workspace stop   --database C:\work\orchestration.sqlite
+```
+
+Behavior and source:
+
+- `run` (`src/OrchestrationWorkspaceServiceCli.ts:138`) exits with code 2 when the pass is blocked or partial.
+- `start` and `restart` (`:162`) emit JSONL `workspace-pass` and `service-ready` events.
+- `status`, `pause`, `resume` and `stop` (`:241`) go over the authenticated private control channel ([private control channel](local-orchestration-service.md#private-control-channel)).
+- Pause and focus changes fence new admissions (`src/LocalOrchestrationServiceControl.ts:215`).
+
+Admission deduplication:
+
+- Each proposal is admitted once, through a deterministic `native-proposal:<binding-digest>` cause ([built-in implementation](orchestration-workspace.md#built-in-implementation-and-recovery)).
+- Redelivering the same item, even across a store reopen and restarted operations, plans and performs once (`src/OrchestrationNativeHost.test.ts`, "admits a redelivered item once across a real store reopen and restarted operations").
+
+**Cancel.** There is no separate `cancel` command.
+
+- **Attached service:** send SIGINT or SIGTERM (Ctrl+C) to `start`, which aborts its controller (`src/OrchestrationWorkspaceServiceCli.ts:176-177`). Alternatively, use `stop`.
+- **Worker processes:** on deadline or caller cancellation, they are killed as an owned process tree. Windows uses `taskkill /PID <pid> /T /F`; POSIX kills the process group (`src/sandboxes/no-sandbox.ts:149-178`). Windows behavior is covered by `src/CopilotExecutionControls.test.ts`; the POSIX path is **unverified locally**.
+- **Outcome:** a cancelled invocation becomes `unknown` and is never repeated automatically ([retained lifecycle recovery](orchestration-workspace.md#retained-lifecycle-recovery)).
+
+## Plan approval and PR approval
+
+- **Plan approval:**
+  - Local: `workspace review ... --decision approve|reject` (`src/OrchestrationWorkspaceCli.ts:463`), after stopping the service.
+  - GitHub: the label/comment workflow ([GitHub label workflow](orchestration-workspace.md#github-label-workflow)). Stale, edited or third-party approvals are rejected, and redelivering an approval comment after a store reopen makes no new writes (`src/OrchestrationGithubWorkflow.test.ts`).
+- **PR approval:**
+  - The host provides no merge or deployment authority ([retained lifecycle recovery](orchestration-workspace.md#retained-lifecycle-recovery)).
+  - Publication is a separate explicit grant (`workspace publish-reviewed`, [publishing](orchestration-workspace.md#publishing-a-retained-reviewed-implementation)). It creates a PR for human review.
+  - Merging the PR remains a human action on the hub.
+
+## Exception recovery
+
+1. Read `status`.
+   - When stopped, it reports `not-running` or `crashed`, plus `owner`, `operations`, `lastFailure` and `lastPass` (`src/OrchestrationWorkspaceServiceCli.ts:245-256`).
+   - Blocked results include fixed `recovery` guidance (`:107-114`).
+2. Read the retained events: `workspace events --after 0` (`src/OrchestrationWorkspaceCli.ts:502`).
+3. Follow the cause-specific guidance:
+   - **Configuration:** stop, run `validate`, and run `migrate` if needed.
+   - **Unacknowledged failure:** verify journal storage and ownership offline.
+   - **Anything else:** reconcile unresolved effects from independent evidence before restarting. Never delete reservations ([recovery](local-orchestration-service.md#recovery-and-operational-evidence)).
+4. Use the supported reconciliation inputs: `reconcile-issue-usage` (`:142`), `retain-interrupted-implementation` (`:158`), `discovery-retry` (`:319`) and the library `reconcileOrchestrationOperation`. Each requires independent evidence and never retries an operation ID.
+
+## Diagnostics
+
+All of these are existing commands. None prints credentials: status projections
+exclude prompts, credentials, output and payloads, and failure records keep only
+an allowlisted phase and cause
+([recovery](local-orchestration-service.md#recovery-and-operational-evidence)).
+Do not print control descriptors, because they contain a secret.
+
+| Check                   | Existing source                                                                                                                                                                                                                                                                                  | What it does **not** prove                                                           |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| Runtime version         | `validate` → `readiness.native.runtime.version` and `namedAgentFlag`/`modelFlag`, from `copilot --version` and `--help` (`src/OrchestrationNativeHost.ts:682-705`, `:848-878`)                                                                                                                   | Backend execution identity                                                           |
+| Repository access       | `validate` → `projects[]`: exact Git root and `origin` match the registration (`src/OrchestrationWorkspaceRepositories.ts:25-78`). `--live` adds a scoped remote read (`src/OrchestrationWorkspaceHost.ts:280-301`).                                                                             | Write or push capability                                                             |
+| Model availability      | Only the `--model` flag and the configured per-phase model in verified definitions (`src/OrchestrationNativeHost.ts:872`)                                                                                                                                                                        | **Unverified:** no command checks that a model is available before a real invocation |
+| Filesystem capabilities | Direct process-tree termination support (`assertDirectProcessSupport`, `src/sandboxes/no-sandbox.ts:46`). Definition paths are canonical, digest-bound and ≤256 KB (`src/OrchestrationNativeHost.ts:749-790`). SQLite runs in WAL with `synchronous=FULL` (`src/OrchestrationWorkspace.ts:104`). | Network or credential isolation                                                      |
+| Mounts                  | Not applicable to trusted-local (no container). Container mount and UID checks belong to the library sandboxes ([ADR 0006](../adr/0006-git-worktree-mounts-on-windows.md), [ADR 0014](../adr/0014-docker-uid-alignment-via-build-arg.md)).                                                       | Lifecycle use (see Docker above)                                                     |
+| Ownership               | `status` → `owner` (`active`, `dead` or released). Control directories must be current-user and private, and unsafe paths are rejected, not repaired ([private control channel](local-orchestration-service.md#private-control-channel)).                                                        | A remote host's liveness                                                             |
+| Worker reachability     | `status` reaches the live service only through the authenticated named pipe or Unix socket. `service-ready` means the control endpoint is live, **not** that worker execution is available ([polling and control](orchestration-workspace.md#polling-and-local-control)).                        | A successful worker run                                                              |
+
+## Credential separation
+
+- **What reaches workers.** A trusted-local worker inherits the full host environment (`src/sandboxes/no-sandbox.ts:67`). Prompt restrictions are not credential enforcement, and the preflight warns that no credential or network isolation exists (`src/OrchestrationNativeHost.ts:926-930`).
+- **Local validation checks are scrubbed.** They blank inherited variables and forward only OS, path and temp variables plus offline settings (`src/OrchestrationNativeValidation.ts:96-118`).
+- **Hub credentials stay out of stored state.** They never enter source catalogs, stored intents, prompts or diagnostics ([native intake](orchestration-intake.md#runtime-and-rollout-boundaries)). Account selection is stored as credential-free JSON.
+
+## Hosted inference data flow
+
+- **What leaves the host.** The prompt is sent over stdin to the installed `copilot` CLI (`src/AgentProvider.ts:1117`, `copilot()` passes `stdin: prompt`; the prompt is kept out of argv, per `src/CopilotExecutionControls.test.ts:241-270`). It includes issue text (treated as untrusted), approved artifacts and repository content the agent reads.
+- **What happens after that is unverified.** Transmission to GitHub's hosted models, and their retention and use of that data, are governed by the Copilot service, not this repository. This document makes no claim about that service.
+
+## Log and artifact retention
+
+- **SQLite journal:** append-only; configuration revisions and events are never rewritten. Operation tombstones remain indefinitely ([recovery](local-orchestration-service.md#recovery-and-operational-evidence)), and `migrate` preserves event bytes. There is no automatic pruning; the admission index is bounded at 200 entries and fails explicitly when full.
+- **Worker output:** kept as bounded tails and digests, not full logs (`src/sandboxes/no-sandbox.ts`, `BoundedTail`). Library `run()` writes logs to `.sandcastle/logs/` (`src/createSandbox.ts:431-440`).
+- **Worktrees and branches:** retained until reconciled. Orphan pruning applies only to `.sandcastle/worktrees/` orphans (`src/WorktreeManager.ts`).
+- **Windows worker bundles:** keep private logs under `%LOCALAPPDATA%\Sandcastle\Workers\<name>` ([worker startup](orchestration-workspace.md#windows-worker-sign-in-startup)).
+- **Retention period:** **unverified**. No time-based retention or deletion policy exists in source.
+
+## Resource limits
+
+| Limit                                                                                                           | Source                                                                                                                             |
+| --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Per-pass items, attempts and runtime, plus concurrency (not currency or token-price limits)                     | `focus.budgets`, `src/OrchestrationWorkspaceContract.ts:52`; [focus and budgets](local-orchestration-service.md#focus-and-budgets) |
+| Copilot per-invocation `maxAiCredits` (30–9,000,000), `maxAutopilotContinues` (0–100) and `timeoutMs` (1 s–1 h) | `src/CopilotExecutionControls.ts:15-19`                                                                                            |
+| 10 implementation cycles per issue, never reset                                                                 | `src/OrchestrationIssueLimits.ts:22`; [issue credits and cycles](orchestration-workspace.md#cumulative-issue-credits-and-cycles)   |
+| Control channel: 64 KiB requests, 16 connections, 5 s idle timeout                                              | [private control channel](local-orchestration-service.md#private-control-channel)                                                  |
+
+## Workflow recovery vs conversation resume
+
+- **Workflow recovery** restores durable orchestration state from the SQLite journal after a restart: configuration, cursors, proposals, reservations and lifecycle checkpoints.
+  - Known pre-invocation checkpoints resume.
+  - A reserved or running invocation becomes `unknown` and is **never** re-executed ([retained lifecycle recovery](orchestration-workspace.md#retained-lifecycle-recovery)).
+  - It does not restore any model conversation.
+- **Conversation resume** continues one agent session through `run({ resumeSession })` or `result.resume()`. It is available only for Claude Code, Codex and Pi, and only for one iteration ([README: Session resume](../../README.md#session-resume), [ADR 0011](../adr/0011-resume-is-one-iteration.md), [ADR 0016](../adr/0016-resume-requires-filesystem-backed-sessions.md)).
+  - The orchestration lifecycle does not use conversation resume to recover work. Recovering a workflow never replays a prompt.
+
+## Native Windows durable topologies
+
+**Supported on native Windows:** the workspace journal, the authenticated named-pipe control channel, owned process-tree cancellation, and the opt-in dashboard and worker sign-in startup ([workspace guide](orchestration-workspace.md#windows-worker-sign-in-startup)). The existing Windows portability regressions remain in place, for example `src/WorktreeManager.windowsPath.test.ts` and `src/CopilotExecutionControls.test.ts` ([ADR 0006](../adr/0006-git-worktree-mounts-on-windows.md)).
+
+**Unsupported:**
+
+- **DevSquad/ADO workflow ledger in production on Windows.** The production ledger fails closed before creation on `win32` (`src/DevSquadAdoWorkflowLedgerPlatform.ts:643-653`). Portable test fixtures do not make it durable ([uncertainty runbook](../../README.md#uncertainty-runbook)).
+- **Journals on UNC, network or cloud-synchronized paths.** UNC paths are rejected (`src/OrchestrationWorkspace.ts:73`); network and synchronized paths violate the ownership assumptions.
+- **Cross-machine ownership takeover.** Takeover is same-host only and requires a confirmed dead PID ([recovery](local-orchestration-service.md#recovery-and-operational-evidence)).
+- **Multiple hosts sharing one journal:** not supported.
+
+## Evidence status
+
+- **Covered by deterministic local tests on Windows:** interrupted publication, duplicate delivery, stale approval, budget exhaustion, malformed structured output, and cancellation with surviving child processes (see #39 for proof-record digests).
+- **Unverified:** POSIX cancellation, pinned-runtime end-to-end smoke, any Docker lifecycle, and live provider runs.
