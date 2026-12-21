@@ -14,9 +14,9 @@ Detailed references:
 
 | Profile                                                             | Status                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Host, trusted-local** (`runtime.executionTrust: "trusted-local"`) | The only profile in which the workspace CLI registers an execution backend. It uses `noSandbox()` (`src/OrchestrationWorkspaceHost.ts:208`). Workers run as host processes with host access.                                                                                                                                                                                                                            |
+| **Host, trusted-local** (`runtime.executionTrust: "trusted-local"`) | The only profile in which the workspace CLI registers an execution backend. It uses `noSandbox()` (`src/OrchestrationWorkspaceHost.ts:274`). Workers run as host processes with host access.                                                                                                                                                                                                                            |
 | **Host, strict / independent-backend** (default)                    | Preflight always reports `Backend lacks independent executed agent/model/definition evidence; live execution is blocked` (`src/OrchestrationNativeHost.ts:917`). Observe-mode intake works, but no worker executes.                                                                                                                                                                                                     |
-| **Docker / Podman**                                                 | **Documented but unverified for this lifecycle.** The Docker and Podman sandboxes exist for the library `run()`, `createSandbox()` and `createWorktree()` APIs ([README: Sandbox Providers](../../README.md#sandbox-providers)). However, the workspace CLI does not wire any container sandbox into the orchestration lifecycle (`src/OrchestrationWorkspaceHost.ts:206-220`). No container lifecycle evidence exists. |
+| **Docker / Podman**                                                 | **Documented but unverified for this lifecycle.** The Docker and Podman sandboxes exist for the library `run()`, `createSandbox()` and `createWorktree()` APIs ([README: Sandbox Providers](../../README.md#sandbox-providers)). However, the workspace CLI does not wire any container sandbox into the orchestration lifecycle (`src/OrchestrationWorkspaceHost.ts:272-286`). No container lifecycle evidence exists. |
 
 ## Installation
 
@@ -32,7 +32,7 @@ Detailed references:
 | Credential                                 | Mechanism                                                                                                                                             | Source                                                                                                                |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | GitHub discovery and workflow reads/writes | Linked named `gh` account with an allowlist (`discovery-authentication`). Legacy unbound sources use the current native account.                      | [Linked allowed accounts](orchestration-workspace.md#linked-allowed-accounts), `src/OrchestrationWorkspaceCli.ts:299` |
-| ADO reads                                  | Host-only `AZURE_DEVOPS_EXT_PAT`, identity-bound Azure CLI authentication, or an injected transport. `validate` blocks the source if none is present. | `src/OrchestrationWorkspaceHost.ts:129-132`, `:258-269`                                                               |
+| ADO reads                                  | Host-only `AZURE_DEVOPS_EXT_PAT`, identity-bound Azure CLI authentication, or an injected transport. `validate` blocks the source if none is present. | `src/OrchestrationWorkspaceHost.ts:195-198`, `:325-336`                                                               |
 | Copilot model access                       | Whatever login the installed `copilot` CLI already holds. Sandcastle passes no model credential.                                                      | `src/sandboxes/no-sandbox.ts:67` (inherits the host environment). **Unverified:** how the CLI resolves its own login. |
 
 Run the preflight:
@@ -42,9 +42,10 @@ sandcastle orchestrate workspace validate --database C:\work\orchestration.sqlit
 sandcastle orchestrate workspace validate --database C:\work\orchestration.sqlite --live
 ```
 
-`--live` performs only granted repository read preflights. It never launches a
-worker or writes to a hub, and it always reports `liveExecutionVerified: false`
-(`src/OrchestrationWorkspaceCli.ts:392-443`, `src/OrchestrationWorkspaceHost.ts:225-310`).
+`--live` performs only granted repository read preflights and the model listing
+described under [Diagnostics](#diagnostics). It never launches a worker, sends a
+prompt or writes to a hub, and it always reports `liveExecutionVerified: false`
+(`src/OrchestrationWorkspaceCli.ts:392-443`, `src/OrchestrationWorkspaceHost.ts:291-383`).
 
 ## One admission, status, pause, resume and cancel
 
@@ -105,15 +106,32 @@ an allowlisted phase and cause
 ([recovery](local-orchestration-service.md#recovery-and-operational-evidence)).
 Do not print control descriptors, because they contain a secret.
 
-| Check                   | Existing source                                                                                                                                                                                                                                                                                  | What it does **not** prove                                                           |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
-| Runtime version         | `validate` → `readiness.native.runtime.version` and `namedAgentFlag`/`modelFlag`, from `copilot --version` and `--help` (`src/OrchestrationNativeHost.ts:682-705`, `:848-878`)                                                                                                                   | Backend execution identity                                                           |
-| Repository access       | `validate` → `projects[]`: exact Git root and `origin` match the registration (`src/OrchestrationWorkspaceRepositories.ts:25-78`). `--live` adds a scoped remote read (`src/OrchestrationWorkspaceHost.ts:280-301`).                                                                             | Write or push capability                                                             |
-| Model availability      | Only the `--model` flag and the configured per-phase model in verified definitions (`src/OrchestrationNativeHost.ts:872`)                                                                                                                                                                        | **Unverified:** no command checks that a model is available before a real invocation |
-| Filesystem capabilities | Direct process-tree termination support (`assertDirectProcessSupport`, `src/sandboxes/no-sandbox.ts:46`). Definition paths are canonical, digest-bound and ≤256 KB (`src/OrchestrationNativeHost.ts:749-790`). SQLite runs in WAL with `synchronous=FULL` (`src/OrchestrationWorkspace.ts:104`). | Network or credential isolation                                                      |
-| Mounts                  | Not applicable to trusted-local (no container). Container mount and UID checks belong to the library sandboxes ([ADR 0006](../adr/0006-git-worktree-mounts-on-windows.md), [ADR 0014](../adr/0014-docker-uid-alignment-via-build-arg.md)).                                                       | Lifecycle use (see Docker above)                                                     |
-| Ownership               | `status` → `owner` (`active`, `dead` or released). Control directories must be current-user and private, and unsafe paths are rejected, not repaired ([private control channel](local-orchestration-service.md#private-control-channel)).                                                        | A remote host's liveness                                                             |
-| Worker reachability     | `status` reaches the live service only through the authenticated named pipe or Unix socket. `service-ready` means the control endpoint is live, **not** that worker execution is available ([polling and control](orchestration-workspace.md#polling-and-local-control)).                        | A successful worker run                                                              |
+| Check                   | Existing source                                                                                                                                                                                                                                                                                  | What it does **not** prove                                                      |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
+| Runtime version         | `validate` → `readiness.native.runtime.version` and `namedAgentFlag`/`modelFlag`, from `copilot --version` and `--help` (`src/OrchestrationNativeHost.ts:682-705`, `:848-878`)                                                                                                                   | Backend execution identity                                                      |
+| Repository access       | `validate` → `projects[]`: exact Git root and `origin` match the registration (`src/OrchestrationWorkspaceRepositories.ts:25-78`). `--live` adds a scoped remote read (`src/OrchestrationWorkspaceHost.ts:347-368`).                                                                             | Write or push capability                                                        |
+| Model availability      | `validate --live` → `readiness.models`: each phase model as `available`, `unavailable` or `unknown` against the installed CLI's own listing. See [Model availability](#model-availability) (`src/OrchestrationWorkspaceHost.ts:54-112`, `src/CopilotModelAvailability.ts`).                      | That the listing reflects every organization policy, or that a run will succeed |
+| Filesystem capabilities | Direct process-tree termination support (`assertDirectProcessSupport`, `src/sandboxes/no-sandbox.ts:46`). Definition paths are canonical, digest-bound and ≤256 KB (`src/OrchestrationNativeHost.ts:749-790`). SQLite runs in WAL with `synchronous=FULL` (`src/OrchestrationWorkspace.ts:104`). | Network or credential isolation                                                 |
+| Mounts                  | Not applicable to trusted-local (no container). Container mount and UID checks belong to the library sandboxes ([ADR 0006](../adr/0006-git-worktree-mounts-on-windows.md), [ADR 0014](../adr/0014-docker-uid-alignment-via-build-arg.md)).                                                       | Lifecycle use (see Docker above)                                                |
+| Ownership               | `status` → `owner` (`active`, `dead` or released). Control directories must be current-user and private, and unsafe paths are rejected, not repaired ([private control channel](local-orchestration-service.md#private-control-channel)).                                                        | A remote host's liveness                                                        |
+| Worker reachability     | `status` reaches the live service only through the authenticated named pipe or Unix socket. `service-ready` means the control endpoint is live, **not** that worker execution is available ([polling and control](orchestration-workspace.md#polling-and-local-control)).                        | A successful worker run                                                         |
+
+### Model availability
+
+`validate --live` asks the installed CLI which models the current login can
+select, without running a model turn:
+
+- **How it lists.** It starts `copilot --acp --no-auto-update --disable-builtin-mcps --no-custom-instructions` in a private temporary directory. It sends only the Agent Client Protocol `initialize` and `session/new` requests, never a prompt. It reads `models.availableModels[].modelId` from the `session/new` result (`src/CopilotModelAvailability.ts:67-171`).
+- **What it reports.** `readiness.models` lists every configured phase model (`stage`, `modelId`, `status`) with a fixed `cause` (`src/OrchestrationWorkspaceHost.ts:54-112`):
+  - `available`: the listing contains the model. `fusion` is matched as `auto`, because the CLI stores Fusion as `auto` (`src/CopilotModelAvailability.ts:46`).
+  - `unavailable`: the listing succeeded and does not contain the model.
+  - `unknown`: there was no listing. The `cause` says why: `not-requested` (no `--live`, or no phase models), `unsupported-command` (`runtime.command` is not `copilot`), `launch-failed`, `exited`, `timeout` (30 s), `rpc-error` (for example an authentication or network failure the CLI reports) or `malformed-response`.
+- **No secrets in output.** Stderr is ignored, and the output is capped at 1 MiB. Error text is never copied; only the fixed `cause` is reported (`src/CopilotModelAvailability.ts:36`, `:105`).
+- **Cleanup.** Only the probe's own process tree is terminated, by its PID. Termination is retried, with a fallback to the owned process handle. The temporary directory is removed on a best-effort basis (`src/CopilotModelAvailability.ts:172-244`).
+- **It does not block.** An `unavailable` model does not change `executionReady` or the exit code. Treat it as a warning to fix the phase definition. The listing runs after the repository read preflights, with its own 30 s budget, so it cannot use up their deadline or fail the command.
+- **Side effects.** Starting the CLI also starts the user's own configured (non-built-in) MCP servers and plugins, as any `copilot` launch does. They are stopped with the probe's process tree. On POSIX the probe signals the CLI's process group even if the CLI already exited. Only Windows cleanup has been exercised locally.
+- **Unverified.** It is unverified whether the listing reflects every organization or enterprise model policy, and whether startup itself uses the network. `policyCoverage` is always `unverified`. A listed model can still be rejected at run time.
+- **Scope.** The probe never passes `--model` or `--auto-tier`. It changes no configured model, and it does not check a phase's `autoTier` ([Auto/Fusion routing](#autofusion-routing)).
 
 ## Auto/Fusion routing
 
@@ -152,7 +170,7 @@ to change it; upgrading Sandcastle does not rewrite installed settings.
 
 ## Hosted inference data flow
 
-- **What leaves the host.** The prompt is sent over stdin to the installed `copilot` CLI (`src/AgentProvider.ts:1117`, `copilot()` passes `stdin: prompt`; the prompt is kept out of argv, per `src/CopilotExecutionControls.test.ts:241-270`). It includes issue text (treated as untrusted), approved artifacts and repository content the agent reads.
+- **What leaves the host.** The prompt is sent over stdin to the installed `copilot` CLI (`src/AgentProvider.ts:1124`, `copilot()` passes `stdin: prompt`; the prompt is kept out of argv, per `src/CopilotExecutionControls.test.ts:241-270`). It includes issue text (treated as untrusted), approved artifacts and repository content the agent reads.
 - **What happens after that is unverified.** Transmission to GitHub's hosted models, and their retention and use of that data, are governed by the Copilot service, not this repository. This document makes no claim about that service.
 
 ## Log and artifact retention
@@ -167,9 +185,9 @@ to change it; upgrading Sandcastle does not rewrite installed settings.
 
 | Limit                                                                                                           | Source                                                                                                                             |
 | --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Per-pass items, attempts and runtime, plus concurrency (not currency or token-price limits)                     | `focus.budgets`, `src/OrchestrationWorkspaceContract.ts:52`; [focus and budgets](local-orchestration-service.md#focus-and-budgets) |
+| Per-pass items, attempts and runtime, plus concurrency (not currency or token-price limits)                     | `focus.budgets`, `src/OrchestrationWorkspaceContract.ts:53`; [focus and budgets](local-orchestration-service.md#focus-and-budgets) |
 | Copilot per-invocation `maxAiCredits` (30–9,000,000), `maxAutopilotContinues` (0–100) and `timeoutMs` (1 s–1 h) | `src/CopilotExecutionControls.ts:15-19`                                                                                            |
-| 10 implementation cycles per issue, never reset                                                                 | `src/OrchestrationIssueLimits.ts:22`; [issue credits and cycles](orchestration-workspace.md#cumulative-issue-credits-and-cycles)   |
+| 10 implementation cycles per issue, never reset                                                                 | `src/OrchestrationIssueLimits.ts:23`; [issue credits and cycles](orchestration-workspace.md#cumulative-issue-credits-and-cycles)   |
 | Control channel: 64 KiB requests, 16 connections, 5 s idle timeout                                              | [private control channel](local-orchestration-service.md#private-control-channel)                                                  |
 
 ## Workflow recovery vs conversation resume
@@ -194,5 +212,5 @@ to change it; upgrading Sandcastle does not rewrite installed settings.
 
 ## Evidence status
 
-- **Covered by deterministic local tests on Windows:** interrupted publication, duplicate delivery, stale approval, budget exhaustion, malformed structured output, and cancellation with surviving child processes (see #39 for proof-record digests).
-- **Unverified:** POSIX cancellation, pinned-runtime end-to-end smoke, any Docker lifecycle, and live provider runs.
+- **Covered by deterministic local tests on Windows:** interrupted publication, duplicate delivery, stale approval, budget exhaustion, malformed structured output, cancellation with surviving child processes (see #39 for proof-record digests), and the model-availability listing against a fake ACP runtime (`src/CopilotModelAvailability.test.ts`).
+- **Unverified:** POSIX cancellation, pinned-runtime end-to-end smoke, any Docker lifecycle, live provider runs, and model-listing coverage of organization policy.
