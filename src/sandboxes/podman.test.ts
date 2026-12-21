@@ -1297,6 +1297,39 @@ describe("podman() worker labels and stale cleanup", () => {
     ).resolves.toEqual([]);
     expect(mockExecFile).toHaveBeenCalledTimes(1);
   });
+
+  it("does not run podman rm once the signal is aborted and passes the signal to podman", async () => {
+    const controller = new AbortController();
+    mockExecFile.mockImplementation((_c, _a, ...rest: any[]) => {
+      controller.abort();
+      rest[rest.length - 1](
+        null,
+        JSON.stringify([
+          {
+            Id: "stale",
+            Labels: {
+              "io.sandcastle.managed": "true",
+              "io.sandcastle.instance": "dead",
+              ws: "1",
+            },
+          },
+        ]),
+        "",
+      );
+      return undefined as any;
+    });
+    await expect(
+      removeStalePodmanWorkers({
+        scope: { ws: "1" },
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow();
+    expect(mockExecFile).toHaveBeenCalledTimes(1);
+    expect(mockExecFile.mock.calls[0]![2]).toMatchObject({
+      signal: controller.signal,
+      timeout: 120_000,
+    });
+  });
 });
 
 describe("scheduled stale-worker cleanup", () => {
@@ -1328,6 +1361,7 @@ describe("scheduled stale-worker cleanup", () => {
         "sandcastle.workspace": "ws-a",
         "sandcastle.journal": "journal-1",
       },
+      signal: expect.any(AbortSignal),
     });
     expect(removed).toEqual([["orphan-1"]]);
 
@@ -1348,32 +1382,43 @@ describe("scheduled stale-worker cleanup", () => {
     expect(remove).toHaveBeenCalledTimes(3);
   });
 
-  it("waits for an in-flight run on stop and never overlaps runs", async () => {
+  it("never overlaps runs and aborts an in-flight run on stop without reporting it", async () => {
     vi.useFakeTimers();
-    let release!: () => void;
     let active = 0;
     let maxActive = 0;
-    const remove = vi.fn(async () => {
-      active++;
-      maxActive = Math.max(maxActive, active);
-      await new Promise<void>((resolve) => (release = resolve));
-      active--;
-      return [];
-    });
+    let signal: AbortSignal | undefined;
+    const errors: unknown[] = [];
+    const remove = vi.fn(
+      async (options: { signal?: AbortSignal }): Promise<string[]> => {
+        active++;
+        maxActive = Math.max(maxActive, active);
+        signal = options.signal;
+        try {
+          await new Promise<void>((_, reject) =>
+            options.signal?.addEventListener("abort", () =>
+              reject(new Error("killed")),
+            ),
+          );
+          return [];
+        } finally {
+          active--;
+        }
+      },
+    );
     const handle = startPodmanWorkerCleanup({
       scope: { ws: "1" },
       intervalMs: 10,
+      onError: (error) => errors.push(error),
       remove,
     });
     await vi.advanceTimersByTimeAsync(100);
     expect(remove).toHaveBeenCalledTimes(1);
-    let stopped = false;
-    const stopping = handle.stop().then(() => (stopped = true));
-    await vi.advanceTimersByTimeAsync(0);
-    expect(stopped).toBe(false);
-    release();
-    await stopping;
+    expect(signal?.aborted).toBe(false);
+    await handle.stop();
+    expect(signal?.aborted).toBe(true);
+    expect(active).toBe(0);
     expect(maxActive).toBe(1);
+    expect(errors).toEqual([]);
     expect(remove).toHaveBeenCalledTimes(1);
   });
 

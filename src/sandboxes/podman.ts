@@ -565,6 +565,8 @@ const CLEANUP_COMMAND_TIMEOUT_MS = 120_000;
 
 export const removeStalePodmanWorkers = async (options: {
   readonly scope: Readonly<Record<string, string>>;
+  /** Kills in-flight podman calls; an aborted run rejects without removing more. */
+  readonly signal?: AbortSignal;
 }): Promise<string[]> => {
   const scope = validatedWorkerLabels(options.scope);
   if (Object.keys(scope).length === 0)
@@ -576,7 +578,7 @@ export const removeStalePodmanWorkers = async (options: {
     execFile(
       "podman",
       ["ps", "-a", ...filters, "--format", "json"],
-      { timeout: CLEANUP_COMMAND_TIMEOUT_MS },
+      { timeout: CLEANUP_COMMAND_TIMEOUT_MS, signal: options.signal },
       (error, out) =>
         error
           ? reject(new Error(`podman ps failed: ${error.message}`))
@@ -595,11 +597,12 @@ export const removeStalePodmanWorkers = async (options: {
       c.Labels?.[INSTANCE_LABEL] !== PROCESS_INSTANCE,
   );
   if (stale.length === 0) return [];
+  options.signal?.throwIfAborted();
   await new Promise<void>((resolve, reject) => {
     execFile(
       "podman",
       ["rm", "-f", "-v", ...stale.map((c) => c.Id)],
-      { timeout: CLEANUP_COMMAND_TIMEOUT_MS },
+      { timeout: CLEANUP_COMMAND_TIMEOUT_MS, signal: options.signal },
       (error) =>
         error
           ? reject(new Error(`podman rm failed: ${error.message}`))
@@ -638,7 +641,8 @@ export interface PodmanWorkerCleanupHandle {
  * `intervalMs`, one run at a time, until stopped. Runs are skipped whenever
  * `isOwner()` returns false, so start it only after acquiring exclusive
  * ownership of the scope and stop it before releasing that ownership.
- * Failures are passed to `onError` and never stop the schedule.
+ * `stop()` kills an in-flight run instead of waiting for Podman, so it settles
+ * promptly. Failures are passed to `onError` and never stop the schedule.
  */
 export const startPodmanWorkerCleanup = (options: {
   readonly scope: Readonly<Record<string, string>>;
@@ -657,13 +661,14 @@ export const startPodmanWorkerCleanup = (options: {
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let inFlight: Promise<void> = Promise.resolve();
+  const abort = new AbortController();
   const runOnce = async () => {
     if (stopped || (options.isOwner && !options.isOwner())) return;
     try {
-      const removed = await remove({ scope });
+      const removed = await remove({ scope, signal: abort.signal });
       if (removed.length > 0) options.onRemoved?.(removed);
     } catch (error) {
-      options.onError?.(error);
+      if (!stopped) options.onError?.(error);
     }
   };
   const schedule = () => {
@@ -680,6 +685,7 @@ export const startPodmanWorkerCleanup = (options: {
     async stop() {
       stopped = true;
       if (timer) clearTimeout(timer);
+      abort.abort();
       await inFlight;
     },
   };
