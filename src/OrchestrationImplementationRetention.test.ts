@@ -491,12 +491,23 @@ it("probes the real original Copilot process: holds while it lives, retains once
       f.config.id,
       evidence.proposalId,
     );
-    const branchBefore = f.gitAt(f.worktree, "rev-parse", "HEAD");
+    const branchRef = `refs/heads/${f.request.task.branch}`;
+    const checkout = () => ({
+      ref: f.gitAt(f.worktree, "symbolic-ref", "--quiet", "HEAD"),
+      head: f.gitAt(f.worktree, "rev-parse", "HEAD"),
+      tip: f.gitAt(f.worktree, "rev-parse", branchRef),
+    });
+    const before = checkout();
+    expect(before).toEqual({
+      ref: branchRef,
+      head: evidence.baseRevision,
+      tip: evidence.baseRevision,
+    });
+    const branchBefore = before.head;
     await expect(
       retainInterruptedWorkspaceImplementation(f.database, evidence),
     ).rejects.toThrow("Original Copilot process may still be active");
-    expect(f.gitAt(f.worktree, "rev-parse", "HEAD")).toBe(branchBefore);
-    expect(branchBefore).toBe(evidence.baseRevision);
+    expect(checkout()).toEqual(before);
     expect(
       fs.readFileSync(path.join(f.worktree, "src", "code.ts"), "utf8"),
     ).toBe("partially edited\n");
@@ -513,6 +524,11 @@ it("probes the real original Copilot process: holds while it lives, retains once
       evidence,
     );
     expect(retained).toMatchObject({ state: "retained-partial-effects" });
+    expect(checkout()).toEqual({
+      ref: branchRef,
+      head: retained.revision,
+      tip: retained.revision,
+    });
     expect(
       f.gitAt(f.worktree, "rev-list", "--count", `${branchBefore}..HEAD`),
     ).toBe("1");
