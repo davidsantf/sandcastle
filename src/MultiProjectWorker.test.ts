@@ -143,6 +143,7 @@ describe("explicit installed DevSquad execution", () => {
   it("retains complete credits and the causal stop when receipt extraction masks a real credit exhaustion", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "worker-credits-"));
     folders.push(root);
+    execFileSync("git", ["init", "--quiet", "--initial-branch=main", root]);
     vi.spyOn(os, "homedir").mockReturnValue(root);
     const sessionId = randomUUID();
     const cwd = path.join(root, ".sandcastle", "worktrees", "owned");
@@ -602,6 +603,155 @@ describe("read-only Git revision and file-scope verifier", () => {
       "Fixture\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
     ]);
   };
+  it.each([
+    "absent",
+    "clean",
+    "ignored",
+    "tracked",
+    "untracked",
+    "outside",
+    "detached",
+    "moved",
+    "other-branch-at-path",
+  ] as const)(
+    "validates a retained managed worktree before any worker launch: %s",
+    async (mode) => {
+      const root = repository();
+      writeFileSync(path.join(root, ".gitignore"), "*.log\n");
+      commit(root);
+      const revision = execFileSync("git", ["-C", root, "rev-parse", "HEAD"], {
+        encoding: "utf8",
+      }).trim();
+      const worktree = path.join(root, ".sandcastle", "worktrees", "work-one");
+      const inWorktree = (...args: string[]) =>
+        execFileSync("git", ["-C", worktree, ...args]);
+      if (mode === "other-branch-at-path")
+        execFileSync("git", [
+          "-C",
+          root,
+          "worktree",
+          "add",
+          "--quiet",
+          "-b",
+          "other",
+          worktree,
+        ]);
+      else if (mode !== "absent")
+        execFileSync("git", [
+          "-C",
+          root,
+          "worktree",
+          "add",
+          "--quiet",
+          "-b",
+          task.branch,
+          worktree,
+        ]);
+      if (mode === "ignored")
+        writeFileSync(path.join(worktree, "agent.log"), "ignored output\n");
+      if (mode === "tracked" || mode === "other-branch-at-path")
+        writeFileSync(path.join(worktree, "src", "api.ts"), "stranded edit\n");
+      if (mode === "untracked")
+        writeFileSync(path.join(worktree, "src", "new.ts"), "stranded file\n");
+      if (mode === "outside")
+        writeFileSync(path.join(worktree, "outside.txt"), "stranded file\n");
+      if (mode === "detached") inWorktree("checkout", "--quiet", "--detach");
+      if (mode === "moved") {
+        writeFileSync(path.join(worktree, "src", "api.ts"), "foreign commit\n");
+        commit(worktree);
+      }
+      vi.mocked(run).mockResolvedValue(result);
+      const execute = createSandcastleOrchestrationWorker({
+        agent,
+        sandbox: () => sandbox,
+      });
+      const outcome = await execute(
+        {
+          ...request(),
+          revision,
+          project: { ...project, repositoryRoot: root },
+        },
+        signal(),
+      );
+      if (["absent", "clean", "ignored"].includes(mode)) {
+        expect(outcome).toEqual(receipt);
+        expect(run).toHaveBeenCalledOnce();
+      } else {
+        expect(outcome).toMatchObject({
+          kind: "unknown",
+          reason: expect.stringContaining("worker not launched"),
+        });
+        expect(run).not.toHaveBeenCalled();
+      }
+    },
+  );
+  it.each([false, true])(
+    "launches into a host-prepared target merge only when the host flags it (flagged: %s)",
+    async (flagged) => {
+      const root = repository();
+      execFileSync("git", ["-C", root, "branch", task.branch]);
+      writeFileSync(path.join(root, "src", "api.ts"), "target\n");
+      commit(root);
+      const worktree = path.join(root, ".sandcastle", "worktrees", "work-one");
+      execFileSync("git", [
+        "-C",
+        root,
+        "worktree",
+        "add",
+        "--quiet",
+        worktree,
+        task.branch,
+      ]);
+      writeFileSync(path.join(worktree, "src", "api.ts"), "branch\n");
+      commit(worktree);
+      const revision = execFileSync(
+        "git",
+        ["-C", worktree, "rev-parse", "HEAD"],
+        {
+          encoding: "utf8",
+        },
+      ).trim();
+      try {
+        execFileSync(
+          "git",
+          [
+            "-C",
+            worktree,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "merge",
+            "--no-ff",
+            "--no-commit",
+            "main",
+          ],
+          { stdio: "ignore" },
+        );
+      } catch {
+        // conflict expected
+      }
+      vi.mocked(run).mockResolvedValue(result);
+      const outcome = await createSandcastleOrchestrationWorker({
+        agent,
+        sandbox: () => sandbox,
+        hostPreparedWorktree: flagged,
+        recordLocalChanges: async () => {},
+      })(
+        {
+          ...request(),
+          revision,
+          project: { ...project, repositoryRoot: root },
+        },
+        signal(),
+      );
+      if (flagged) expect(run).toHaveBeenCalledOnce();
+      else {
+        expect(outcome).toMatchObject({ kind: "unknown" });
+        expect(run).not.toHaveBeenCalled();
+      }
+    },
+  );
   it.each([false, true])(
     "host records only scoped local-files edits (outside scope: %s)",
     async (outside) => {

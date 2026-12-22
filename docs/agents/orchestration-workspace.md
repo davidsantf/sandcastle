@@ -920,6 +920,21 @@ Unsupported native flags or process facilities fail before worker launch; an
 unsupported sandbox cannot silently fall back to a shell. Interactive launches
 are unsupported with this profile.
 
+Before every orchestration worker launch, the host inspects the task's managed
+worktree (`.sandcastle/worktrees/<branch>`, or any managed worktree holding the
+task branch). If none exists, launch proceeds. A retained worktree is reused only
+when it is the single candidate, shares the repository's Git directory, is
+attached to the task branch, has `HEAD` at the recorded revision, and has no
+tracked, staged or non-ignored untracked change. Anything else, including edits
+left by a crashed invocation, returns an unknown outcome without launching, and
+the edits are not committed. Git failures during the check fail closed. The
+check is not a lock: a worker that survives a crash can still write after it,
+so stop prior workers before recovering. The PR follow-up conflict fix is the
+one exception: the host first requires a clean worktree, then prepares the target
+merge itself and pins its provenance, so that launch skips this check. Library
+`run()` calls outside
+orchestration keep reusing dirty worktrees as before.
+
 The CLI credit limit is **soft**, checked after responses, so a response can
 overshoot it. It is not a hard financial ceiling. The separate host deadline
 terminates the owned process tree (Windows `taskkill /PID ... /T /F`, or a POSIX

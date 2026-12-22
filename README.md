@@ -193,6 +193,12 @@ create-only push of the approved revision, so a push left over from the crash
 cannot cause a second ref change, and it then creates the PR once. See the
 [workspace guide](docs/agents/orchestration-workspace.md).
 
+Before launching an orchestration worker, the host refuses to reuse a retained
+managed worktree unless it is a clean checkout of the task branch at the recorded
+revision. Edits left by a crashed invocation hold the task as unknown rather than
+being committed by the next run. This is a pre-launch check, not a lock against a
+worker that survived the crash.
+
 An exact-PR `runtime.changeRequests[].followup` opt-in makes the installed worker
 own post-publication observation, scoped conflict/comment planning and fixes,
 acceptance, separate native review, ordinary source updates and thread replies.
