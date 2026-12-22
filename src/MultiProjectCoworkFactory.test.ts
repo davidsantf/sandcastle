@@ -323,13 +323,14 @@ describe("composed durable compatibility orchestration", () => {
   it.each([
     "before-store",
     "after-store",
+    "stranded-lands",
     "existing-pr",
     "changed-branch",
     "lease-lost",
     "legacy",
     "no-reconcile",
   ] as const)(
-    "resumes an interrupted branch push only from exact remote state without another push: %s",
+    "resumes an interrupted branch push with at most one create-only ref creation and one PR: %s",
     async (mode) => {
       const f = fixture();
       const request = {
@@ -347,10 +348,20 @@ describe("composed durable compatibility orchestration", () => {
       const provider = {
         head: undefined as string | undefined,
         pulls: 0,
-        pushes: 0,
+        attempts: 0,
+        creations: 0,
         posts: 0,
         crash: true,
       };
+      // Mirrors `push --force-with-lease=<ref>:` (create-only) observed with installed Git.
+      const createOnlyPush = (revision: string) => {
+        if (provider.head === undefined) {
+          provider.head = revision;
+          provider.creations++;
+        } else if (provider.head !== revision)
+          throw new Error("rejected (stale info)");
+      };
+      let afterPushFence = () => {};
       let onPrFence = () => {};
       const create = vi.fn<
         CoworkOrchestrationFactoryOptions["changeRequests"]["create"]
@@ -363,11 +374,13 @@ describe("composed durable compatibility orchestration", () => {
             await (mode === "legacy"
               ? beforeEffect!()
               : beforeEffect!("branch-push"));
-            provider.pushes++;
-            if (provider.crash && mode === "before-store")
+            afterPushFence();
+            provider.attempts++;
+            if (provider.crash && mode !== "after-store")
               throw new Error("Injected crash before the provider stores");
-            provider.head = req.revision;
+            createOnlyPush(req.revision!);
           }
+          if (provider.head !== req.revision) return { state: "unknown" };
           if (provider.crash)
             throw new Error("Injected crash after the provider stores");
           onPrFence();
@@ -403,32 +416,50 @@ describe("composed durable compatibility orchestration", () => {
       provider.crash = false;
       if (mode === "existing-pr") provider.pulls = 1;
       if (mode === "changed-branch") provider.head = "d".repeat(40);
+      if (mode === "stranded-lands")
+        afterPushFence = () => {
+          afterPushFence = () => {};
+          createOnlyPush(request.revision);
+        };
       const recoveredLease = f.journal.claim(30_000);
       if (mode === "lease-lost")
         onPrFence = () => {
           onPrFence = () => {};
           f.journal.release(recoveredLease);
         };
-      const recoverable = mode === "after-store" || mode === "lease-lost";
+      const held = ["existing-pr", "changed-branch", "legacy", "no-reconcile"];
+      const recoverable = !held.includes(mode);
       if (mode === "lease-lost")
         await expect(register(recoveredLease)).rejects.toThrow(/lease/i);
       else
         expect(await register(recoveredLease)).toMatchObject({
-          state: mode === "after-store" ? "registered" : "unknown",
+          state: recoverable ? "registered" : "unknown",
         });
       const nextLease =
         mode === "lease-lost" ? f.journal.claim(30_000) : recoveredLease;
       expect(await register(nextLease)).toMatchObject({
         state: recoverable ? "registered" : "unknown",
       });
-      expect(provider.pushes).toBe(1);
+      expect(provider.creations).toBe(recoverable ? 1 : 0);
+      expect(provider.head).toBe(
+        mode === "changed-branch"
+          ? "d".repeat(40)
+          : recoverable
+            ? request.revision
+            : undefined,
+      );
+      expect(provider.attempts).toBe(
+        mode === "after-store" || held.includes(mode) ? 1 : 2,
+      );
       expect(provider.posts).toBe(recoverable ? 1 : 0);
       expect(create).toHaveBeenCalledTimes(
         mode === "legacy" || mode === "no-reconcile"
           ? 1
-          : mode === "after-store"
-            ? 2
-            : 3,
+          : mode === "existing-pr" ||
+              mode === "changed-branch" ||
+              mode === "lease-lost"
+            ? 3
+            : 2,
       );
       expect(reconcile).not.toHaveBeenCalled();
       expect(f.create).toHaveBeenCalledTimes(recoverable ? 1 : 0);

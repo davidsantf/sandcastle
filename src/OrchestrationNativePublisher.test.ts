@@ -588,12 +588,14 @@ describe("real host-owned native publication transports (no network writes)", ()
     );
   });
   it.each([false, true])(
-    "names the GitHub push fence and resumes only through PR creation (provider stored=%s)",
+    "names the GitHub push fence and resumes with only a create-only exact push (provider stored=%s)",
     async (stored) => {
       const f = fixture();
       const git = f.transport.git.getMockImplementation()!;
+      let lost = true;
       f.transport.git.mockImplementation(async (command) => {
-        if (!command.args.includes("push")) return git(command);
+        if (!command.args.includes("push") || !lost) return git(command);
+        lost = false;
         await git(command);
         if (!stored) f.setHead(undefined);
         throw new Error("fixture-token lost push response");
@@ -605,19 +607,26 @@ describe("real host-owned native publication transports (no network writes)", ()
         evidence: expect.stringContaining("branch-push"),
       });
       expect(f.fence.mock.calls).toEqual([["branch-push"]]);
-      const resume = vi.fn(async (effect?: string) => {
-        if (effect !== "pr-create") throw new Error("Push replay refused");
-      });
+      const resume = vi.fn(async (_effect?: string) => {});
       expect(
         (await f.make().create(f.request, intent, signal(), resume)).state,
-      ).toBe(stored ? "completed" : "unknown");
-      expect(resume.mock.calls).toEqual([
-        [stored ? "pr-create" : "branch-push"],
-      ]);
-      expect(f.calls.filter((effect) => effect === "push")).toHaveLength(1);
+      ).toBe("completed");
+      expect(resume.mock.calls).toEqual(
+        stored ? [["pr-create"]] : [["branch-push"], ["pr-create"]],
+      );
+      const pushes = f.transport.git.mock.calls
+        .map(([command]) => command.args)
+        .filter((args) => args.includes("push"));
+      expect(pushes).toHaveLength(stored ? 1 : 2);
+      for (const args of pushes) {
+        expect(args).toContain(
+          `--force-with-lease=refs/heads/${f.target.headBranch}:`,
+        );
+        expect(args).toContain(`${revision}:refs/heads/${f.target.headBranch}`);
+      }
       expect(
         f.transport.http.mock.calls.filter(([r]) => r.method === "POST"),
-      ).toHaveLength(stored ? 1 : 0);
+      ).toHaveLength(1);
     },
   );
   it("keeps ADO effect fences unnamed", async () => {

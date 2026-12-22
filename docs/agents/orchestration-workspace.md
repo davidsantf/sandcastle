@@ -575,12 +575,17 @@ the exact branch pair across all PR states and requires one result, an open PR
 with the expected author, title, body, draft status and commit, the issue
 timeline link, and the same remote branch head. The lookup never pushes or
 creates. A retained GitHub `branch-push` fence written by this version can
-continue without another push only when the remote branch is exactly the
-approved revision and no PR exists in any state for the branch pair; it then
-takes the PR-create fence before a single POST. An absent or different branch,
-any existing PR, or changed authority stays held. A lost lease stops only that
-attempt before any POST; a later run that holds the lease may resume the same
-push-only record. Missing or
+continue when no PR exists in any state for the branch pair. If the remote
+branch is absent, it re-takes the `branch-push` fence and repeats only the
+create-only push (`--force-with-lease=<ref>:`) of the approved revision. Git
+creates an absent ref, reports an already-equal ref as up to date, and rejects
+any other value. A stranded push from the crashed attempt and the replay can
+therefore cause at most one change, absent → approved revision. The branch must
+then read back exactly, and the PR-create fence precedes a single POST. A
+different branch, any existing PR, or changed authority stays held. A lost lease
+stops only that attempt before any POST; a later run that holds the lease may
+resume the same record. A stranded push that lands after an operator later
+deletes the branch can still recreate it. Missing or
 ambiguous PR evidence and legacy unnamed effect reservations remain blocked;
 ADO behavior is unchanged.
 

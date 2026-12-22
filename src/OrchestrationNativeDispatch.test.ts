@@ -2755,6 +2755,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "crash-before-pr",
     "crash-after-pr",
     "crash-after-push",
+    "crash-before-push",
     "recovery-authority-changed",
     "recovery-checkpoint-race",
     "recovery-lease-lost",
@@ -2918,15 +2919,17 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           },
         );
       }
-      if (mode === "crash-after-push") {
+      if (mode === "crash-after-push" || mode === "crash-before-push") {
         let pushed = false;
         publisher.create.mockImplementation(
           async (request, intent, _signal, beforeEffect) => {
             if (!pushed) {
               await beforeEffect!("branch-push");
               pushed = true;
-              throw new Error("Interrupted after the branch push was stored");
+              throw new Error("Interrupted around the branch push");
             }
+            if (mode === "crash-before-push")
+              await beforeEffect!("branch-push");
             await beforeEffect!("pr-create");
             return f.publisher.create(request, intent);
           },
@@ -2966,7 +2969,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       } else {
         expect(await invoke()).toMatchObject({ state: "unknown" });
         expect(publisher.reconcile).not.toHaveBeenCalled();
-        if (mode === "crash-after-push") {
+        if (mode === "crash-after-push" || mode === "crash-before-push") {
           expect(await invoke()).toMatchObject({
             state: "registered",
             pullRequest: 91,
