@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   retainInterruptedWorkspaceImplementation,
@@ -15,6 +16,7 @@ import {
 } from "./OrchestrationWorkspace.js";
 import {
   createOrchestrationProposalQueue,
+  implementationRetentionKey,
   priorProposalExecutionHold,
 } from "./OrchestrationProposal.js";
 import {
@@ -430,6 +432,7 @@ async function fixture() {
     put,
     events,
     processLog,
+    processPath,
     session,
   };
 }
@@ -462,6 +465,64 @@ it("retains exact charged partial edits idempotently without changing unknown hi
     expect(journal.states(f.catalog.id)[0]!.status).toBe("unknown");
     journal.close();
   } finally {
+    f.store.close();
+  }
+});
+it("probes the real original Copilot process: holds while it lives, retains once after it exits", async () => {
+  const f = await fixture();
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  try {
+    await once(child, "spawn");
+    vi.mocked(process.kill).mockRestore();
+    expect(() => process.kill(child.pid!, 0)).not.toThrow();
+    const livePath = path.join(
+      path.dirname(f.processPath),
+      f.evidence.processLogFilename.replace(/-\d+\.log$/, `-${child.pid}.log`),
+    );
+    fs.renameSync(f.processPath, livePath);
+    const evidence = {
+      ...f.evidence,
+      processLogFilename: path.basename(livePath),
+    };
+    const retentionKey = implementationRetentionKey(
+      f.config.id,
+      evidence.proposalId,
+    );
+    const branchBefore = f.gitAt(f.worktree, "rev-parse", "HEAD");
+    await expect(
+      retainInterruptedWorkspaceImplementation(f.database, evidence),
+    ).rejects.toThrow("Original Copilot process may still be active");
+    expect(f.gitAt(f.worktree, "rev-parse", "HEAD")).toBe(branchBefore);
+    expect(branchBefore).toBe(evidence.baseRevision);
+    expect(
+      fs.readFileSync(path.join(f.worktree, "src", "code.ts"), "utf8"),
+    ).toBe("partially edited\n");
+    expect(f.store.read(retentionKey).value).toBeNull();
+
+    const exited = once(child, "exit");
+    child.kill("SIGKILL");
+    await exited;
+    expect(() => process.kill(child.pid!, 0)).toThrow(
+      expect.objectContaining({ code: "ESRCH" }),
+    );
+    const retained = await retainInterruptedWorkspaceImplementation(
+      f.database,
+      evidence,
+    );
+    expect(retained).toMatchObject({ state: "retained-partial-effects" });
+    expect(
+      f.gitAt(f.worktree, "rev-list", "--count", `${branchBefore}..HEAD`),
+    ).toBe("1");
+    expect(
+      f.gitAt(f.worktree, "show", `${retained.revision}:src/code.ts`),
+    ).toBe("partially edited");
+    expect(f.store.read(retentionKey).value).not.toBeNull();
+  } finally {
+    if (child.exitCode === null && child.signalCode === null)
+      child.kill("SIGKILL");
     f.store.close();
   }
 });
