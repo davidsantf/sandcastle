@@ -992,6 +992,7 @@ export async function runWorkspacePrFollowup(
         invoke: options.invoke,
         issueBudget: { ...limits, settle: settlementLimits.settle },
         recordLocalChanges,
+        hostPreparedWorktree: !!recordLocalChanges,
         recordLocalExecution: (evidence) =>
           ["reserved", "admitted"].includes(evidence.outcome)
             ? admission(evidence)

@@ -13,6 +13,7 @@ import {
 } from "./CopilotModelRouting.js";
 import type { SandboxProvider } from "./SandboxProvider.js";
 import { run, type RunResult } from "./run.js";
+import { isManagedWorktreePath } from "./WorktreeManager.js";
 import { Output, StructuredOutputError } from "./Output.js";
 import { createCopilotUsageCollector } from "./OrchestrationCopilotUsage.js";
 import type { IssueUsage } from "./OrchestrationIssueLimits.js";
@@ -87,6 +88,8 @@ export function createSandcastleOrchestrationWorker(options: {
   observeUsage?: (usage: IssueUsage) => Promise<void>;
   requireUsage?: boolean;
   recordLocalChanges?: typeof recordScopedLocalChanges;
+  /** Skip the retained-worktree gate only when the host itself fenced and prepared the worktree. */
+  hostPreparedWorktree?: boolean;
   model?: string;
   attestExecution?: (
     request: OrchestrationWorkerRequest,
@@ -100,6 +103,10 @@ export function createSandcastleOrchestrationWorker(options: {
   ): Promise<OrchestrationWorkerReceipt> => {
     if (request.stage === "verify")
       throw new Error("verification belongs to the host");
+    const refusal = options.hostPreparedWorktree
+      ? undefined
+      : await inspectOrchestrationWorktree(request, signal);
+    if (refusal) return { kind: "unknown", reason: refusal };
     const collector = options.observeUsage
       ? createCopilotUsageCollector(request, options.model ?? "")
       : undefined;
@@ -267,6 +274,8 @@ export function createDevsquadOrchestrationWorker(options: {
   };
   /** Trusted host hook for committing an already fenced target merge; never supplied by a worker. */
   recordLocalChanges?: typeof recordScopedLocalChanges;
+  /** Host already fenced and intentionally prepared the managed worktree (target merge in progress). */
+  hostPreparedWorktree?: boolean;
 }) {
   const executionControls = options.executionControls
     ? copilotExecutionControlsSchema.parse(options.executionControls)
@@ -451,6 +460,7 @@ export function createDevsquadOrchestrationWorker(options: {
             sandbox: options.sandbox,
             invoke: options.invoke,
             recordLocalChanges: options.recordLocalChanges,
+            hostPreparedWorktree: options.hostPreparedWorktree,
           })(captured, signal);
           if (
             signal.aborted ||
@@ -525,6 +535,110 @@ const git = (
       },
     );
   });
+
+/**
+ * Before any worker launch, a managed worktree that `run()` would reuse must be
+ * the exact clean checkout of the host-resolved revision. Returns a refusal reason.
+ */
+export async function inspectOrchestrationWorktree(
+  request: OrchestrationWorkerRequest,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  const root = request.project.repositoryRoot;
+  const longPaths =
+    process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
+  const branchRef = `refs/heads/${request.task.branch}`;
+  const managedRoot = path.join(root, ".sandcastle", "worktrees");
+  const normalize = (value: string) => {
+    const slashed = value.replace(/\\/g, "/");
+    return process.platform === "win32" ? slashed.toLowerCase() : slashed;
+  };
+  const identity = async (value: string) => {
+    try {
+      return normalize(await realpath(value));
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT")
+        return undefined;
+      throw error;
+    }
+  };
+  const entries: { path: string; branch?: string }[] = [];
+  for (const line of (
+    await git(root, [...longPaths, "worktree", "list", "--porcelain"], signal)
+  ).split("\n")) {
+    if (line.startsWith("worktree ")) entries.push({ path: line.slice(9) });
+    else if (line.startsWith("branch ") && entries.length)
+      entries.at(-1)!.branch = line.slice(7).trim();
+  }
+  const managed = await identity(managedRoot);
+  if (!managed) return undefined;
+  const expected = await identity(
+    path.join(managedRoot, request.task.branch.replaceAll("/", "-")),
+  );
+  const prefixes = [normalize(path.resolve(managedRoot)), managed].map(
+    (value) => `${value.replace(/\/+$/, "")}/`,
+  );
+  const candidates: string[] = [];
+  for (const entry of entries.slice(1)) {
+    const lexical = normalize(path.resolve(entry.path));
+    if (
+      entry.branch !== branchRef &&
+      !prefixes.some((prefix) => lexical.startsWith(prefix))
+    )
+      continue;
+    const id = await identity(entry.path);
+    if (
+      id &&
+      (entry.branch === branchRef || id === expected) &&
+      isManagedWorktreePath(id, managed)
+    )
+      candidates.push(entry.path);
+  }
+  if (!candidates.length) return undefined;
+  const reason = (detail: string) =>
+    `Retained worktree is not an exact clean checkout of the recorded revision (${detail}); worker not launched`;
+  if (candidates.length > 1) return reason("ambiguous managed worktrees");
+  const worktree = candidates[0]!;
+  const common = async (directory: string) =>
+    identity(
+      (
+        await git(
+          directory,
+          [
+            ...longPaths,
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+          ],
+          signal,
+        )
+      ).trim(),
+    );
+  if ((await common(worktree)) !== (await common(root)))
+    return reason("different repository");
+  const head = await git(
+    worktree,
+    [...longPaths, "symbolic-ref", "--quiet", "HEAD"],
+    signal,
+  ).catch(() => "");
+  if (head.trim() !== branchRef) return reason("HEAD is not the task branch");
+  if (
+    request.revision &&
+    (
+      await git(worktree, [...longPaths, "rev-parse", "HEAD"], signal)
+    ).trim() !== request.revision
+  )
+    return reason("HEAD differs from the recorded revision");
+  if (
+    await git(
+      worktree,
+      [...longPaths, "status", "--porcelain=v1", "--untracked-files=all", "-z"],
+      signal,
+    )
+  )
+    return reason("uncommitted or untracked changes");
+  return undefined;
+}
 
 /** File-only workers cannot run Git. Commit only inspected edits on the exact owned branch. */
 export async function recordScopedLocalChanges(
