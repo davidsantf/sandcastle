@@ -123,6 +123,7 @@ export interface CoworkOrchestrationFactoryOptions {
       request: OrchestrationWorkerRequest,
       intent: string,
       signal: AbortSignal,
+      /** `branch-push` must fence only a create-only push of the exact revision, so a resumed attempt may repeat it. */
       beforeEffect?: (effect?: "branch-push" | "pr-create") => Promise<void>,
     ): Promise<
       | { state: "completed"; receipt: CoworkChangeRequestReceipt }
@@ -255,9 +256,15 @@ export function createOrchestrationChangeRequestRegistrar(
           signal,
           async (effect) => {
             signal.throwIfAborted();
-            // A resumed push hold may only continue to an exactly fenced PR creation.
-            if (branchPushResume && effect !== "pr-create")
-              throw new Error("Interrupted branch push cannot be replayed");
+            // Resume only through named fences; a named branch push is create-only at the exact revision.
+            if (
+              branchPushResume &&
+              effect !== "pr-create" &&
+              effect !== "branch-push"
+            )
+              throw new Error(
+                "Interrupted publication effect cannot be replayed",
+              );
             const recoverable = !!publisher.reconcile;
             const prCreate = effect === "pr-create" && recoverable;
             const branchPush = effect === "branch-push" && recoverable;

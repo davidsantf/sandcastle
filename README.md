@@ -188,8 +188,9 @@ requires exact current authority and preserved review digests; it does not
 replay implementation, reclassify local review as backend attestation, or finish
 the task. On GitHub, rerunning the same command can recover an exact existing PR
 from an interrupted create attempt without pushing or creating again. It can also
-continue after an interrupted branch push only if the remote branch is already
-at the approved revision and no PR exists; it never pushes again. See the
+continue after an interrupted branch push when no PR exists. It repeats only a
+create-only push of the approved revision, so a push left over from the crash
+cannot cause a second ref change, and it then creates the PR once. See the
 [workspace guide](docs/agents/orchestration-workspace.md).
 
 An exact-PR `runtime.changeRequests[].followup` opt-in makes the installed worker
