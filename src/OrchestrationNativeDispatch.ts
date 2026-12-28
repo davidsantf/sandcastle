@@ -2,6 +2,7 @@ import path from "node:path";
 import { realpathSync } from "node:fs";
 import { z } from "zod";
 import type { run } from "./run.js";
+import { copilotModelObservationSchema } from "./OrchestrationCopilotUsage.js";
 import type { LocalOrchestrationTickContext } from "./LocalOrchestrationService.js";
 import type {
   WorkspaceConfiguration,
@@ -81,6 +82,11 @@ export type WorkspaceNativeTickContext =
     journalPath?: string;
   };
 const indexKey = (id: string) => `native-dispatch-index/${digest(id)}`;
+const modelObservationKey = (
+  namespace: string,
+  invocation: string,
+  requestDigest: string,
+) => `native-local-model/${digest([namespace, invocation, requestDigest])}`;
 const retainedSchema = z.strictObject({
   schemaVersion: z.literal(1),
   proposal: z.unknown(),
@@ -395,6 +401,20 @@ export function createWorkspaceNativeDispatcher(options: {
     };
     const execute = createDevsquadOrchestrationWorker({
       ...setup,
+      recordModelObservation: (request, model) => {
+        const key = modelObservationKey(
+          configuration.id,
+          request.invocation,
+          digest(request),
+        );
+        if (
+          !store.compareAndSwap(key, 0, model, {
+            kind: "native-local-launch-model",
+            at: new Date().toISOString(),
+          })
+        )
+          throw new Error("Launch model record was not admitted");
+      },
       authorizeCapability: async (request, capability, abort) => {
         await assertCurrent();
         return setup.authorizeCapability(request, capability, abort);
@@ -945,6 +965,45 @@ export function createWorkspaceNativeDispatcher(options: {
             timeoutMs: configuration.focus.budgets.maxRuntimeMs,
             signal: abort,
             execute,
+            readModelObservation: ({
+              invocation,
+              intent,
+              requestDigest,
+              stage,
+            }) => {
+              const launch = z
+                .object({
+                  trust: z.literal("trusted-local"),
+                  backendAttested: z.literal(false),
+                  invocation: z.literal(invocation),
+                  intent: z.literal(intent),
+                  requestDigest: z.literal(requestDigest),
+                  stage: z.literal(stage),
+                  outcome:
+                    stage === "review"
+                      ? z.enum(["completed", "failed", "unknown"])
+                      : z.literal("completed"),
+                  projectId: z.literal(project.id),
+                  taskId: z.literal(task.id),
+                  configurationRevision: z.literal(configuration.revision),
+                })
+                .safeParse(
+                  store.read(
+                    `local-execution/${digest([configuration.id, invocation])}`,
+                  ).value,
+                );
+              if (!launch.success) return undefined;
+              const observation = copilotModelObservationSchema.safeParse(
+                store.read(
+                  modelObservationKey(
+                    configuration.id,
+                    invocation,
+                    requestDigest,
+                  ),
+                ).value,
+              );
+              return observation.success ? observation.data : undefined;
+            },
             // Pure Git/receipt checks reuse this pass's fenced observation.
             // Every worker admission, host validation and publication still refreshes remotely.
             assertCurrent: assertObservedCurrent,

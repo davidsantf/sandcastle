@@ -15,7 +15,10 @@ import type { SandboxProvider } from "./SandboxProvider.js";
 import { run, type RunResult } from "./run.js";
 import { isManagedWorktreePath } from "./WorktreeManager.js";
 import { Output, StructuredOutputError } from "./Output.js";
-import { createCopilotUsageCollector } from "./OrchestrationCopilotUsage.js";
+import {
+  createCopilotUsageCollector,
+  type CopilotModelObservation,
+} from "./OrchestrationCopilotUsage.js";
 import type { IssueUsage } from "./OrchestrationIssueLimits.js";
 import {
   parseWorkerReceipt,
@@ -86,6 +89,7 @@ export function createSandcastleOrchestrationWorker(options: {
   invoke?: typeof run;
   executionControls?: CopilotExecutionControls;
   observeUsage?: (usage: IssueUsage) => Promise<void>;
+  observeModel?: (observation: CopilotModelObservation) => void;
   requireUsage?: boolean;
   recordLocalChanges?: typeof recordScopedLocalChanges;
   /** Skip the retained-worktree gate only when the host itself fenced and prepared the worktree. */
@@ -107,8 +111,18 @@ export function createSandcastleOrchestrationWorker(options: {
       ? undefined
       : await inspectOrchestrationWorktree(request, signal);
     if (refusal) return { kind: "unknown", reason: refusal };
+    const prompt = buildMultiProjectWorkerPrompt(
+      request,
+      options.executionControls,
+    );
     const collector = options.observeUsage
-      ? createCopilotUsageCollector(request, options.model ?? "")
+      ? createCopilotUsageCollector(
+          request,
+          options.model ?? "",
+          options.observeModel
+            ? { prompt, observe: options.observeModel }
+            : undefined,
+        )
       : undefined;
     let result: RunResult & { output?: unknown };
     try {
@@ -121,10 +135,7 @@ export function createSandcastleOrchestrationWorker(options: {
           branch: request.task.branch,
           baseBranch: request.task.baseBranch,
         },
-        prompt: buildMultiProjectWorkerPrompt(
-          request,
-          options.executionControls,
-        ),
+        prompt,
         maxIterations: 1,
         idleTimeoutSeconds: 300,
         completionTimeoutSeconds: 30,
@@ -260,6 +271,10 @@ export function createDevsquadOrchestrationWorker(options: {
     signal: AbortSignal,
   ) => Promise<boolean>;
   executionTrust?: "independent-backend" | "trusted-local";
+  recordModelObservation?: (
+    request: OrchestrationWorkerRequest,
+    observation: CopilotModelObservation,
+  ) => void;
   recordLocalExecution?: (
     evidence: OrchestrationLocalExecutionEvidence,
   ) => Promise<void>;
@@ -425,6 +440,7 @@ export function createDevsquadOrchestrationWorker(options: {
       await options.recordLocalExecution(structuredClone(evidence));
       let receipt: OrchestrationWorkerReceipt;
       let usage: IssueUsage | undefined;
+      let modelObservation: CopilotModelObservation | undefined;
       try {
         if (
           signal.aborted ||
@@ -453,6 +469,14 @@ export function createDevsquadOrchestrationWorker(options: {
             executionControls: launchControls,
             model: capability.model.id,
             requireUsage: !!options.issueBudget,
+            ...(options.recordModelObservation &&
+            ["implement", "fix", "review"].includes(captured.stage)
+              ? {
+                  observeModel: (observation: CopilotModelObservation) => {
+                    modelObservation = observation;
+                  },
+                }
+              : {}),
             observeUsage: async (observed: IssueUsage) => {
               usage = observed;
               options.issueBudget?.settle(captured, observed);
@@ -496,6 +520,15 @@ export function createDevsquadOrchestrationWorker(options: {
           kind: "unknown",
           reason: "Trusted-local result evidence is unacknowledged",
         };
+      }
+      if (modelObservation) {
+        try {
+          options.recordModelObservation?.(captured, modelObservation);
+        } catch {
+          process.emitWarning(
+            "Optional native launch model evidence could not be recorded",
+          );
+        }
       }
       return receipt;
     }

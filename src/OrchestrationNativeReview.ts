@@ -10,6 +10,10 @@ import {
 import type { WorkspaceStore } from "./OrchestrationWorkspaceContract.js";
 import { buildInitialReviewEvidence } from "./OrchestrationReviewEvidence.js";
 import {
+  copilotModelObservationSchema,
+  type CopilotModelObservation,
+} from "./OrchestrationCopilotUsage.js";
+import {
   classifyPostPrReview,
   initialReviewInstructions,
   postPrReviewContractSchema,
@@ -72,6 +76,12 @@ export interface NativeReviewLoopOptions {
     signal: AbortSignal,
   ) => Promise<NativeReviewValidation | null>;
   assertCurrent: () => Promise<void>;
+  readModelObservation?: (invocation: {
+    invocation: string;
+    intent: string;
+    requestDigest: string;
+    stage: "implement" | "fix" | "review";
+  }) => CopilotModelObservation | undefined;
   onStage?: (event: NativeReviewStage) => Promise<void>;
 }
 
@@ -237,6 +247,37 @@ export function readNativeReviewRecord(
 
 export const nativeReviewKey = (namespace: string, runKey: string): string =>
   `native-local-review/${digest([namespace, runKey])}`;
+
+const modelDiversitySchema = z.strictObject({
+  implementerInvocation: z.string().optional(),
+  implementer: copilotModelObservationSchema.optional(),
+  reviewer: copilotModelObservationSchema.optional(),
+  relationship: z.enum(["same-family", "different-family", "unknown"]),
+});
+
+type ReviewModelBinding = Pick<
+  NativeReviewRecord["history"][number],
+  "bindingDigest" | "invocation" | "requestDigest" | "revision"
+>;
+type ReviewModelDiversity = z.infer<typeof modelDiversitySchema>;
+
+const nativeReviewModelKey = ({
+  bindingDigest,
+  invocation,
+  requestDigest,
+  revision,
+}: ReviewModelBinding) =>
+  `native-local-review-model/${digest([bindingDigest, invocation, requestDigest, revision])}`;
+
+export function readNativeReviewModelDiversity(
+  store: Pick<WorkspaceStore, "read">,
+  entry: ReviewModelBinding,
+): ReviewModelDiversity {
+  const parsed = modelDiversitySchema.safeParse(
+    store.read(nativeReviewModelKey(entry)).value,
+  );
+  return parsed.success ? parsed.data : { relationship: "unknown" };
+}
 
 /**
  * Host-only trusted-local review, not independent-backend attestation or acceptance.
@@ -532,6 +573,23 @@ export async function runNativeReviewLoop(
         reviewContract,
       });
     }
+    const last = record.history.at(-1);
+    const producer =
+      stage !== "review"
+        ? undefined
+        : last?.stage === "fix" &&
+            last.attempt === record.attempts &&
+            last.state === "completed" &&
+            last.bindingDigest === bindingDigest &&
+            last.resultingRevision === record.revision
+          ? { ...last, stage: "fix" as const }
+          : record.attempts === 1 && record.initialRevision === record.revision
+            ? {
+                ...original,
+                stage: "implement" as const,
+                requestDigest: digest(original),
+              }
+            : undefined;
     const entry: NativeReviewRecord["history"][number] = {
       stage,
       attempt: record.attempts,
@@ -574,6 +632,45 @@ export async function runNativeReviewLoop(
     if (assessment) entry.reviewVerdict = assessment.verdict;
     // Retain the completed receipt before comments or any next invocation.
     write();
+    if (stage === "review" && options.readModelObservation) {
+      try {
+        const implementer = producer && options.readModelObservation(producer);
+        const reviewer = options.readModelObservation({ ...entry, stage });
+        const relationship =
+          actual === entry.revision &&
+          implementer &&
+          reviewer &&
+          implementer.sessionId !== reviewer.sessionId &&
+          implementer.family !== "unknown" &&
+          reviewer.family !== "unknown"
+            ? implementer.family === reviewer.family
+              ? "same-family"
+              : "different-family"
+            : "unknown";
+        const evidence = modelDiversitySchema.parse({
+          ...(producer ? { implementerInvocation: producer.invocation } : {}),
+          ...(implementer ? { implementer } : {}),
+          ...(reviewer ? { reviewer } : {}),
+          relationship,
+        });
+        if (
+          !options.store.compareAndSwap(
+            nativeReviewModelKey(entry),
+            0,
+            evidence,
+            {
+              kind: "native-local-review-model",
+              at: new Date().toISOString(),
+            },
+          )
+        )
+          throw new Error("Review model record was not admitted");
+      } catch {
+        process.emitWarning(
+          "Optional native review model evidence could not be recorded",
+        );
+      }
+    }
     if (stage !== "fix" && actual !== record.revision)
       throw new Error(
         "Native review commit changed; editing reviewer rejected",

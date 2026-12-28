@@ -3302,6 +3302,98 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     );
     expect(vi.mocked(run)).toHaveBeenCalledTimes(4);
   });
+  it("records exact native model evidence through repair without accepting a stale same-branch transcript", async () => {
+    const f = await publicationFixture("github", undefined, true);
+    const execute = vi.mocked(run).getMockImplementation()!;
+    const home = path.join(f.repositoryRoot, "model-evidence-home");
+    vi.spyOn(os, "homedir").mockReturnValue(home);
+    let firstReviewPrompt: string | undefined;
+    const setup = vi.spyOn(nativeUsage, "createCopilotUsageCollector");
+    vi.mocked(run).mockImplementation(async (options) => {
+      const prompt = String(options.prompt);
+      const request: OrchestrationWorkerRequest = JSON.parse(
+        prompt
+          .split("Host request (JSON data):\n")[1]!
+          .split("\n\nReturn exactly")[0]!,
+      );
+      const launch = setup.mock.calls.at(-1)!;
+      expect(launch[0]).toEqual(request);
+      const sessionId = randomUUID();
+      const cwd = path.join(
+        f.repositoryRoot,
+        ".sandcastle",
+        "worktrees",
+        request.task.branch.replaceAll("/", "-"),
+      );
+      const dir = path.join(home, ".copilot", "session-state", sessionId);
+      const model = request.stage === "fix" ? "gpt-6-luna" : "claude-opus-5.5";
+      const retainedPrompt =
+        request.stage === "review" ? (firstReviewPrompt ?? prompt) : prompt;
+      if (request.stage === "review") firstReviewPrompt ??= prompt;
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, "events.jsonl"),
+        [
+          {
+            type: "session.start",
+            data: {
+              sessionId,
+              selectedModel: launch[1],
+              context: { cwd, gitRoot: cwd, branch: request.task.branch },
+            },
+          },
+          { type: "user.message", data: { content: retainedPrompt } },
+          {
+            type: "assistant.message",
+            data: { apiCallId: "fixture-call", model },
+          },
+          {
+            type: "session.usage_record",
+            data: {
+              usage: {
+                apiCallId: "fixture-call",
+                model,
+                interactionType: "conversation-agent",
+              },
+            },
+          },
+          {
+            type: "session.shutdown",
+            data: {
+              currentModel: model,
+              modelMetrics: { [model]: { requests: { count: 1 } } },
+            },
+          },
+        ]
+          .map((event) => JSON.stringify(event))
+          .join("\n"),
+      );
+      const result = await execute(options);
+      return { ...result, iterations: [{ sessionId }] };
+    });
+    await f.pass(f.configuration, f.lifecycleHost);
+    const review = nativeReview.readNativeReviewRecord(
+      f.store,
+      nativeReview.nativeReviewKey(f.configuration.id, "assigned/api/1"),
+    )!;
+    expect(review).toMatchObject({ state: "clean", attempts: 2 });
+    const [first, fix, second] = review.history;
+    expect(
+      nativeReview.readNativeReviewModelDiversity(f.store, first!),
+    ).toMatchObject({
+      relationship: "same-family",
+      implementer: { models: ["claude-opus-5.5"] },
+      reviewer: { models: ["claude-opus-5.5"] },
+    });
+    expect(
+      nativeReview.readNativeReviewModelDiversity(f.store, second!),
+    ).toMatchObject({
+      implementerInvocation: fix!.invocation,
+      implementer: { models: ["gpt-6-luna"] },
+      reviewer: { family: "unknown", models: [] },
+      relationship: "unknown",
+    });
+  });
   it("uses the built-in publisher from the stock workspace tick without a custom publisher hook", async () => {
     const f = await publicationFixture("github");
     const selected = vi
