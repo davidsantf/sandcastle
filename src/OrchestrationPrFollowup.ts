@@ -364,6 +364,24 @@ export async function runWorkspacePrFollowup(
       }
       journal.renew(lease!, leaseMs);
     };
+    const assertIssueOpen = async (checkSignal: AbortSignal) => {
+      const issue = z
+        .object({
+          state: z.literal("open"),
+          labels: z.array(z.object({ name: z.string() })),
+        })
+        .parse(
+          await api(
+            `${endpoint}/issues/${proposal.source.id}`,
+            "GET",
+            undefined,
+            checkSignal,
+            authentication,
+          ),
+        );
+      if (humanStop(issue.labels.map((label) => label.name)))
+        throw new Error("Issue requires human intervention");
+    };
     const currentPr = async () => {
       assertGuards();
       const pr = z
@@ -392,22 +410,7 @@ export async function runWorkspacePrFollowup(
             authentication,
           ),
         );
-      const issue = z
-        .object({
-          state: z.literal("open"),
-          labels: z.array(z.object({ name: z.string() })),
-        })
-        .parse(
-          await api(
-            `${endpoint}/issues/${proposal.source.id}`,
-            "GET",
-            undefined,
-            signal,
-            authentication,
-          ),
-        );
-      if (humanStop(issue.labels.map((label) => label.name)))
-        throw new Error("Issue requires human intervention");
+      await assertIssueOpen(signal);
       assertGuards();
       if (expectedDraft !== undefined && pr.draft !== expectedDraft)
         throw new Error(
@@ -1390,7 +1393,10 @@ export async function runWorkspacePrFollowup(
           authentication,
           signal,
           github: api,
-          beforeComment: assertGuards,
+          beforeComment: async (riskSignal) => {
+            await assertIssueOpen(riskSignal);
+            assertGuards();
+          },
         });
       return {
         key,
@@ -1615,7 +1621,7 @@ export async function runWorkspacePrFollowup(
     const after = await currentPr();
     if (after.head.sha !== revision)
       throw new Error("Follow-up push outcome unknown; do not replay");
-    return settlePush(checkedRecord);
+    return await settlePush(checkedRecord);
   } finally {
     if (lease) journal.release(lease);
     journal.close();

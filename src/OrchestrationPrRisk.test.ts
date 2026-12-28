@@ -198,6 +198,20 @@ describe("host-owned PR risk rules", () => {
     });
   });
 
+  it("rejects a grafted Git history rather than using its merge base", async () => {
+    const f = repository();
+    f.write("README.md", "New documentation\n");
+    const head = f.commit();
+    f.write(".git/info/grafts", `${head}\n`);
+    await expect(
+      readGitPrRisk(f.root, f.base, head, signal()),
+    ).resolves.toMatchObject({
+      tier: "high",
+      mergeBase: null,
+      reason: "Local Git ancestry could override the trusted merge base",
+    });
+  });
+
   it("supplies a Cowork callback with independent author identity and explicit tier mapping", async () => {
     const f = repository();
     f.write("README.md", "New documentation\n");

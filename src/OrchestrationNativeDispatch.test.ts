@@ -1197,6 +1197,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "worker-conflict",
     "worker-ready",
     "worker-late-risk",
+    "worker-external-head",
     "worker-preparation",
     "worker-preparation-admitted",
     "worker-pause",
@@ -1342,6 +1343,23 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           plan: "Fixture conflict-only native handoff. Preserve original work and merge target; no PR merge.",
         };
         let currentHead = head;
+        const externalHead =
+          mode === "worker-external-head"
+            ? git(
+                f.repositoryRoot,
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit-tree",
+                `${head}^{tree}`,
+                "-p",
+                head,
+                "-m",
+                "fixture external push",
+              )
+            : head;
+        let riskIdentityReads = 0;
         const riskComments: string[] = [];
         const github = vi.fn(
           async (endpoint: string, method?: string, body?: unknown) => {
@@ -1360,7 +1378,9 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             if (mode === "worker-late-risk") {
               if (endpoint.startsWith("repos/fixture/api/issues/91/comments?"))
                 return [];
-              if (endpoint === "graphql" && method === "POST")
+              if (endpoint === "graphql" && method === "POST") {
+                if (++riskIdentityReads === 1)
+                  throw new Error("Injected risk comment identity timeout");
                 return {
                   data: {
                     nodes: [
@@ -1376,6 +1396,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                     ],
                   },
                 };
+              }
             }
             return endpoint.endsWith("/pulls/91")
               ? {
@@ -1567,11 +1588,39 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             });
           }
           const observedHeads: string[] = [];
+          const pendingAcknowledgment = {
+            snapshotToken: "prior-fixture-token",
+            completedThreadIds: ["PRRT_previous"],
+            deferredThreadIds: [],
+            ownReplies: [],
+          };
+          const cursorKey = prWorkerKey(config.id, lifecycle.proposalId);
+          if (mode === "worker-late-risk")
+            expect(
+              f.store.compareAndSwap(
+                cursorKey,
+                0,
+                {
+                  configurationDigest: digest(config),
+                  proposalId: lifecycle.proposalId,
+                  pullRequest: 91,
+                  state: "interrupted",
+                  pendingAcknowledgment,
+                  failures: [],
+                },
+                {
+                  kind: "fixture-unconfirmed-ack",
+                  at: new Date().toISOString(),
+                },
+              ),
+            ).toBe(true);
           let pushes = 0;
           const tick = createWorkspaceNativeTick({
             githubWorkflowTransport: github,
             invoke: run,
             prObserver: async (request) => {
+              if (mode === "worker-late-risk")
+                expect(request.acknowledgment).toEqual(pendingAcknowledgment);
               expect(request.ignoredThreadIds).toEqual(
                 mode === "worker-late-risk" && observations === 0
                   ? []
@@ -1580,6 +1629,19 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
               request.spawned(process.pid);
               observedHeads.push(currentHead);
               observations++;
+              if (mode === "worker-external-head" && observations === 1) {
+                currentHead = externalHead;
+                return {
+                  schemaVersion: 1,
+                  outcome: "handed_off",
+                  feedback: {
+                    snapshotToken: "stale-head-fixture",
+                    changedThreadIds: ["PRRT_genuine"],
+                  },
+                  nativeText:
+                    "Injected stale handoff from the native observer.",
+                };
+              }
               return {
                 schemaVersion: 1,
                 outcome: observations === 1 ? "handed_off" : "waiting",
@@ -1589,7 +1651,12 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                         snapshotToken: "risk-only-fixture",
                         changedThreadIds: ["IC_1"],
                       }
-                    : { snapshotToken: null },
+                    : mode === "worker-late-risk"
+                      ? {
+                          acknowledgedSnapshotToken:
+                            pendingAcknowledgment.snapshotToken,
+                        }
+                      : { snapshotToken: null },
                 nativeText:
                   "Injected native handoff, not live inference or remote writes.",
               };
@@ -1605,20 +1672,47 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             },
           });
           let outcome: Awaited<ReturnType<typeof tick>> | undefined;
-          if (mode === "worker-late-risk") {
+          if (mode === "worker-late-risk" || mode === "worker-external-head") {
             const calls = vi.mocked(run).mock.calls.length;
-            await runLocalOrchestrationPass({
-              configuration: config,
-              store: f.store,
-              tick: async (context) => {
-                outcome = await tick({ ...context, journalPath: f.filename });
-              },
-            });
+            const pass = () =>
+              runLocalOrchestrationPass({
+                configuration: config,
+                store: f.store,
+                tick: async (context) => {
+                  outcome = await tick({ ...context, journalPath: f.filename });
+                },
+              });
+            await pass();
+            if (mode === "worker-late-risk") {
+              expect(outcome).toMatchObject({
+                postPublication: {
+                  state: "waiting",
+                  diagnostic: expect.stringContaining(
+                    "exact native handoff retained",
+                  ),
+                },
+              });
+              expect(f.store.read(cursorKey).value).toMatchObject({
+                state: "handoff",
+                handoff: { feedback: { snapshotToken: "risk-only-fixture" } },
+                pendingAcknowledgment,
+              });
+              expect(observedHeads).toEqual([head]);
+              await pass();
+              expect(riskIdentityReads).toBe(2);
+              expect(riskComments).toHaveLength(1);
+              expect(f.store.read(cursorKey).value).not.toHaveProperty(
+                "pendingAcknowledgment",
+              );
+            } else {
+              expect(riskComments).toHaveLength(2);
+              expect(riskComments[1]).toContain(`Head: \`${externalHead}\``);
+              expect(riskComments[1]).toContain("risk: low");
+            }
             expect(outcome).toMatchObject({
               postPublication: { state: "waiting" },
             });
-            expect(observedHeads).toEqual([head, head]);
-            expect(riskComments).toHaveLength(1);
+            expect(observedHeads).toEqual([head, currentHead]);
             expect(pushes).toBe(0);
             expect(vi.mocked(run).mock.calls).toHaveLength(calls);
             expect(
@@ -1831,7 +1925,6 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           expect(
             issueLimitsRecordSchema.parse(f.store.read(limitsKey).value).cycles,
           ).toHaveLength(cycles);
-          const cursorKey = prWorkerKey(config.id, lifecycle.proposalId);
           const cursor = f.store.read(cursorKey);
           f.store.compareAndSwap(
             cursorKey,
@@ -2697,13 +2790,23 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           );
           const beforePush = f.store.read(begun.key);
           expect(beforePush.value).toMatchObject({ state: "reviewed" });
-          // Simulate an already-read-back push; no remote transport is used by this fixture.
-          f.store.compareAndSwap(
-            begun.key,
-            beforePush.version,
-            { ...beforePush.value!, state: "pushed" },
-            { kind: "fixture-push-readback", at: new Date().toISOString() },
-          );
+          checkFeedback.mockResolvedValue({ conflictingThreadIds: [] });
+          const noNetworkPush = vi.fn();
+          await expect(
+            runWorkspacePrFollowup(
+              f.filename,
+              {
+                action: "push",
+                proposalId: command.proposalId,
+                operationId: command.operationId,
+                revision: head,
+              },
+              { github, checkFeedback, push: noNetworkPush },
+            ),
+          ).resolves.toMatchObject({ state: "pushed", revision: head });
+          expect(noNetworkPush).not.toHaveBeenCalled();
+          expect(riskComments).toHaveLength(1);
+          expect(riskComments[0]).toContain(`Head: \`${head}\``);
           const acknowledgment = {
             snapshotToken: "fixture-snapshot",
             completedThreadIds: ["PRRT_original"],

@@ -185,9 +185,27 @@ export async function readGitPrRisk(
       )
     )
       return unknown("Local Git configuration could override the trusted diff");
-    const attributes = (await git("rev-parse", "--git-path", "info/attributes"))
+    const [shallow, attributes, grafts] = (
+      await git(
+        "rev-parse",
+        "--is-shallow-repository",
+        "--git-path",
+        "info/attributes",
+        "--git-path",
+        "info/grafts",
+      )
+    )
       .toString("utf8")
-      .replace(/\r?\n$/, "");
+      .replace(/\r?\n$/, "")
+      .split(/\r?\n/);
+    if (
+      shallow !== "false" ||
+      !grafts ||
+      existsSync(path.resolve(repositoryRoot, grafts))
+    )
+      return unknown(
+        "Local Git ancestry could override the trusted merge base",
+      );
     if (!attributes || existsSync(path.resolve(repositoryRoot, attributes)))
       return unknown("Local Git attributes could override the trusted base");
     const commits = (

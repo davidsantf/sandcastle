@@ -19,6 +19,7 @@ import {
 import { createGithubAccountEnvironment } from "./OrchestrationGithubAccount.js";
 import {
   capturedNativeThreadIds,
+  structuredNativeThreadIds,
   readNativePrThreadPlan,
   settleNativePrFeedback,
 } from "./OrchestrationPrFeedbackEffects.js";
@@ -336,6 +337,17 @@ export async function runWorkspacePrWorker(
       throw new Error("Worker PR cursor ownership changed");
     version++;
   };
+  const restartObservation = () => {
+    const {
+      operationId: _discarded,
+      handoff: _snapshot,
+      repairLocalHead: _repairHead,
+      repairReason: _repairReason,
+      ...cursor
+    } = watch;
+    watch = { ...cursor, state: "interrupted" };
+    write();
+  };
   const current = async () =>
     z
       .object({
@@ -401,10 +413,27 @@ export async function runWorkspacePrWorker(
           prFollowupKey(config.id, proposalId, watch.operationId),
         );
         if (existing.value === null) {
-          const own = await findCapturedNativeRiskThreads(
-            riskPr,
-            capturedNativeThreadIds(watch.handoff),
-          );
+          const fresh = await current();
+          if (controlChanged()) continue;
+          if (fresh.head.sha !== watch.observedHead) {
+            restartObservation();
+            continue;
+          }
+          let own: string[];
+          try {
+            own = await findCapturedNativeRiskThreads(
+              riskPr,
+              structuredNativeThreadIds(watch.handoff),
+            );
+          } catch {
+            if (controlChanged()) continue;
+            return {
+              state: "waiting" as const,
+              diagnostic:
+                "Risk comment identity could not be confirmed; exact native handoff retained for the next pass",
+            };
+          }
+          if (controlChanged()) continue;
           if (own.length) {
             if (own.some((id) => lateRiskThreads.has(id)))
               throw new Error(
@@ -412,18 +441,9 @@ export async function runWorkspacePrWorker(
               );
             own.forEach((id) => lateRiskThreads.add(id));
             // Obtain a fresh native snapshot for the remaining threads, not a locally edited token.
-            const {
-              operationId: _discarded,
-              handoff: _snapshot,
-              ...cursor
-            } = watch;
-            watch = { ...cursor, state: "interrupted" };
-            write();
+            restartObservation();
             continue;
           }
-          const fresh = await current();
-          if (fresh.head.sha !== watch.observedHead)
-            throw new Error("Source changed since native handoff");
           try {
             await command({
               action: "begin",
