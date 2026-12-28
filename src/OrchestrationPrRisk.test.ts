@@ -408,6 +408,12 @@ describe("native GitHub risk evidence", () => {
       expect(
         github.mock.calls.filter(([, method]) => method === "POST"),
       ).toHaveLength(2);
+      await expect(
+        findCapturedNativeRiskThreads(
+          { ...f.options, github },
+          ["IC_1", "PRRT_reviewer"],
+        ),
+      ).resolves.toEqual(["IC_1"]);
     } finally {
       f.store.close();
     }

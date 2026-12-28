@@ -30,6 +30,7 @@ import { MultiProjectJournal } from "./MultiProjectJournal.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
 import {
   findCapturedNativeRiskThreads,
+  hasRecordedNativeRiskHead,
   recordNativePrRisk,
   recordedNativeRiskThreads,
 } from "./OrchestrationPrRiskEvidence.js";
@@ -433,10 +434,23 @@ export async function runWorkspacePrWorker(
           throw new Error("Issue requires human intervention");
       },
     });
-  const reportWithoutStarvingObservation = async (head: string) => {
+  const reportWithoutStarvingObservation = async (
+    head: string,
+    target: string,
+  ) => {
     watch = { ...watch, deferRiskUntilObservation: true };
     write();
-    return reportRisk(head);
+    const threads = await reportRisk(head);
+    if (
+      !context.signal.aborted &&
+      !controlChanged() &&
+      hasRecordedNativeRiskHead(riskPr, head, target, true)
+    ) {
+      const { deferRiskUntilObservation: _, ...cursor } = watch;
+      watch = cursor;
+      write();
+    }
+    return threads;
   };
   try {
     for (;;) {
@@ -447,8 +461,18 @@ export async function runWorkspacePrWorker(
             "Service control changed; admitted phase settled, no new work admitted",
         };
       signal.throwIfAborted();
-      if (watch.state === "blocked")
+      if (watch.state === "blocked") {
+        if (
+          watch.observedHead &&
+          !hasRecordedNativeRiskHead(
+            riskPr,
+            watch.observedHead,
+            watch.observedTarget,
+          )
+        )
+          await reportRisk(watch.observedHead);
         return { state: watch.state, diagnostic: watch.diagnostic };
+      }
       if (
         watch.state === "handoff" &&
         watch.handoff?.outcome === "handed_off"
@@ -654,7 +678,7 @@ export async function runWorkspacePrWorker(
       const ignoredThreadIds =
         acknowledgmentOnly || watch.deferRiskUntilObservation
           ? recordedNativeRiskThreads(riskPr)
-          : await reportWithoutStarvingObservation(pr.head.sha);
+          : await reportWithoutStarvingObservation(pr.head.sha, pr.base.sha);
       if (controlChanged())
         return {
           state: "paused" as const,
@@ -753,7 +777,7 @@ export async function runWorkspacePrWorker(
         !watch.pendingAcknowledgment &&
         !watch.deferRiskUntilObservation
       ) {
-        await reportWithoutStarvingObservation(pr.head.sha);
+        await reportWithoutStarvingObservation(pr.head.sha, pr.base.sha);
         if (context.signal.aborted && !controlChanged())
           return {
             state: "interrupted" as const,

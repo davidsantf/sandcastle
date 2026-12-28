@@ -67,12 +67,22 @@ export function recordedNativeRiskThreads(options: RiskPr): string[] {
 export function hasRecordedNativeRiskHead(
   options: Pick<RiskPr, "store" | "namespace" | "repository" | "pullRequest">,
   head: string,
+  target?: string,
+  publishedOnly = false,
 ): boolean {
   const { store, namespace, repository, pullRequest } = options;
   const prior = record.safeParse(
     store.read(riskKey(namespace, repository, pullRequest)).value ?? [],
   );
-  return prior.success && prior.data.some((row) => row.head === head);
+  return (
+    prior.success &&
+    prior.data.some(
+      (row) =>
+        row.head === head &&
+        (target === undefined || row.target === target) &&
+        (!publishedOnly || row.state === "published"),
+    )
+  );
 }
 
 async function classifyRevision(
@@ -289,7 +299,7 @@ function published(
   };
 }
 
-/** Classify a captured comment only from its exact host reservation and provider identity. */
+/** Match only durable receipts or provider identities that verify a reservation. */
 export async function findCapturedNativeRiskThreads(
   options: RiskPr,
   captured: readonly string[],
@@ -304,6 +314,11 @@ export async function findCapturedNativeRiskThreads(
     options.pullRequest,
   );
   const prior = record.parse(options.store.read(key).value ?? []);
+  const publishedIds = new Set(
+    prior.flatMap((row) => (row.state === "published" ? [row.threadId] : [])),
+  );
+  const known = ids.filter((id) => publishedIds.has(id));
+  if (known.length) return known;
   const reserved = prior.filter((row) => row.state === "reserved");
   if (!reserved.length) return [];
   const signal = AbortSignal.any([options.signal, AbortSignal.timeout(10_000)]);

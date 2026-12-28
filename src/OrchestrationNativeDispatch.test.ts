@@ -1202,6 +1202,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "worker-conflict",
     "worker-ready",
     "worker-late-risk",
+    "worker-risk-ack-recovery",
     "worker-external-head",
     "worker-risk-head-race",
     "worker-risk-deadline",
@@ -1353,8 +1354,12 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         let currentHead = head;
         const headRace = mode === "worker-risk-head-race";
         const preflightDeadline = mode === "worker-risk-preflight-deadline";
+        const recoveredDuringAck = mode === "worker-risk-ack-recovery";
         const lostRiskReceipt =
-          mode === "worker-late-risk" || headRace || preflightDeadline;
+          mode === "worker-late-risk" ||
+          recoveredDuringAck ||
+          headRace ||
+          preflightDeadline;
         const externalHead =
           mode === "worker-external-head" || headRace
             ? git(
@@ -1375,6 +1380,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         let postPushReads = 0;
         let interruptRisk: (() => void) | undefined;
         const riskComments: string[] = [];
+        let riskVisible = false;
         const github = vi.fn(
           async (endpoint: string, method?: string, body?: unknown) => {
             if (endpoint.endsWith("/issues/91/comments") && method === "POST") {
@@ -1391,7 +1397,16 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             }
             if (lostRiskReceipt) {
               if (endpoint.startsWith("repos/fixture/api/issues/91/comments?"))
-                return [];
+                return riskVisible
+                  ? [
+                      {
+                        id: 1,
+                        node_id: "IC_1",
+                        body: riskComments[0],
+                        user: { login: "fixture-account" },
+                      },
+                    ]
+                  : [];
               if (endpoint === "graphql" && method === "POST") {
                 riskIdentityReads++;
                 if (headRace) currentHead = externalHead;
@@ -1645,7 +1660,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           let acknowledgments = 0;
           let optionalReadsBeforeAck = 0;
           const originalGithub = github.getMockImplementation()!;
-          if (mode === "worker-late-risk")
+          if (mode === "worker-late-risk" || recoveredDuringAck)
             github.mockImplementation(async (endpoint, method, body) => {
               if (
                 endpoint.startsWith("repos/fixture/api/issues/91/comments?") &&
@@ -1660,15 +1675,24 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             prObserver: async (request) => {
               if (request.acknowledgmentOnly) {
                 expect(request.acknowledgment).toEqual(pendingAcknowledgment);
-                expect(request.ignoredThreadIds).toEqual(["IC_1"]);
+                expect(request.ignoredThreadIds).toEqual(
+                  recoveredDuringAck ? [] : ["IC_1"],
+                );
                 acknowledgments++;
+                if (recoveredDuringAck) riskVisible = true;
                 return {
                   schemaVersion: 1,
-                  outcome: "acknowledged",
+                  outcome: recoveredDuringAck ? "handed_off" : "acknowledged",
                   feedback: {
                     acknowledgedSnapshotToken:
                       pendingAcknowledgment.snapshotToken,
                     pullRequestStatus: "active",
+                    ...(recoveredDuringAck
+                      ? {
+                          snapshotToken: "risk-recovered-with-ack",
+                          changedThreadIds: ["IC_1"],
+                        }
+                      : {}),
                   },
                   nativeText: "Injected native acknowledgment",
                 };
@@ -1680,9 +1704,14 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                     (id) =>
                       !lostRiskReceipt ||
                       id !== "IC_1" ||
-                      (mode === "worker-late-risk" && observations > 0),
+                      ((mode === "worker-late-risk" || recoveredDuringAck) &&
+                        observations > 0),
                   ),
               );
+              if (recoveredDuringAck && observations > 0)
+                expect(f.store.read(cursorKey).value).not.toHaveProperty(
+                  "deferRiskUntilObservation",
+                );
               request.spawned(process.pid);
               observedHeads.push(currentHead);
               observations++;
@@ -1771,7 +1800,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                 },
               });
             await pass();
-            if (mode === "worker-late-risk") {
+            if (mode === "worker-late-risk" || recoveredDuringAck) {
               expect(outcome).toMatchObject({
                 postPublication: {
                   state: "waiting",
@@ -1786,11 +1815,18 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
               });
               expect(observedHeads).toEqual([head]);
               const held = f.store.read(cursorKey);
+              const { operationId: _, handoff: _handoff, ...resumed } =
+                z.record(z.string(), z.unknown()).parse(held.value);
               expect(
                 f.store.compareAndSwap(
                   cursorKey,
                   held.version,
-                  { ...held.value!, pendingAcknowledgment },
+                  {
+                    ...(recoveredDuringAck
+                      ? { ...resumed, state: "interrupted" }
+                      : held.value!),
+                    pendingAcknowledgment,
+                  },
                   {
                     kind: "fixture-unconfirmed-ack",
                     at: new Date().toISOString(),
@@ -1798,7 +1834,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                 ),
               ).toBe(true);
               await pass();
-              expect(riskIdentityReads).toBe(2);
+              expect(riskIdentityReads).toBe(recoveredDuringAck ? 1 : 2);
               expect(riskComments).toHaveLength(1);
               expect(acknowledgments).toBe(1);
               expect(optionalReadsBeforeAck).toBe(0);
