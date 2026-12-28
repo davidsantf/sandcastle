@@ -66,6 +66,7 @@ const watchSchema = z.object({
   operationId: z.string().uuid().optional(),
   observedHead: z.string().optional(),
   observedTarget: z.string().optional(),
+  deferRiskUntilObservation: z.boolean().optional(),
   repairLocalHead: z.string().optional(),
   repairReason: z.string().optional(),
   handoff: z.record(z.string(), z.unknown()).optional(),
@@ -398,15 +399,54 @@ export async function runWorkspacePrWorker(
         checkFeedback: options.checkFeedback,
       },
     );
+  const reportRisk = (expectedHead: string) =>
+    recordNativePrRisk({
+      ...riskPr,
+      repositoryRoot: catalog.projects[0]!.repositoryRoot,
+      headBranch: task.branch,
+      targetBranch: rule.targetBranch,
+      expectedHead,
+      canPublish: () =>
+        evaluateOrchestrationFocus(config.focus, {
+          projectId: task.projectId,
+          action: "publish-pr",
+          ...proposal.source.scope,
+        }).allowed && !controlChanged(),
+      beforeComment: async (riskSignal) => {
+        const issue = z
+          .object({
+            state: z.literal("open"),
+            labels: z.array(z.object({ name: z.string() })),
+          })
+          .parse(
+            await api(
+              `${endpoint}/issues/${proposal.source.id}`,
+              "GET",
+              undefined,
+              riskSignal,
+              authentication,
+            ),
+          );
+        if (
+          humanStop([...task.labels, ...issue.labels.map(({ name }) => name)])
+        )
+          throw new Error("Issue requires human intervention");
+      },
+    });
+  const reportWithoutStarvingObservation = async (head: string) => {
+    watch = { ...watch, deferRiskUntilObservation: true };
+    write();
+    return reportRisk(head);
+  };
   try {
     for (;;) {
-      signal.throwIfAborted();
       if (controlChanged())
         return {
           state: "paused" as const,
           diagnostic:
             "Service control changed; admitted phase settled, no new work admitted",
         };
+      signal.throwIfAborted();
       if (watch.state === "blocked")
         return { state: watch.state, diagnostic: watch.diagnostic };
       if (
@@ -611,44 +651,10 @@ export async function runWorkspacePrWorker(
       }
       const pr = await current();
       const acknowledgmentOnly = watch.pendingAcknowledgment !== undefined;
-      const ignoredThreadIds = acknowledgmentOnly
-        ? recordedNativeRiskThreads(riskPr)
-        : await recordNativePrRisk({
-            ...riskPr,
-            repositoryRoot: catalog.projects[0]!.repositoryRoot,
-            headBranch: task.branch,
-            targetBranch: rule.targetBranch,
-            expectedHead: pr.head.sha,
-            canPublish: () =>
-              evaluateOrchestrationFocus(config.focus, {
-                projectId: task.projectId,
-                action: "publish-pr",
-                ...proposal.source.scope,
-              }).allowed && !controlChanged(),
-            beforeComment: async (riskSignal) => {
-              const issue = z
-                .object({
-                  state: z.literal("open"),
-                  labels: z.array(z.object({ name: z.string() })),
-                })
-                .parse(
-                  await api(
-                    `${endpoint}/issues/${proposal.source.id}`,
-                    "GET",
-                    undefined,
-                    riskSignal,
-                    authentication,
-                  ),
-                );
-              if (
-                humanStop([
-                  ...task.labels,
-                  ...issue.labels.map(({ name }) => name),
-                ])
-              )
-                throw new Error("Issue requires human intervention");
-            },
-          });
+      const ignoredThreadIds =
+        acknowledgmentOnly || watch.deferRiskUntilObservation
+          ? recordedNativeRiskThreads(riskPr)
+          : await reportWithoutStarvingObservation(pr.head.sha);
       if (controlChanged())
         return {
           state: "paused" as const,
@@ -687,7 +693,15 @@ export async function runWorkspacePrWorker(
           ...new Set([...ignoredThreadIds, ...lateRiskThreads]),
         ],
         spawned(pid) {
-          watch = { ...watch, childPid: pid, observerHostname: os.hostname() };
+          const { deferRiskUntilObservation: defer, ...cursor } = watch;
+          watch = {
+            ...cursor,
+            ...(acknowledgmentOnly && defer
+              ? { deferRiskUntilObservation: defer }
+              : {}),
+            childPid: pid,
+            observerHostname: os.hostname(),
+          };
           write();
         },
       });
@@ -733,6 +747,20 @@ export async function runWorkspacePrWorker(
           : {}),
       };
       write();
+      if (
+        acknowledgmentOnly &&
+        result.outcome === "handed_off" &&
+        !watch.pendingAcknowledgment &&
+        !watch.deferRiskUntilObservation
+      ) {
+        await reportWithoutStarvingObservation(pr.head.sha);
+        if (context.signal.aborted && !controlChanged())
+          return {
+            state: "interrupted" as const,
+            diagnostic:
+              "Native acknowledgment settled; exact new handoff retained",
+          };
+      }
       if (
         acknowledgmentOnly &&
         result.outcome === "acknowledged" &&

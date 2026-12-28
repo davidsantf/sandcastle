@@ -58,9 +58,21 @@ export function recordedNativeRiskThreads(options: RiskPr): string[] {
     });
     return [];
   }
+
   return prior.data.flatMap((row) =>
     row.state === "published" ? [row.threadId] : [],
   );
+}
+
+export function hasRecordedNativeRiskHead(
+  options: Pick<RiskPr, "store" | "namespace" | "repository" | "pullRequest">,
+  head: string,
+): boolean {
+  const { store, namespace, repository, pullRequest } = options;
+  const prior = record.safeParse(
+    store.read(riskKey(namespace, repository, pullRequest)).value ?? [],
+  );
+  return prior.success && prior.data.some((row) => row.head === head);
 }
 
 async function classifyRevision(

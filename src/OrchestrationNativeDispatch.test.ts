@@ -1862,9 +1862,17 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
               postPublication: { state: "waiting" },
             });
             expect(observedHeads).toEqual([head, currentHead]);
-            expect(riskComments).toHaveLength(2);
+            expect(riskComments).toHaveLength(1);
             expect(pushes).toBe(1);
             expect(vi.mocked(run).mock.calls).toHaveLength(calls);
+            await runLocalOrchestrationPass({
+              configuration: config,
+              store: f.store,
+              tick: async (context) => {
+                outcome = await tick({ ...context, journalPath: f.filename });
+              },
+            });
+            expect(riskComments).toHaveLength(2);
             return;
           }
           if (mode === "worker-pause") {
@@ -3016,6 +3024,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       const f = await publicationFixture(provider, undefined, repair, true);
       const riskComments: string[] = [];
       const riskDeadline = new AbortController();
+      let failedRiskReads = 0;
       const github: NonNullable<Parameters<typeof f.pass>[2]> = async (
         endpoint,
         method,
@@ -3024,7 +3033,6 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         if (endpoint.endsWith("/issues/91/comments") && method === "POST") {
           const { body: text } = z.object({ body: z.string() }).parse(body);
           const id = riskComments.push(text);
-          if (!repair) riskDeadline.abort(new Error("fixture risk deadline"));
           return {
             id,
             node_id: `IC_${id}`,
@@ -3034,6 +3042,11 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         }
         if (endpoint !== "repos/fixture/api/pulls/91" || method !== "GET")
           throw new Error("Unexpected PR risk request");
+        if (!repair && failedRiskReads < 3) {
+          if (failedRiskReads++ === 0)
+            riskDeadline.abort(new Error("fixture risk deadline"));
+          throw new Error("Fixture risk read timed out before reservation");
+        }
         const branch = f.requests.find(
           (request) => request.stage === "implement",
         )!.task.branch;
@@ -3103,12 +3116,16 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         await pass();
         expect(f.publisher.create).toHaveBeenCalledOnce();
         expect(vi.mocked(run)).toHaveBeenCalledTimes(repair ? 4 : 2);
-        expect(riskComments).toHaveLength(provider === "github" ? 1 : 0);
         if (provider === "github" && !repair) {
           expect(riskDeadline.signal.aborted).toBe(true);
           expect(advancing.status.passes).toBe(1);
           expect(advancing.result).toBeDefined();
+          expect(failedRiskReads).toBe(3);
+          expect(riskComments).toHaveLength(0);
+          const retried = await pass();
+          expect(retried.status.passes).toBe(1);
         }
+        expect(riskComments).toHaveLength(provider === "github" ? 1 : 0);
         if (provider === "github") {
           expect(riskComments[0]).toContain("risk: low");
           expect(riskComments[0]).toContain(
