@@ -48,7 +48,6 @@ import {
 } from "./OrchestrationReviewVerdict.js";
 import { createGithubAccountEnvironment } from "./OrchestrationGithubAccount.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
-import { recordNativePrRisk } from "./OrchestrationPrRiskEvidence.js";
 import type { run } from "./run.js";
 import type { WorkspaceStore } from "./OrchestrationWorkspaceContract.js";
 
@@ -216,9 +215,6 @@ export function assertNativeFeedbackUnchanged(result: unknown) {
 }
 
 /** Native finish-pr owns observation and acknowledgment; this command owns bounded local repair admission. */
-export class StaleNativePrHandoff extends Error {}
-export class InterruptedNativePrPreflight extends Error {}
-
 export async function runWorkspacePrFollowup(
   database: string,
   input: unknown,
@@ -367,24 +363,6 @@ export async function runWorkspacePrFollowup(
       }
       journal.renew(lease!, leaseMs);
     };
-    const assertIssueOpen = async (checkSignal: AbortSignal) => {
-      const issue = z
-        .object({
-          state: z.literal("open"),
-          labels: z.array(z.object({ name: z.string() })),
-        })
-        .parse(
-          await api(
-            `${endpoint}/issues/${proposal.source.id}`,
-            "GET",
-            undefined,
-            checkSignal,
-            authentication,
-          ),
-        );
-      if (humanStop(issue.labels.map((label) => label.name)))
-        throw new Error("Issue requires human intervention");
-    };
     const currentPr = async () => {
       assertGuards();
       const pr = z
@@ -413,7 +391,22 @@ export async function runWorkspacePrFollowup(
             authentication,
           ),
         );
-      await assertIssueOpen(signal);
+      const issue = z
+        .object({
+          state: z.literal("open"),
+          labels: z.array(z.object({ name: z.string() })),
+        })
+        .parse(
+          await api(
+            `${endpoint}/issues/${proposal.source.id}`,
+            "GET",
+            undefined,
+            signal,
+            authentication,
+          ),
+        );
+      if (humanStop(issue.labels.map((label) => label.name)))
+        throw new Error("Issue requires human intervention");
       assertGuards();
       if (expectedDraft !== undefined && pr.draft !== expectedDraft)
         throw new Error(
@@ -443,36 +436,18 @@ export async function runWorkspacePrFollowup(
       historicalWork: true,
     });
     if (command.action === "begin") {
-      const pr = await (async () => {
-        try {
-          const remote = await currentPr();
-          if (
-            remote.head.sha !== command.expectedHead ||
-            remote.base.sha !== command.targetRevision
-          )
-            throw new StaleNativePrHandoff(
-              "Fresh native handoff and exact remote/local head/target required",
-            );
-          if (
-            remote.mergeable === null ||
-            (await git("rev-parse", `refs/heads/${task.branch}`)) !==
-              (command.localHead ?? command.expectedHead) ||
-            command.handoff.outcome !== "handed_off"
-          )
-            throw new Error(
-              "Fresh native handoff and exact remote/local head/target required",
-            );
-          signal.throwIfAborted();
-          return remote;
-        } catch (error) {
-          if (signal.aborted)
-            throw new InterruptedNativePrPreflight(
-              "PR follow-up preflight interrupted before repair reservation",
-              { cause: error },
-            );
-          throw error;
-        }
-      })();
+      const pr = await currentPr();
+      if (
+        pr.head.sha !== command.expectedHead ||
+        pr.base.sha !== command.targetRevision ||
+        pr.mergeable === null ||
+        (await git("rev-parse", `refs/heads/${task.branch}`)) !==
+          (command.localHead ?? command.expectedHead) ||
+        command.handoff.outcome !== "handed_off"
+      )
+        throw new Error(
+          "Fresh native handoff and exact remote/local head/target required",
+        );
       const index = z
         .array(z.string())
         .parse(guarded.read(indexKey).value ?? []);
@@ -1386,7 +1361,7 @@ export async function runWorkspacePrFollowup(
       )
     )
       throw new Error("PR follow-up candidate exceeds approved literal scopes");
-    const settlePush = async (value: z.infer<typeof recordSchema>) => {
+    const settlePush = (value: z.infer<typeof recordSchema>) => {
       journal.checkpoint(
         catalog.id,
         lease!,
@@ -1401,25 +1376,6 @@ export async function runWorkspacePrFollowup(
         "pr-followup-pushed",
       );
       write({ ...value, state: "pushed" });
-      // The worker reports risk only after settling feedback for this push.
-      if (!options.context && source.hub.kind === "github")
-        await recordNativePrRisk({
-          store: guarded,
-          namespace: config.id,
-          repository: source.hub.repository,
-          repositoryRoot: project.repositoryRoot,
-          pullRequest: state.pullRequest!,
-          headBranch: task.branch,
-          targetBranch: rule.targetBranch,
-          expectedHead: revision,
-          authentication,
-          signal,
-          github: api,
-          beforeComment: async (riskSignal) => {
-            await assertIssueOpen(riskSignal);
-            assertGuards();
-          },
-        });
       return {
         key,
         state: "pushed" as const,
@@ -1450,7 +1406,7 @@ export async function runWorkspacePrFollowup(
         );
     }
     if (recoveringPush)
-      return { ...(await settlePush(record)), recoveredRemoteOutcome: true };
+      return { ...settlePush(record), recoveredRemoteOutcome: true };
     if (command.action === "review") {
       if (!["reserved", "fixed"].includes(record.state))
         throw new Error("Review already admitted or completed; do not replay");
@@ -1643,7 +1599,7 @@ export async function runWorkspacePrFollowup(
     const after = await currentPr();
     if (after.head.sha !== revision)
       throw new Error("Follow-up push outcome unknown; do not replay");
-    return await settlePush(checkedRecord);
+    return settlePush(checkedRecord);
   } finally {
     if (lease) journal.release(lease);
     journal.close();

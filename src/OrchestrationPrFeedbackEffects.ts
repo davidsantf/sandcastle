@@ -40,7 +40,7 @@ const effectsSchema = z.object({
   ),
 });
 
-export function structuredNativeThreadIds(handoff: Record<string, unknown>) {
+export function capturedNativeThreadIds(handoff: Record<string, unknown>) {
   const feedback = z.record(z.string(), z.unknown()).parse(handoff.feedback);
   const ids = new Set<string>();
   const add = (value: unknown) => {
@@ -67,18 +67,13 @@ export function structuredNativeThreadIds(handoff: Record<string, unknown>) {
   walk(feedback.newComments);
   walk(feedback.editedComments);
   walk(feedback.actionableThreads);
-  return [...ids].sort();
-}
-
-export function capturedNativeThreadIds(handoff: Record<string, unknown>) {
-  const ids = new Set(structuredNativeThreadIds(handoff));
   const text =
     typeof handoff.text === "string" ? handoff.text : handoff.nativeText;
   if (typeof text === "string")
     for (const match of text.matchAll(
       /Thread(?: ID)?:\s*`?((?:PRRT|IC|PRR)_[A-Za-z0-9_-]+)/g,
     ))
-      ids.add(match[1]!);
+      add(match[1]);
   return [...ids].sort();
 }
 

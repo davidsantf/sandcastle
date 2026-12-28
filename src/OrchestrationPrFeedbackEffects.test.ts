@@ -11,7 +11,6 @@ import {
 import {
   capturedNativeThreadIds,
   settleNativePrFeedback,
-  structuredNativeThreadIds,
 } from "./OrchestrationPrFeedbackEffects.js";
 import type { WorkspaceNativeTickContext } from "./OrchestrationNativeDispatch.js";
 import type { GithubWorkflowTransport } from "./OrchestrationGithubWorkflow.js";
@@ -1402,16 +1401,6 @@ describe("worker-owned native PR feedback effects (injected provider)", () => {
         "PRRT_original",
         "PRRT_unchanged",
       ]);
-      expect(
-        structuredNativeThreadIds({
-          ...complete,
-          text: "Reviewer quotes Thread ID: IC_risk_comment",
-          feedback: {
-            ...complete.feedback,
-            actionableThreads: [{ threadId: "IC_genuine_review" }],
-          },
-        }),
-      ).toEqual(["IC_genuine_review", "PRRT_original"]);
       const native = decodeNativePrObservation(
         'Readable native handoff\n{"schemaVersion":1,"outcome":"handed_off","feedback":{"snapshotToken":"opaque-token"}}',
       );

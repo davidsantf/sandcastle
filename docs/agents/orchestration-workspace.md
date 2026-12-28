@@ -594,22 +594,18 @@ finished-before-PR circular gate. Pending/missing/failed checks, final review or
 final policy still prevent completion. Publication does not authorize merge,
 deployment, uploads or broader edits.
 
-Native GitHub publication and configured PR follow-up record a **label-only risk
-tier** in a PR conversation comment. Each comment includes the exact head,
-target, merge base and reason. A new observed head or target gets a new
-assessment; old comments are historical. The worker refreshes evidence before
-starting native observation and after its own verified pushes. An external push
-that does not produce a native handoff is picked up when the next observation
-starts, including after the current service pass expires. Sandcastle reads
-committed Git numstat using the installed host's policy and merge-base
-attributes, not rules or attributes from the candidate checkout. Sensitive paths (including substring
-matches), classifier/rule or attribute changes, test line removals, renames,
+Trusted-local publication-only readiness retains an **informational risk tier**
+with the exact candidate head, the run's pinned base revision, the merge base
+and the reason. It does not post GitHub comments or refresh risk during PR
+observation or repair. Sandcastle reads committed Git numstat using the installed
+host's policy and merge-base attributes, not rules or attributes from the
+candidate checkout. Sensitive paths (including substring matches),
+classifier/rule or attribute changes, test line removals, renames,
 binary or unavailable diffs, changes of at least 500 lines, and more than 500
 file entries are high risk.
 Other documentation-only changes are low; for remaining changes 100 to 499
 changed lines are medium, and smaller changes are low. The tier does not change
-approval, review, validation, or merge policy. Comment failures do not undo
-publication, and uncertain writes are not replayed. An embedding Cowork host
+approval, review, validation, or merge policy. An embedding Cowork host
 can supply `createGitCoworkClassifier(identifyAuthor)` to its existing `classify`
 callback: high maps to `critical`, low and medium to `ordinary`. This is not
 enabled by default for Cowork.

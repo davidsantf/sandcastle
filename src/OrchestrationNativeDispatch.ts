@@ -59,15 +59,9 @@ import {
   readNativeLocalValidation,
   runNativeLocalValidation,
 } from "./OrchestrationNativeValidation.js";
-import type {
-  createGithubWorkflow,
-  GithubWorkflowTransport,
-} from "./OrchestrationGithubWorkflow.js";
-import {
-  hasRecordedNativeRiskHead,
-  recordNativePrRisk,
-} from "./OrchestrationPrRiskEvidence.js";
+import type { createGithubWorkflow } from "./OrchestrationGithubWorkflow.js";
 import { retainedGithubWorkflowAdmission } from "./OrchestrationWorkflowContract.js";
+import { readGitPrRisk } from "./OrchestrationPrRisk.js";
 import {
   nativeReviewKey,
   readNativeReviewRecord,
@@ -263,7 +257,6 @@ export function createWorkspaceNativeDispatcher(options: {
   ) => OrchestrationDiscoveryTransport | undefined;
   invoke?: typeof run;
   workflow?: ReturnType<typeof createGithubWorkflow>;
-  github?: GithubWorkflowTransport;
   lifecycleHost?: WorkspaceNativeLifecycleHost;
 }) {
   const { context } = options;
@@ -296,17 +289,19 @@ export function createWorkspaceNativeDispatcher(options: {
   });
   const read = (id: string) =>
     readNativeDispatchBinding(store, configuration.id, id);
-  const currentSourceFor = (
-    id: string,
-    { proposal, template, binding, catalog }: ReturnType<typeof read>,
-  ) => {
+  const advance = async (id: string, signal: AbortSignal) => {
+    if (!available)
+      throw new Error("Native dispatch requires the fenced same-file journal");
+    const retained = read(id);
+    const { proposal, template, binding, cause, catalog, task } = retained;
     const project = catalog.projects[0]!;
     const currentSource = configuration.discovery.find(
       (source) =>
         source.id === proposal.source.sourceId &&
         source.projectId === project.id,
     );
-    return async (checkSignal: AbortSignal) => {
+    let observedCurrent = false;
+    const assertCurrent = async () => {
       if (
         configuration.discovery.find(
           (source) => source.id === proposal.source.sourceId,
@@ -314,9 +309,9 @@ export function createWorkspaceNativeDispatcher(options: {
       ) {
         if (!options.workflow)
           throw new Error("GitHub workflow approval verifier is unavailable");
-        await options.workflow.assertApproved(proposal, checkSignal);
+        await options.workflow.assertApproved(proposal, signal);
       }
-      checkSignal.throwIfAborted();
+      signal.throwIfAborted();
       const current = queue.get(id).proposal;
       const policy = configuration.runtime.proposalPolicy;
       const policyMatches =
@@ -361,7 +356,7 @@ export function createWorkspaceNativeDispatcher(options: {
           options.transport(currentSource),
           configuration.focus,
           retainedGithubWorkflowAdmission(configuration, context.store),
-        ).refresh(proposal.source, checkSignal);
+        ).refresh(proposal.source, signal);
       if (
         item.revision !== proposal.sourceRevision ||
         humanStop(template.labels) ||
@@ -384,19 +379,6 @@ export function createWorkspaceNativeDispatcher(options: {
         throw new Error(
           "Native lifecycle Git root/origin no longer matches registration",
         );
-      return item;
-    };
-  };
-  const advance = async (id: string, signal: AbortSignal) => {
-    if (!available)
-      throw new Error("Native dispatch requires the fenced same-file journal");
-    const retained = read(id);
-    const { proposal, template, binding, cause, catalog, task } = retained;
-    const project = catalog.projects[0]!;
-    const refresh = currentSourceFor(id, retained);
-    let observedCurrent = false;
-    const assertCurrent = async (checkSignal = signal) => {
-      const item = await refresh(checkSignal);
       observedCurrent = true;
       return item;
     };
@@ -1180,6 +1162,12 @@ export function createWorkspaceNativeDispatcher(options: {
           throw new Error(
             "Publication review does not bind to the original implementation request",
           );
+        const risk = await readGitPrRisk(
+          project.repositoryRoot,
+          request.baseRevision,
+          revision,
+          abort,
+        );
         return {
           policy: "trusted-local-reviewed",
           trust: "trusted-local",
@@ -1190,7 +1178,8 @@ export function createWorkspaceNativeDispatcher(options: {
           validationDigest: digest(validation),
           reviewDigest: digest(review),
           evidence:
-            "Explicit revisioned publication-only policy; current human approval, host-run acceptance and separate clean CLI review. Trusted-local, not backend-attested; independent phase/final proof and remote checks remain required.",
+            "Explicit revisioned publication-only policy; current human approval, host-run acceptance and separate clean CLI review. Trusted-local, not backend-attested; independent phase/final proof and remote checks remain required. " +
+            `Informational risk: ${risk.tier} (${risk.reason}). Head: ${revision}; target: ${request.baseRevision ?? "unavailable"}; merge base: ${risk.mergeBase ?? "unavailable"}.`,
         };
       },
       async afterTask(registeredProject, registeredTask, state, abort) {
@@ -1288,59 +1277,6 @@ export function createWorkspaceNativeDispatcher(options: {
   };
   return {
     available,
-    async reportRisk() {
-      if (!available || configuration.focus.mode !== "execute") return;
-      const journal = new MultiProjectJournal(context.journalPath!);
-      try {
-        for (const id of ids()) {
-          if (context.signal.aborted) break;
-          const retained = read(id);
-          const { proposal, task, catalog } = retained;
-          if (
-            proposal.configurationRevision !== configuration.revision ||
-            !journal.hasRun(catalog.id)
-          )
-            continue;
-          const state = journal.states(catalog.id)[0];
-          const gate = nativePublicationGate(
-            configuration,
-            proposal,
-            task,
-            true,
-          );
-          const target = gate.target;
-          if (
-            gate.missing.length ||
-            !state?.pullRequest ||
-            !state.changeRequestEvidence ||
-            !state.revision ||
-            target?.source.hub.kind !== "github" ||
-            target.source.authentication?.kind !== "github-cli"
-          )
-            continue;
-          const pr = {
-            store,
-            namespace: configuration.id,
-            repository: target.source.hub.repository,
-            pullRequest: state.pullRequest,
-          };
-          if (hasRecordedNativeRiskHead(pr, state.revision)) continue;
-          await recordNativePrRisk({
-            ...pr,
-            repositoryRoot: catalog.projects[0]!.repositoryRoot,
-            headBranch: target.headBranch,
-            targetBranch: target.targetBranch,
-            expectedHead: state.revision,
-            authentication: target.source.authentication,
-            signal: context.signal,
-            github: options.github,
-            beforeComment: currentSourceFor(id, retained),
-          });
-        }
-      } finally {
-        journal.close();
-      }
-    },
     async dispatch(
       item: OrchestrationDiscoveredItem,
       proposal: OrchestrationProposal,

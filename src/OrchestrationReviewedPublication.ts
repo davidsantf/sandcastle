@@ -44,7 +44,6 @@ import {
 } from "./OrchestrationGithubWorkflow.js";
 import { retainedGithubWorkflowAdmission } from "./OrchestrationWorkflowContract.js";
 import { resolveOrchestrationGitRevision } from "./MultiProjectWorker.js";
-import { recordNativePrRisk } from "./OrchestrationPrRiskEvidence.js";
 import {
   orchestrationServiceDigest,
   readOrchestrationOperationSummary,
@@ -328,17 +327,17 @@ export async function publishReviewedWorkspaceImplementation(
       }
       journal.renew(lease!, 660_000);
     };
-    const assertCurrent = async (checkSignal = signal) => {
+    const assertCurrent = async () => {
       assertGuards();
       if (gate.target!.source.workflow)
-        await workflow.assertApproved(proposal, checkSignal);
+        await workflow.assertApproved(proposal, signal);
       const source = await createOrchestrationDiscoveryAdapter(
         gate.target!.source,
         options.discoveryTransport ??
           workspaceDiscoveryTransport(gate.target!.source),
         config.focus,
         retainedGithubWorkflowAdmission(previous, guarded),
-      ).refresh(proposal.source, checkSignal);
+      ).refresh(proposal.source, signal);
       if (
         source.revision !== proposal.sourceRevision ||
         humanStop(source.labels ?? []) ||
@@ -346,7 +345,7 @@ export async function publishReviewedWorkspaceImplementation(
         (await resolveOrchestrationGitRevision(
           project,
           task,
-          checkSignal,
+          signal,
           state.baseRevision,
         )) !== state.revision
       )
@@ -472,25 +471,6 @@ export async function publishReviewedWorkspaceImplementation(
         `reviewed-publication:${digest(authority)}`,
         "change-request-registered",
       );
-      const { source, targetBranch, headBranch } = gate.target;
-      if (
-        source.hub.kind === "github" &&
-        source.authentication?.kind === "github-cli"
-      )
-        await recordNativePrRisk({
-          store: guarded,
-          namespace: config.id,
-          repository: source.hub.repository,
-          repositoryRoot: project.repositoryRoot,
-          pullRequest: result.pullRequest,
-          headBranch,
-          targetBranch,
-          expectedHead: result.revision,
-          authentication: source.authentication,
-          signal,
-          github: options.workflowTransport,
-          beforeComment: assertCurrent,
-        });
     }
     return {
       ...result,

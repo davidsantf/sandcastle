@@ -112,7 +112,7 @@ export function classifyPrRisk(
   };
 }
 
-export const riskRevisionPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const riskRevisionPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
 export async function readGitPrRisk(
   repositoryRoot: string,

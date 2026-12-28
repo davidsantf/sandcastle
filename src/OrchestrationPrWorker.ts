@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import os from "node:os";
 import { z } from "zod";
-import { digest, humanStop } from "./MultiProjectProtocol.js";
+import { digest } from "./MultiProjectProtocol.js";
 import {
   readNativeDispatchBinding,
   type WorkspaceNativeTickContext,
@@ -11,8 +11,6 @@ import {
   prFollowupKey,
   prFollowupRecordSchema,
   runWorkspacePrFollowup,
-  InterruptedNativePrPreflight,
-  StaleNativePrHandoff,
 } from "./OrchestrationPrFollowup.js";
 import {
   githubWorkflowTransport,
@@ -23,17 +21,9 @@ import {
   capturedNativeThreadIds,
   readNativePrThreadPlan,
   settleNativePrFeedback,
-  structuredNativeThreadIds,
 } from "./OrchestrationPrFeedbackEffects.js";
 import { checkNativePrFeedback } from "./OrchestrationPrFollowup.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
-import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
-import {
-  findCapturedNativeRiskThreads,
-  hasRecordedNativeRiskHead,
-  recordNativePrRisk,
-  recordedNativeRiskThreads,
-} from "./OrchestrationPrRiskEvidence.js";
 import type { run } from "./run.js";
 
 const observerResult = z
@@ -66,8 +56,6 @@ const watchSchema = z.object({
   observerHostname: z.string().optional(),
   operationId: z.string().uuid().optional(),
   observedHead: z.string().optional(),
-  observedTarget: z.string().optional(),
-  deferRiskUntilObservation: z.boolean().optional(),
   repairLocalHead: z.string().optional(),
   repairReason: z.string().optional(),
   handoff: z.record(z.string(), z.unknown()).optional(),
@@ -101,8 +89,6 @@ export type NativePrObserver = (request: {
   signal: AbortSignal;
   environment: NodeJS.ProcessEnv;
   acknowledgment?: Record<string, unknown>;
-  acknowledgmentOnly?: boolean;
-  ignoredThreadIds?: readonly string[];
   spawned(pid: number): void;
 }) => Promise<ReturnType<typeof decodeNativePrObservation>>;
 
@@ -134,8 +120,6 @@ export const observeNativePr: NativePrObserver = async (request) => {
     "fix",
     "--full-instructions",
   ];
-  for (const thread of request.ignoredThreadIds ?? [])
-    args.push("--ignored-thread", thread);
   if (request.acknowledgment) {
     const ack = z
       .object({
@@ -152,7 +136,6 @@ export const observeNativePr: NativePrObserver = async (request) => {
       })
       .parse(request.acknowledgment);
     args.push("--acknowledge-snapshot", ack.snapshotToken);
-    if (request.acknowledgmentOnly) args.push("--ack-only");
     for (const thread of ack.completedThreadIds)
       args.push("--completed-thread", String(thread));
     for (const thread of ack.deferredThreadIds)
@@ -299,16 +282,6 @@ export async function runWorkspacePrWorker(
   }
   if (!pullRequest || !rule?.followup?.pullRequests.includes(pullRequest))
     return { state: "disabled" as const };
-  const riskPr = {
-    store,
-    namespace: config.id,
-    repository: source.hub.repository,
-    pullRequest,
-    authentication,
-    signal: context.signal,
-    github: api,
-  };
-  const lateRiskThreads = new Set<string>();
   const key = prWorkerKey(config.id, proposalId);
   const previous = store.read(key);
   let version = previous.version;
@@ -344,17 +317,6 @@ export async function runWorkspacePrWorker(
     )
       throw new Error("Worker PR cursor ownership changed");
     version++;
-  };
-  const restartObservation = () => {
-    const {
-      operationId: _discarded,
-      handoff: _snapshot,
-      repairLocalHead: _repairHead,
-      repairReason: _repairReason,
-      ...cursor
-    } = watch;
-    watch = { ...cursor, state: "interrupted" };
-    write();
   };
   const current = async () =>
     z
@@ -400,66 +362,17 @@ export async function runWorkspacePrWorker(
         checkFeedback: options.checkFeedback,
       },
     );
-  const reportRisk = (expectedHead: string) =>
-    recordNativePrRisk({
-      ...riskPr,
-      repositoryRoot: catalog.projects[0]!.repositoryRoot,
-      headBranch: task.branch,
-      targetBranch: rule.targetBranch,
-      expectedHead,
-      canPublish: () =>
-        evaluateOrchestrationFocus(config.focus, {
-          projectId: task.projectId,
-          action: "publish-pr",
-          ...proposal.source.scope,
-        }).allowed && !controlChanged(),
-      beforeComment: async (riskSignal) => {
-        const issue = z
-          .object({
-            state: z.literal("open"),
-            labels: z.array(z.object({ name: z.string() })),
-          })
-          .parse(
-            await api(
-              `${endpoint}/issues/${proposal.source.id}`,
-              "GET",
-              undefined,
-              riskSignal,
-              authentication,
-            ),
-          );
-        if (
-          humanStop([...task.labels, ...issue.labels.map(({ name }) => name)])
-        )
-          throw new Error("Issue requires human intervention");
-      },
-    });
-  const reportWithObservationBackoff = (head: string) => {
-    watch = { ...watch, deferRiskUntilObservation: true };
-    write();
-    return reportRisk(head);
-  };
   try {
     for (;;) {
+      signal.throwIfAborted();
       if (controlChanged())
         return {
           state: "paused" as const,
           diagnostic:
             "Service control changed; admitted phase settled, no new work admitted",
         };
-      signal.throwIfAborted();
-      if (watch.state === "blocked") {
-        if (
-          watch.observedHead &&
-          !hasRecordedNativeRiskHead(
-            riskPr,
-            watch.observedHead,
-            watch.observedTarget,
-          )
-        )
-          await reportRisk(watch.observedHead);
+      if (watch.state === "blocked")
         return { state: watch.state, diagnostic: watch.diagnostic };
-      }
       if (
         watch.state === "handoff" &&
         watch.handoff?.outcome === "handed_off"
@@ -471,40 +384,8 @@ export async function runWorkspacePrWorker(
         );
         if (existing.value === null) {
           const fresh = await current();
-          if (controlChanged()) continue;
-          if (
-            fresh.head.sha !== watch.observedHead ||
-            (watch.observedTarget !== undefined &&
-              fresh.base.sha !== watch.observedTarget)
-          ) {
-            restartObservation();
-            continue;
-          }
-          let own: string[];
-          try {
-            own = await findCapturedNativeRiskThreads(
-              riskPr,
-              structuredNativeThreadIds(watch.handoff),
-            );
-          } catch {
-            if (controlChanged()) continue;
-            return {
-              state: "waiting" as const,
-              diagnostic:
-                "Risk comment identity could not be confirmed; exact native handoff retained for the next pass",
-            };
-          }
-          if (controlChanged()) continue;
-          if (own.length) {
-            if (own.some((id) => lateRiskThreads.has(id)))
-              throw new Error(
-                "Native observer returned an explicitly ignored risk comment",
-              );
-            own.forEach((id) => lateRiskThreads.add(id));
-            // Obtain a fresh native snapshot for the remaining threads, not a locally edited token.
-            restartObservation();
-            continue;
-          }
+          if (fresh.head.sha !== watch.observedHead)
+            throw new Error("Source changed since native handoff");
           try {
             await command({
               action: "begin",
@@ -517,18 +398,6 @@ export async function runWorkspacePrWorker(
               plan: `Evaluate every native conflict/review finding against the approved PR scope. Preserve existing source changes. Resolve only reported target conflicts by merging the target, fix in-scope defects, run registered acceptance and obtain a fresh separate native review before ordinary publication. No PR merge, ready transition or auto-merge.\n${watch.repairReason ?? ""}`,
             });
           } catch (error) {
-            if (error instanceof StaleNativePrHandoff) {
-              if (!controlChanged()) restartObservation();
-              continue;
-            }
-            if (error instanceof InterruptedNativePrPreflight) {
-              if (controlChanged()) continue;
-              return {
-                state: "interrupted" as const,
-                diagnostic:
-                  "Native admission preflight interrupted before any repair reservation; exact handoff and acknowledgment retained",
-              };
-            }
             if (
               !(
                 error instanceof Error &&
@@ -661,40 +530,6 @@ export async function runWorkspacePrWorker(
         }
       }
       const pr = await current();
-      const acknowledgmentOnly = watch.pendingAcknowledgment !== undefined;
-      const ignoredThreadIds =
-        acknowledgmentOnly || watch.deferRiskUntilObservation
-          ? recordedNativeRiskThreads(riskPr)
-          : await reportWithObservationBackoff(pr.head.sha);
-      if (controlChanged())
-        return {
-          state: "paused" as const,
-          diagnostic: "Service control changed; no new PR observation admitted",
-        };
-      if (context.signal.aborted)
-        return {
-          state: "interrupted" as const,
-          diagnostic:
-            "Worker execution window ended before observation; feedback settlement and any pending acknowledgment are retained",
-        };
-      const environment = options.observe
-        ? {}
-        : await createGithubAccountEnvironment(authentication)(context.signal)
-            .catch((error: unknown) => {
-              if (!context.signal.aborted) throw error;
-              return null;
-            });
-      if (controlChanged())
-        return {
-          state: "paused" as const,
-          diagnostic: "Service control changed; no new PR observation admitted",
-        };
-      if (environment === null || context.signal.aborted)
-        return {
-          state: "interrupted" as const,
-          diagnostic:
-            "Worker execution window ended during observer setup; exact acknowledgment retained",
-        };
       const {
         childPid: _previousPid,
         observerHostname: _previousHost,
@@ -704,29 +539,20 @@ export async function runWorkspacePrWorker(
         ...nextObservation,
         state: "observing",
         observedHead: pr.head.sha,
-        observedTarget: pr.base.sha,
       };
       write();
       const result = await (options.observe ?? observeNativePr)({
         url: `https://github.com/${source.hub.repository}/pull/${pullRequest}`,
         account: authentication.account,
         signal: context.signal,
-        environment,
+        environment: options.observe
+          ? {}
+          : await createGithubAccountEnvironment(authentication)(
+              context.signal,
+            ),
         acknowledgment: watch.pendingAcknowledgment,
-        acknowledgmentOnly,
-        ignoredThreadIds: [
-          ...new Set([...ignoredThreadIds, ...lateRiskThreads]),
-        ],
         spawned(pid) {
-          const { deferRiskUntilObservation: defer, ...cursor } = watch;
-          watch = {
-            ...cursor,
-            ...(acknowledgmentOnly && defer
-              ? { deferRiskUntilObservation: defer }
-              : {}),
-            childPid: pid,
-            observerHostname: os.hostname(),
-          };
+          watch = { ...watch, childPid: pid, observerHostname: os.hostname() };
           write();
         },
       });
@@ -772,44 +598,6 @@ export async function runWorkspacePrWorker(
           : {}),
       };
       write();
-      if (
-        acknowledgmentOnly &&
-        result.outcome === "handed_off" &&
-        !watch.pendingAcknowledgment &&
-        !watch.deferRiskUntilObservation
-      ) {
-        await reportWithObservationBackoff(pr.head.sha);
-        if (context.signal.aborted && !controlChanged())
-          return {
-            state: "interrupted" as const,
-            diagnostic:
-              "Native acknowledgment settled; exact new handoff retained",
-          };
-        if (
-          !controlChanged() &&
-          hasRecordedNativeRiskHead(riskPr, pr.head.sha, pr.base.sha, true)
-        ) {
-          const { deferRiskUntilObservation: _, ...cursor } = watch;
-          watch = cursor;
-          write();
-        }
-      }
-      if (
-        acknowledgmentOnly &&
-        result.outcome === "acknowledged" &&
-        !watch.pendingAcknowledgment &&
-        !["completed", "abandoned"].includes(
-          String(result.feedback.pullRequestStatus),
-        )
-      ) {
-        if (context.signal.aborted)
-          return {
-            state: "interrupted" as const,
-            diagnostic:
-              "Native acknowledgment settled; observation resumes next pass",
-          };
-        continue;
-      }
       if (result.outcome !== "handed_off")
         return {
           state: result.outcome,
