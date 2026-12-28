@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { devNull } from "node:os";
 import path from "node:path";
-import { promisify, TextDecoder } from "node:util";
+import { TextDecoder } from "node:util";
 
 export interface RiskNumstatRow {
   readonly added: number | "-";
@@ -112,7 +112,6 @@ export function classifyPrRisk(
   };
 }
 
-const execute = promisify(execFile);
 export const riskRevisionPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
 export async function readGitPrRisk(
@@ -144,41 +143,42 @@ export async function readGitPrRisk(
   );
   const nullFile = process.platform === "win32" ? "NUL" : devNull;
   const git = (...args: string[]) =>
-    execute(
-      "git",
-      [
-        "--no-replace-objects",
-        "-c",
-        `core.attributesFile=${nullFile}`,
-        ...args,
-      ],
-      {
-        cwd: repositoryRoot,
-        env: {
-          ...env,
-          GIT_ATTR_NOSYSTEM: "1",
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: nullFile,
-          GIT_NO_LAZY_FETCH: "1",
+    new Promise<Buffer>((resolve, reject) => {
+      execFile(
+        "git",
+        [
+          "--no-replace-objects",
+          "-c",
+          `core.attributesFile=${nullFile}`,
+          ...args,
+        ],
+        {
+          cwd: repositoryRoot,
+          env: {
+            ...env,
+            GIT_ATTR_NOSYSTEM: "1",
+            GIT_CONFIG_NOSYSTEM: "1",
+            GIT_CONFIG_GLOBAL: nullFile,
+            GIT_NO_LAZY_FETCH: "1",
+          },
+          signal,
+          timeout: 15_000,
+          maxBuffer: 1024 * 1024,
+          encoding: "buffer",
+          windowsHide: true,
         },
-        signal,
-        timeout: 15_000,
-        maxBuffer: 1024 * 1024,
-        encoding: "buffer",
-        windowsHide: true,
-      },
-    );
+        (error, stdout) => (error ? reject(error) : resolve(stdout)),
+      );
+    });
   try {
-    const attributes = (
-      await git("rev-parse", "--git-path", "info/attributes")
-    ).stdout
+    const attributes = (await git("rev-parse", "--git-path", "info/attributes"))
       .toString("utf8")
       .replace(/\r?\n$/, "");
     if (!attributes || existsSync(path.resolve(repositoryRoot, attributes)))
       return unknown("Local Git attributes could override the trusted base");
     const base = (
       await git("merge-base", "--all", targetRevision, headRevision)
-    ).stdout
+    )
       .toString("ascii")
       .trim();
     if (!riskRevisionPattern.test(base))
@@ -198,7 +198,7 @@ export async function readGitPrRisk(
     const range = [`${mergeBase}...${headRevision}`, "--"];
     const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
     const unpaired = parseRiskNumstat(
-      decoder.decode((await git(...diffArgs, "--no-renames", ...range)).stdout),
+      decoder.decode(await git(...diffArgs, "--no-renames", ...range)),
     );
     const unpairedRisk = classifyPrRisk(unpaired);
     // The entry cap bounds Git's exhaustive rename search.
@@ -207,15 +207,13 @@ export async function readGitPrRisk(
         ? unpaired
         : parseRiskNumstat(
             decoder.decode(
-              (
-                await git(
-                  ...diffArgs,
-                  "--find-renames=50%",
-                  "--rename-empty",
-                  "-l500",
-                  ...range,
-                )
-              ).stdout,
+              await git(
+                ...diffArgs,
+                "--find-renames=50%",
+                "--rename-empty",
+                "-l500",
+                ...range,
+              ),
             ),
           );
     return {
