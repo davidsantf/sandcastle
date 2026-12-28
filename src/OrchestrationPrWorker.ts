@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import os from "node:os";
 import { z } from "zod";
-import { digest } from "./MultiProjectProtocol.js";
+import { digest, humanStop } from "./MultiProjectProtocol.js";
 import {
   readNativeDispatchBinding,
   type WorkspaceNativeTickContext,
@@ -25,7 +25,10 @@ import {
 import { checkNativePrFeedback } from "./OrchestrationPrFollowup.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
-import { recordNativePrRisk } from "./OrchestrationPrRiskEvidence.js";
+import {
+  findCapturedNativeRiskThreads,
+  recordNativePrRisk,
+} from "./OrchestrationPrRiskEvidence.js";
 import type { run } from "./run.js";
 
 const observerResult = z
@@ -287,6 +290,16 @@ export async function runWorkspacePrWorker(
   }
   if (!pullRequest || !rule?.followup?.pullRequests.includes(pullRequest))
     return { state: "disabled" as const };
+  const riskPr = {
+    store,
+    namespace: config.id,
+    repository: source.hub.repository,
+    pullRequest,
+    authentication,
+    signal: context.signal,
+    github: api,
+  };
+  const lateRiskThreads = new Set<string>();
   const key = prWorkerKey(config.id, proposalId);
   const previous = store.read(key);
   let version = previous.version;
@@ -388,6 +401,26 @@ export async function runWorkspacePrWorker(
           prFollowupKey(config.id, proposalId, watch.operationId),
         );
         if (existing.value === null) {
+          const own = await findCapturedNativeRiskThreads(
+            riskPr,
+            capturedNativeThreadIds(watch.handoff),
+          );
+          if (own.length) {
+            if (own.some((id) => lateRiskThreads.has(id)))
+              throw new Error(
+                "Native observer returned an explicitly ignored risk comment",
+              );
+            own.forEach((id) => lateRiskThreads.add(id));
+            // Obtain a fresh native snapshot for the remaining threads, not a locally edited token.
+            const {
+              operationId: _discarded,
+              handoff: _snapshot,
+              ...cursor
+            } = watch;
+            watch = { ...cursor, state: "interrupted" };
+            write();
+            continue;
+          }
           const fresh = await current();
           if (fresh.head.sha !== watch.observedHead)
             throw new Error("Source changed since native handoff");
@@ -536,23 +569,37 @@ export async function runWorkspacePrWorker(
       }
       const pr = await current();
       const ignoredThreadIds = await recordNativePrRisk({
-        store,
-        namespace: config.id,
-        repository: source.hub.repository,
+        ...riskPr,
         repositoryRoot: catalog.projects[0]!.repositoryRoot,
-        pullRequest,
         headBranch: task.branch,
         targetBranch: rule.targetBranch,
         expectedHead: pr.head.sha,
-        authentication,
-        signal: context.signal,
-        github: api,
         canPublish: () =>
           evaluateOrchestrationFocus(config.focus, {
             projectId: task.projectId,
             action: "publish-pr",
             ...proposal.source.scope,
           }).allowed && !controlChanged(),
+        beforeComment: async (riskSignal) => {
+          const issue = z
+            .object({
+              state: z.literal("open"),
+              labels: z.array(z.object({ name: z.string() })),
+            })
+            .parse(
+              await api(
+                `${endpoint}/issues/${proposal.source.id}`,
+                "GET",
+                undefined,
+                riskSignal,
+                authentication,
+              ),
+            );
+          if (
+            humanStop([...task.labels, ...issue.labels.map(({ name }) => name)])
+          )
+            throw new Error("Issue requires human intervention");
+        },
       });
       if (controlChanged())
         return {
@@ -580,7 +627,9 @@ export async function runWorkspacePrWorker(
               context.signal,
             ),
         acknowledgment: watch.pendingAcknowledgment,
-        ignoredThreadIds,
+        ignoredThreadIds: [
+          ...new Set([...ignoredThreadIds, ...lateRiskThreads]),
+        ],
         spawned(pid) {
           watch = { ...watch, childPid: pid, observerHostname: os.hostname() };
           write();

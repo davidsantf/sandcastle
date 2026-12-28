@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   coworkReviewPasses,
+  isCoworkReviewPath,
   type CoworkCriticRoute,
   type CoworkCriticSelection,
   type CoworkReviewContext,
@@ -107,11 +108,7 @@ function validFiles(files: readonly string[]): boolean {
     files.length > 0 &&
     files.length <= 10000 &&
     new Set(files).size === files.length &&
-    files.every(
-      (file) =>
-        identifier.test(file) &&
-        !file.split("/").some((part) => part === ".." || part === "."),
-    )
+    files.every(isCoworkReviewPath)
   );
 }
 

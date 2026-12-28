@@ -299,7 +299,7 @@ export function createWorkspaceNativeDispatcher(options: {
         source.projectId === project.id,
     );
     let observedCurrent = false;
-    const assertCurrent = async () => {
+    const assertCurrent = async (checkSignal = signal) => {
       if (
         configuration.discovery.find(
           (source) => source.id === proposal.source.sourceId,
@@ -307,9 +307,9 @@ export function createWorkspaceNativeDispatcher(options: {
       ) {
         if (!options.workflow)
           throw new Error("GitHub workflow approval verifier is unavailable");
-        await options.workflow.assertApproved(proposal, signal);
+        await options.workflow.assertApproved(proposal, checkSignal);
       }
-      signal.throwIfAborted();
+      checkSignal.throwIfAborted();
       const current = queue.get(id).proposal;
       const policy = configuration.runtime.proposalPolicy;
       const policyMatches =
@@ -354,7 +354,7 @@ export function createWorkspaceNativeDispatcher(options: {
           options.transport(currentSource),
           configuration.focus,
           retainedGithubWorkflowAdmission(configuration, context.store),
-        ).refresh(proposal.source, signal);
+        ).refresh(proposal.source, checkSignal);
       if (
         item.revision !== proposal.sourceRevision ||
         humanStop(template.labels) ||
@@ -1175,7 +1175,7 @@ export function createWorkspaceNativeDispatcher(options: {
             configuration,
             target: gate.target,
           });
-        const registration = await createOrchestrationChangeRequestRegistrar(
+        return createOrchestrationChangeRequestRegistrar(
           registrationContext,
           {
             async authorize(...args) {
@@ -1200,36 +1200,41 @@ export function createWorkspaceNativeDispatcher(options: {
           },
           gate.target,
         )(request, abort);
-        const { source, targetBranch, headBranch } = gate.target;
-        if (
-          registration.state === "registered" &&
-          source.hub.kind === "github" &&
-          source.authentication?.kind === "github-cli"
-        )
-          await recordNativePrRisk({
-            store,
-            namespace: configuration.id,
-            repository: source.hub.repository,
-            repositoryRoot: project.repositoryRoot,
-            pullRequest: registration.pullRequest,
-            headBranch,
-            targetBranch,
-            expectedHead: registration.revision,
-            authentication: source.authentication,
-            signal: abort,
-            github: options.github,
-            beforeComment: assertPublishable,
-          });
-        return registration;
       },
     };
     try {
-      return await runMultiProjectOrchestrationPass({
+      const result = await runMultiProjectOrchestrationPass({
         catalog,
         journal,
         host,
         signal,
       });
+      const state = journal.states(catalog.id)[0];
+      const gate = nativePublicationGate(configuration, proposal, task, true);
+      const target = gate.target;
+      if (
+        !gate.missing.length &&
+        state?.pullRequest &&
+        state.changeRequestEvidence &&
+        state.revision &&
+        target?.source.hub.kind === "github" &&
+        target.source.authentication?.kind === "github-cli"
+      )
+        await recordNativePrRisk({
+          store,
+          namespace: configuration.id,
+          repository: target.source.hub.repository,
+          repositoryRoot: project.repositoryRoot,
+          pullRequest: state.pullRequest,
+          headBranch: target.headBranch,
+          targetBranch: target.targetBranch,
+          expectedHead: state.revision,
+          authentication: target.source.authentication,
+          signal,
+          github: options.github,
+          beforeComment: assertCurrent,
+        });
+      return result;
     } finally {
       journal.close();
     }

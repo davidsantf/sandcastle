@@ -171,11 +171,43 @@ export async function readGitPrRisk(
       );
     });
   try {
+    const config = (await git("config", "--includes", "--null", "--list"))
+      .toString("utf8")
+      .split("\0")
+      .map((entry) => entry.split("\n", 1)[0]?.toLowerCase());
+    if (
+      config.some(
+        (key) =>
+          key &&
+          (key === "core.bigfilethreshold" ||
+            (key.startsWith("diff.") &&
+              !["diff.renames", "diff.renamelimit"].includes(key))),
+      )
+    )
+      return unknown("Local Git configuration could override the trusted diff");
     const attributes = (await git("rev-parse", "--git-path", "info/attributes"))
       .toString("utf8")
       .replace(/\r?\n$/, "");
     if (!attributes || existsSync(path.resolve(repositoryRoot, attributes)))
       return unknown("Local Git attributes could override the trusted base");
+    const commits = (
+      await git(
+        "rev-parse",
+        "--revs-only",
+        "--end-of-options",
+        `${targetRevision}^{commit}`,
+        `${headRevision}^{commit}`,
+      )
+    )
+      .toString("ascii")
+      .trim()
+      .split(/\r?\n/);
+    if (
+      commits.length !== 2 ||
+      commits[0] !== targetRevision ||
+      commits[1] !== headRevision
+    )
+      return unknown("Git did not resolve the exact target and head commits");
     const base = (
       await git("merge-base", "--all", targetRevision, headRevision)
     )

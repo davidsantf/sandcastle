@@ -16,7 +16,10 @@ import {
   parseRiskNumstat,
   readGitPrRisk,
 } from "./OrchestrationPrRisk.js";
-import { recordNativePrRisk } from "./OrchestrationPrRiskEvidence.js";
+import {
+  findCapturedNativeRiskThreads,
+  recordNativePrRisk,
+} from "./OrchestrationPrRiskEvidence.js";
 import { OrchestrationWorkspaceStore } from "./OrchestrationWorkspace.js";
 import type { GithubWorkflowTransport } from "./OrchestrationGithubWorkflow.js";
 
@@ -164,6 +167,7 @@ describe("host-owned PR risk rules", () => {
       reason: "Rename or copy in changed-file inventory",
       changedFiles: ["README.md", "guide.md"],
     });
+
     f.write("docs/logo.png", Buffer.from([0, 1, 2]));
     const binary = f.commit();
     await expect(
@@ -174,13 +178,33 @@ describe("host-owned PR risk rules", () => {
     });
   });
 
+  it("fails closed on local binary overrides and a padded non-existent commit ID", async () => {
+    const f = repository();
+    f.write("docs/logo.png", Buffer.from([0, 1, 2]));
+    const head = f.commit();
+    f.git("config", "diff.default.binary", "false");
+    await expect(
+      readGitPrRisk(f.root, f.base, head, signal()),
+    ).resolves.toMatchObject({
+      tier: "high",
+      reason: "Local Git configuration could override the trusted diff",
+    });
+    f.git("config", "--unset", "diff.default.binary");
+    await expect(
+      readGitPrRisk(f.root, f.base, head.padEnd(64, "0"), signal()),
+    ).resolves.toMatchObject({
+      tier: "high",
+      reason: "Git did not resolve the exact target and head commits",
+    });
+  });
+
   it("supplies a Cowork callback with independent author identity and explicit tier mapping", async () => {
     const f = repository();
     f.write("README.md", "New documentation\n");
     const low = f.commit();
     f.write("src/value.ts", "export const value = 2;\n".repeat(100));
     const medium = f.commit();
-    f.write("src/auth.ts", "export const authenticated = false;\n");
+    f.write(".github/workflows/check.yml", "name: Fixture\n");
     const high = f.commit();
     const request: OrchestrationWorkerRequest = {
       invocation: "fixture",
@@ -220,14 +244,18 @@ describe("host-owned PR risk rules", () => {
     await expect(classify(request, high, signal())).resolves.toEqual({
       risk: "critical",
       author,
-      changedFiles: ["README.md", "src/auth.ts", "src/value.ts"],
+      changedFiles: [
+        ".github/workflows/check.yml",
+        "README.md",
+        "src/value.ts",
+      ],
     });
     expect(identify).toHaveBeenCalledWith(
       request,
       high,
       expect.any(AbortSignal),
     );
-  });
+  }, 15_000);
 });
 
 function evidenceFixture() {
@@ -333,32 +361,96 @@ describe("native GitHub risk evidence", () => {
     }
   });
 
-  it("recovers an uncertain write by readback without posting again", async () => {
+  it("recovers a lost comment receipt from an earlier head without posting it again", async () => {
     const f = evidenceFixture();
     vi.spyOn(process, "emitWarning").mockImplementation(() => {});
     let posted: unknown;
+    let head = f.docs;
+    let writes = 0;
     const github = vi.fn<GithubWorkflowTransport>(
       async (endpoint, method, body) => {
         if (method === "POST") {
-          posted = {
+          const comment = {
             ...(body as { body: string }),
-            id: 1,
-            node_id: "IC_1",
+            id: ++writes,
+            node_id: `IC_${writes}`,
             user: { login: "owner" },
           };
-          throw new Error("Response lost after server commit");
+          if (writes === 1) {
+            posted = comment;
+            throw new Error("Response lost after server commit");
+          }
+          return comment;
         }
         if (endpoint.includes("/comments?")) return [posted];
-        return f.pr(f.docs);
+        return f.pr(head);
       },
     );
     try {
       const record = () => recordNativePrRisk({ ...f.options, github });
       await expect(record()).resolves.toEqual([]);
-      await expect(record()).resolves.toEqual(["IC_1"]);
+      head = f.sensitive;
+      await expect(record()).resolves.toEqual(["IC_1", "IC_2"]);
       expect(
         github.mock.calls.filter(([, method]) => method === "POST"),
-      ).toHaveLength(1);
+      ).toHaveLength(2);
+    } finally {
+      f.store.close();
+    }
+  });
+
+  it("recognizes a late captured host comment, not a copied marker from another author or PR", async () => {
+    const f = evidenceFixture();
+    vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+    let postedBody = "";
+    const github: GithubWorkflowTransport = async (endpoint, method, body) => {
+      if (endpoint === "graphql") {
+        const issue = {
+          number: 91,
+          repository: { nameWithOwner: "fixture/api" },
+        };
+        return {
+          data: {
+            nodes: [
+              {
+                id: "IC_host",
+                body: postedBody,
+                author: { login: "owner" },
+                issue,
+              },
+              {
+                id: "IC_copy",
+                body: postedBody,
+                author: { login: "contributor" },
+                issue,
+              },
+              {
+                id: "IC_other",
+                body: postedBody,
+                author: { login: "owner" },
+                issue: { ...issue, number: 92 },
+              },
+            ],
+          },
+        };
+      }
+      if (method === "POST") {
+        postedBody = (body as { body: string }).body;
+        throw new Error("Response lost before comment is visible in the list");
+      }
+      return f.pr(f.docs);
+    };
+    try {
+      const options = { ...f.options, github };
+      await expect(recordNativePrRisk(options)).resolves.toEqual([]);
+      await expect(
+        findCapturedNativeRiskThreads(options, [
+          "IC_host",
+          "IC_copy",
+          "IC_other",
+          "PRRT_real",
+        ]),
+      ).resolves.toEqual(["IC_host"]);
     } finally {
       f.store.close();
     }

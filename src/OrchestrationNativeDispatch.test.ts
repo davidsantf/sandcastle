@@ -1196,6 +1196,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "worker-lost-push",
     "worker-conflict",
     "worker-ready",
+    "worker-late-risk",
     "worker-preparation",
     "worker-preparation-admitted",
     "worker-pause",
@@ -1347,12 +1348,34 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             if (endpoint.endsWith("/issues/91/comments") && method === "POST") {
               const { body: text } = z.object({ body: z.string() }).parse(body);
               const id = riskComments.push(text);
+              if (mode === "worker-late-risk")
+                throw new Error("Injected lost risk comment response");
               return {
                 id,
                 node_id: `IC_${id}`,
                 body: text,
                 user: { login: "fixture-account" },
               };
+            }
+            if (mode === "worker-late-risk") {
+              if (endpoint.startsWith("repos/fixture/api/issues/91/comments?"))
+                return [];
+              if (endpoint === "graphql" && method === "POST")
+                return {
+                  data: {
+                    nodes: [
+                      {
+                        id: "IC_1",
+                        body: riskComments[0],
+                        author: { login: "fixture-account" },
+                        issue: {
+                          number: 91,
+                          repository: { nameWithOwner: "fixture/api" },
+                        },
+                      },
+                    ],
+                  },
+                };
             }
             return endpoint.endsWith("/pulls/91")
               ? {
@@ -1550,7 +1573,9 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             invoke: run,
             prObserver: async (request) => {
               expect(request.ignoredThreadIds).toEqual(
-                riskComments.map((_, index) => `IC_${index + 1}`),
+                mode === "worker-late-risk" && observations === 0
+                  ? []
+                  : riskComments.map((_, index) => `IC_${index + 1}`),
               );
               request.spawned(process.pid);
               observedHeads.push(currentHead);
@@ -1558,7 +1583,13 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
               return {
                 schemaVersion: 1,
                 outcome: observations === 1 ? "handed_off" : "waiting",
-                feedback: { snapshotToken: null },
+                feedback:
+                  mode === "worker-late-risk" && observations === 1
+                    ? {
+                        snapshotToken: "risk-only-fixture",
+                        changedThreadIds: ["IC_1"],
+                      }
+                    : { snapshotToken: null },
                 nativeText:
                   "Injected native handoff, not live inference or remote writes.",
               };
@@ -1574,6 +1605,27 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             },
           });
           let outcome: Awaited<ReturnType<typeof tick>> | undefined;
+          if (mode === "worker-late-risk") {
+            const calls = vi.mocked(run).mock.calls.length;
+            await runLocalOrchestrationPass({
+              configuration: config,
+              store: f.store,
+              tick: async (context) => {
+                outcome = await tick({ ...context, journalPath: f.filename });
+              },
+            });
+            expect(outcome).toMatchObject({
+              postPublication: { state: "waiting" },
+            });
+            expect(observedHeads).toEqual([head, head]);
+            expect(riskComments).toHaveLength(1);
+            expect(pushes).toBe(0);
+            expect(vi.mocked(run).mock.calls).toHaveLength(calls);
+            expect(
+              issueLimitsRecordSchema.parse(f.store.read(limitsKey).value),
+            ).toEqual(historical);
+            return;
+          }
           if (mode === "worker-pause") {
             let finished!: () => void;
             let failed!: (error: unknown) => void;

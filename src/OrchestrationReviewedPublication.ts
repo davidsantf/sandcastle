@@ -328,17 +328,17 @@ export async function publishReviewedWorkspaceImplementation(
       }
       journal.renew(lease!, 660_000);
     };
-    const assertCurrent = async () => {
+    const assertCurrent = async (checkSignal = signal) => {
       assertGuards();
       if (gate.target!.source.workflow)
-        await workflow.assertApproved(proposal, signal);
+        await workflow.assertApproved(proposal, checkSignal);
       const source = await createOrchestrationDiscoveryAdapter(
         gate.target!.source,
         options.discoveryTransport ??
           workspaceDiscoveryTransport(gate.target!.source),
         config.focus,
         retainedGithubWorkflowAdmission(previous, guarded),
-      ).refresh(proposal.source, signal);
+      ).refresh(proposal.source, checkSignal);
       if (
         source.revision !== proposal.sourceRevision ||
         humanStop(source.labels ?? []) ||
@@ -346,7 +346,7 @@ export async function publishReviewedWorkspaceImplementation(
         (await resolveOrchestrationGitRevision(
           project,
           task,
-          signal,
+          checkSignal,
           state.baseRevision,
         )) !== state.revision
       )
@@ -489,9 +489,7 @@ export async function publishReviewedWorkspaceImplementation(
           authentication: source.authentication,
           signal,
           github: options.workflowTransport,
-          beforeComment: async () => {
-            await assertCurrent();
-          },
+          beforeComment: assertCurrent,
         });
     }
     return {

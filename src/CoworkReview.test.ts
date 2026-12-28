@@ -553,6 +553,31 @@ describe("staged review evidence, not worker approval", () => {
       );
     }
   });
+  it("reviews repository dot-directories without admitting non-canonical paths", async () => {
+    const changedFiles = [
+      ".github/workflows/check.yml",
+      ".sandcastle/config.ts",
+    ];
+    expect(
+      (
+        await runCoworkReview(
+          { ...context, changedFiles },
+          policy,
+          fakeHost().host,
+        )
+      ).state,
+    ).toBe("ready");
+    for (const path of ["../outside", "src//file", "src/./file", "/absolute"])
+      expect(
+        (
+          await runCoworkReview(
+            { ...context, changedFiles: [path] },
+            policy,
+            fakeHost().host,
+          )
+        ).state,
+      ).toBe("blocked");
+  });
   it("rejects mismatched binding and empty evidence scope", async () => {
     for (const bad of [
       { revision: "f".repeat(40) },

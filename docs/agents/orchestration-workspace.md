@@ -597,9 +597,12 @@ deployment, uploads or broader edits.
 Native GitHub publication and configured PR follow-up record a **label-only risk
 tier** in a PR conversation comment. Each comment includes the exact head,
 target, merge base and reason. A new observed head or target gets a new
-assessment; old comments are historical. Sandcastle reads committed Git numstat
-using the installed host's policy and merge-base attributes, not rules or
-attributes from the candidate checkout. Sensitive paths (including substring
+assessment; old comments are historical. The worker refreshes evidence before
+starting native observation and after its own verified pushes. An external push
+that does not produce a native handoff is picked up when the next observation
+starts, including after the current service pass expires. Sandcastle reads
+committed Git numstat using the installed host's policy and merge-base
+attributes, not rules or attributes from the candidate checkout. Sensitive paths (including substring
 matches), classifier/rule or attribute changes, test line removals, renames,
 binary or unavailable diffs, changes of at least 500 lines, and more than 500
 file entries are high risk.

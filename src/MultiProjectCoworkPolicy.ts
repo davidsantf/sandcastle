@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { runCoworkReview, runCoworkStageCritic } from "./CoworkReview.js";
+import { isCoworkReviewPath } from "./CoworkReviewContract.js";
 import type {
   CoworkCriticStage,
   CoworkModelIdentity,
@@ -117,17 +118,10 @@ const classificationSchema = z
     author: z.object({ id: identity, family: identity }).strict(),
     risk: z.enum(["ordinary", "critical"]),
     changedFiles: z
-      .array(identity)
+      .array(z.string().refine(isCoworkReviewPath))
       .min(1)
       .max(10000)
-      .refine(
-        (files) =>
-          new Set(files).size === files.length &&
-          files.every(
-            (file) =>
-              !file.split("/").some((part) => part === "." || part === ".."),
-          ),
-      ),
+      .refine((files) => new Set(files).size === files.length),
   })
   .strict();
 
