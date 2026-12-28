@@ -71,6 +71,16 @@ export interface CoworkReviewContext {
   readonly risk: "ordinary" | "critical";
 }
 
+export function isCoworkReviewPath(value: string): boolean {
+  return (
+    value.length <= 200 &&
+    !/[\p{Cc}\\:]/u.test(value) &&
+    value
+      .split("/")
+      .every((part) => part.length > 0 && !/[. ]$/.test(part))
+  );
+}
+
 export interface CoworkReviewRequest {
   readonly context: CoworkReviewContext;
   readonly pass: CoworkReviewPass;

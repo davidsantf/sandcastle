@@ -99,7 +99,17 @@ export { runMultiProjectCoworkDemo } from "./MultiProjectCoworkDemo.js";
 export { runMultiProjectEntrypoint } from "./MultiProjectEntrypoint.js";
 export type { MultiProjectHostConfiguration } from "./MultiProjectEntrypoint.js";
 export { createMultiProjectSandcastleHost } from "./MultiProjectHostFactory.js";
-export { createCoworkOrchestrationHost } from "./MultiProjectCoworkPolicy.js";
+export {
+  createCoworkOrchestrationHost,
+  createGitCoworkClassifier,
+} from "./MultiProjectCoworkPolicy.js";
+export { classifyPrRisk, readGitPrRisk } from "./OrchestrationPrRisk.js";
+export type {
+  GitPrRiskEvidence,
+  PrRiskClassification,
+  PrRiskTier,
+  RiskNumstatRow,
+} from "./OrchestrationPrRisk.js";
 export type {
   CoworkOrchestrationClassification,
   CoworkOrchestrationProducerEvidence,

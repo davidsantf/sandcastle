@@ -594,6 +594,25 @@ finished-before-PR circular gate. Pending/missing/failed checks, final review or
 final policy still prevent completion. Publication does not authorize merge,
 deployment, uploads or broader edits.
 
+Host integrations can call `readGitPrRisk(repositoryRoot, targetRevision,
+headRevision, signal)` with exact revisions to collect an **informational risk
+tier** and reason. The result includes the verified head, pinned target and
+merge base when available, or a conservative high tier when the inventory
+cannot be verified. The stock native flow does not call the API or post risk
+comments. Integrations should collect and record risk separately from mandatory
+readiness, validation and PR observation. Sandcastle reads Git numstat using
+the installed host's policy and merge-base attributes, not rules or attributes
+from the candidate checkout. Sensitive paths (including substring matches),
+classifier/rule or attribute changes, test line removals, renames,
+binary or unavailable diffs, changes of at least 500 lines, and more than 500
+file entries are high risk.
+Other documentation-only changes are low; for remaining changes 100 to 499
+changed lines are medium, and smaller changes are low. The tier does not change
+approval, review, validation, or merge policy. An embedding Cowork host
+can supply `createGitCoworkClassifier(identifyAuthor)` to its existing `classify`
+callback: high maps to `critical`, low and medium to `ordinary`. This is not
+enabled by default for Cowork.
+
 The built-in publisher uses installed Git plus the existing named `gh` account
 selection or Azure CLI identity-bound ADO credential. GitHub/ADO REST calls create
 the PR and independently read its repository, author, branches, draft status,

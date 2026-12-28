@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { runCoworkReview, runCoworkStageCritic } from "./CoworkReview.js";
+import { isCoworkReviewPath } from "./CoworkReviewContract.js";
 import type {
   CoworkCriticStage,
   CoworkModelIdentity,
@@ -10,6 +11,7 @@ import type {
   CoworkStageCriticHost,
 } from "./CoworkReviewContract.js";
 import type { CoworkGovernanceResult } from "./CoworkGovernanceContract.js";
+import { readGitPrRisk } from "./OrchestrationPrRisk.js";
 import type {
   MultiProjectHost,
   OrchestrationHostRunContext,
@@ -81,6 +83,33 @@ export interface CoworkOrchestrationHostOptions {
   };
 }
 
+/** Optional default for a host that independently identifies the implementation author. */
+export function createGitCoworkClassifier(
+  identifyAuthor: (
+    request: OrchestrationWorkerRequest,
+    revision: string,
+    signal: AbortSignal,
+  ) => Promise<CoworkModelIdentity>,
+): CoworkOrchestrationHostOptions["classify"] {
+  return async (request, revision, signal) => {
+    const evidence = await readGitPrRisk(
+      request.project.repositoryRoot,
+      request.baseRevision,
+      revision,
+      signal,
+    );
+    if (!evidence.changedFiles.length)
+      throw new Error(
+        `Cowork classification requires changed-file evidence: ${evidence.reason}`,
+      );
+    return {
+      author: await identifyAuthor(request, revision, signal),
+      risk: evidence.tier === "high" ? "critical" : "ordinary",
+      changedFiles: evidence.changedFiles,
+    };
+  };
+}
+
 const sha = z.string().regex(/^[a-f0-9]{64}$/);
 const revisionSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const identity = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/);
@@ -89,17 +118,10 @@ const classificationSchema = z
     author: z.object({ id: identity, family: identity }).strict(),
     risk: z.enum(["ordinary", "critical"]),
     changedFiles: z
-      .array(identity)
+      .array(z.string().refine(isCoworkReviewPath))
       .min(1)
       .max(10000)
-      .refine(
-        (files) =>
-          new Set(files).size === files.length &&
-          files.every(
-            (file) =>
-              !file.split("/").some((part) => part === "." || part === ".."),
-          ),
-      ),
+      .refine((files) => new Set(files).size === files.length),
   })
   .strict();
 
