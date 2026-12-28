@@ -460,6 +460,7 @@ async function fixture(
     githubWorkflowTransport?: NonNullable<
       Parameters<typeof createWorkspaceNativeTick>[0]
     >["githubWorkflowTransport"],
+    testSignal?: AbortSignal,
   ) => {
     const activeTick =
       lifecycleHost || githubWorkflowTransport
@@ -479,7 +480,11 @@ async function fixture(
       configuration: activeConfiguration,
       store,
       tick: async (context) => {
-        result = await activeTick({ ...context, journalPath: filename });
+        result = await activeTick({
+          ...context,
+          journalPath: filename,
+          ...(testSignal ? { signal: testSignal } : {}),
+        });
       },
     });
     return { result, status };
@@ -1200,6 +1205,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "worker-external-head",
     "worker-risk-head-race",
     "worker-risk-deadline",
+    "worker-risk-preflight-deadline",
     "worker-preparation",
     "worker-preparation-admitted",
     "worker-pause",
@@ -1346,7 +1352,9 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         };
         let currentHead = head;
         const headRace = mode === "worker-risk-head-race";
-        const lostRiskReceipt = mode === "worker-late-risk" || headRace;
+        const preflightDeadline = mode === "worker-risk-preflight-deadline";
+        const lostRiskReceipt =
+          mode === "worker-late-risk" || headRace || preflightDeadline;
         const externalHead =
           mode === "worker-external-head" || headRace
             ? git(
@@ -1387,18 +1395,22 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
               if (endpoint === "graphql" && method === "POST") {
                 riskIdentityReads++;
                 if (headRace) currentHead = externalHead;
-                else if (riskIdentityReads === 1)
+                else if (!preflightDeadline && riskIdentityReads === 1)
                   throw new Error("Injected risk comment identity timeout");
                 return {
                   data: {
                     nodes: [
                       {
                         id: "IC_1",
-                        body: headRace
-                          ? "Genuine reviewer feedback"
-                          : riskComments[0],
+                        body:
+                          headRace || preflightDeadline
+                            ? "Genuine reviewer feedback"
+                            : riskComments[0],
                         author: {
-                          login: headRace ? "reviewer" : "fixture-account",
+                          login:
+                            headRace || preflightDeadline
+                              ? "reviewer"
+                              : "fixture-account",
                         },
                         issue: {
                           number: 91,
@@ -1408,6 +1420,17 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                     ],
                   },
                 };
+              }
+              if (
+                preflightDeadline &&
+                interruptRisk &&
+                riskIdentityReads &&
+                endpoint.endsWith("/pulls/91")
+              ) {
+                interruptRisk();
+                throw new Error(
+                  "Injected deadline during required begin preflight",
+                );
               }
             }
             if (
@@ -1618,32 +1641,38 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             ownReplies: [],
           };
           const cursorKey = prWorkerKey(config.id, lifecycle.proposalId);
-          if (mode === "worker-late-risk")
-            expect(
-              f.store.compareAndSwap(
-                cursorKey,
-                0,
-                {
-                  configurationDigest: digest(config),
-                  proposalId: lifecycle.proposalId,
-                  pullRequest: 91,
-                  state: "interrupted",
-                  pendingAcknowledgment,
-                  failures: [],
-                },
-                {
-                  kind: "fixture-unconfirmed-ack",
-                  at: new Date().toISOString(),
-                },
-              ),
-            ).toBe(true);
           let pushes = 0;
+          let acknowledgments = 0;
+          let optionalReadsBeforeAck = 0;
+          const originalGithub = github.getMockImplementation()!;
+          if (mode === "worker-late-risk")
+            github.mockImplementation(async (endpoint, method, body) => {
+              if (
+                endpoint.startsWith("repos/fixture/api/issues/91/comments?") &&
+                acknowledgments === 0
+              )
+                optionalReadsBeforeAck++;
+              return originalGithub(endpoint, method, body);
+            });
           const tick = createWorkspaceNativeTick({
             githubWorkflowTransport: github,
             invoke: run,
             prObserver: async (request) => {
-              if (mode === "worker-late-risk")
+              if (request.acknowledgmentOnly) {
                 expect(request.acknowledgment).toEqual(pendingAcknowledgment);
+                expect(request.ignoredThreadIds).toEqual(["IC_1"]);
+                acknowledgments++;
+                return {
+                  schemaVersion: 1,
+                  outcome: "acknowledged",
+                  feedback: {
+                    acknowledgedSnapshotToken:
+                      pendingAcknowledgment.snapshotToken,
+                    pullRequestStatus: "active",
+                  },
+                  nativeText: "Injected native acknowledgment",
+                };
+              }
               expect(request.ignoredThreadIds).toEqual(
                 riskComments
                   .map((_, index) => `IC_${index + 1}`)
@@ -1681,12 +1710,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                           : "risk-only-fixture",
                         changedThreadIds: ["IC_1"],
                       }
-                    : mode === "worker-late-risk"
-                      ? {
-                          acknowledgedSnapshotToken:
-                            pendingAcknowledgment.snapshotToken,
-                        }
-                      : { snapshotToken: null },
+                    : { snapshotToken: null },
                 nativeText:
                   "Injected native handoff, not live inference or remote writes.",
               };
@@ -1702,6 +1726,40 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             },
           });
           let outcome: Awaited<ReturnType<typeof tick>> | undefined;
+          if (preflightDeadline) {
+            const deadline = new AbortController();
+            interruptRisk = () =>
+              deadline.abort(new Error("fixture pass deadline"));
+            const calls = vi.mocked(run).mock.calls.length;
+            const status = await runLocalOrchestrationPass({
+              configuration: config,
+              store: f.store,
+              tick: async (context) => {
+                outcome = await tick({
+                  ...context,
+                  journalPath: f.filename,
+                  signal: deadline.signal,
+                  settlementSignal: deadline.signal,
+                });
+              },
+            });
+            expect(status).toMatchObject({ passes: 1 });
+            expect(outcome).toMatchObject({
+              postPublication: {
+                state: "interrupted",
+                diagnostic: expect.stringContaining("preflight interrupted"),
+              },
+            });
+            expect(f.store.read(cursorKey).value).toMatchObject({
+              state: "handoff",
+              handoff: { feedback: { snapshotToken: "risk-only-fixture" } },
+            });
+            expect(vi.mocked(run).mock.calls).toHaveLength(calls);
+            expect(
+              issueLimitsRecordSchema.parse(f.store.read(limitsKey).value),
+            ).toEqual(historical);
+            return;
+          }
           if (lostRiskReceipt || mode === "worker-external-head") {
             const calls = vi.mocked(run).mock.calls.length;
             const pass = () =>
@@ -1725,12 +1783,25 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
               expect(f.store.read(cursorKey).value).toMatchObject({
                 state: "handoff",
                 handoff: { feedback: { snapshotToken: "risk-only-fixture" } },
-                pendingAcknowledgment,
               });
               expect(observedHeads).toEqual([head]);
+              const held = f.store.read(cursorKey);
+              expect(
+                f.store.compareAndSwap(
+                  cursorKey,
+                  held.version,
+                  { ...held.value!, pendingAcknowledgment },
+                  {
+                    kind: "fixture-unconfirmed-ack",
+                    at: new Date().toISOString(),
+                  },
+                ),
+              ).toBe(true);
               await pass();
               expect(riskIdentityReads).toBe(2);
               expect(riskComments).toHaveLength(1);
+              expect(acknowledgments).toBe(1);
+              expect(optionalReadsBeforeAck).toBe(0);
               expect(f.store.read(cursorKey).value).not.toHaveProperty(
                 "pendingAcknowledgment",
               );
@@ -2944,6 +3015,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     async (provider, repair) => {
       const f = await publicationFixture(provider, undefined, repair, true);
       const riskComments: string[] = [];
+      const riskDeadline = new AbortController();
       const github: NonNullable<Parameters<typeof f.pass>[2]> = async (
         endpoint,
         method,
@@ -2952,6 +3024,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         if (endpoint.endsWith("/issues/91/comments") && method === "POST") {
           const { body: text } = z.object({ body: z.string() }).parse(body);
           const id = riskComments.push(text);
+          if (!repair) riskDeadline.abort(new Error("fixture risk deadline"));
           return {
             id,
             node_id: `IC_${id}`,
@@ -2981,7 +3054,13 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           },
         };
       };
-      const pass = () => f.pass(f.configuration, undefined, github);
+      const pass = () =>
+        f.pass(
+          f.configuration,
+          undefined,
+          github,
+          !riskDeadline.signal.aborted ? riskDeadline.signal : undefined,
+        );
       const selected = vi
         .spyOn(nativePublisher, "createNativeChangeRequestPublisher")
         .mockReturnValue(f.publisher);
@@ -2994,7 +3073,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           publicationOnly: true,
         });
         expect(f.lifecycleHost.assessPhase).not.toHaveBeenCalled();
-        await pass();
+        const advancing = await pass();
         const held = await pass();
         expect(held.result!.lifecycles[0]!.tasks[0]).toMatchObject({
           stage: "verify",
@@ -3025,6 +3104,11 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         expect(f.publisher.create).toHaveBeenCalledOnce();
         expect(vi.mocked(run)).toHaveBeenCalledTimes(repair ? 4 : 2);
         expect(riskComments).toHaveLength(provider === "github" ? 1 : 0);
+        if (provider === "github" && !repair) {
+          expect(riskDeadline.signal.aborted).toBe(true);
+          expect(advancing.status.passes).toBe(1);
+          expect(advancing.result).toBeDefined();
+        }
         if (provider === "github") {
           expect(riskComments[0]).toContain("risk: low");
           expect(riskComments[0]).toContain(

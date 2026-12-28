@@ -11,6 +11,7 @@ import {
   prFollowupKey,
   prFollowupRecordSchema,
   runWorkspacePrFollowup,
+  InterruptedNativePrPreflight,
   StaleNativePrHandoff,
 } from "./OrchestrationPrFollowup.js";
 import {
@@ -20,9 +21,9 @@ import {
 import { createGithubAccountEnvironment } from "./OrchestrationGithubAccount.js";
 import {
   capturedNativeThreadIds,
-  structuredNativeThreadIds,
   readNativePrThreadPlan,
   settleNativePrFeedback,
+  structuredNativeThreadIds,
 } from "./OrchestrationPrFeedbackEffects.js";
 import { checkNativePrFeedback } from "./OrchestrationPrFollowup.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
@@ -30,6 +31,7 @@ import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
 import {
   findCapturedNativeRiskThreads,
   recordNativePrRisk,
+  recordedNativeRiskThreads,
 } from "./OrchestrationPrRiskEvidence.js";
 import type { run } from "./run.js";
 
@@ -97,6 +99,7 @@ export type NativePrObserver = (request: {
   signal: AbortSignal;
   environment: NodeJS.ProcessEnv;
   acknowledgment?: Record<string, unknown>;
+  acknowledgmentOnly?: boolean;
   ignoredThreadIds?: readonly string[];
   spawned(pid: number): void;
 }) => Promise<ReturnType<typeof decodeNativePrObservation>>;
@@ -147,6 +150,7 @@ export const observeNativePr: NativePrObserver = async (request) => {
       })
       .parse(request.acknowledgment);
     args.push("--acknowledge-snapshot", ack.snapshotToken);
+    if (request.acknowledgmentOnly) args.push("--ack-only");
     for (const thread of ack.completedThreadIds)
       args.push("--completed-thread", String(thread));
     for (const thread of ack.deferredThreadIds)
@@ -466,6 +470,14 @@ export async function runWorkspacePrWorker(
               if (!controlChanged()) restartObservation();
               continue;
             }
+            if (error instanceof InterruptedNativePrPreflight) {
+              if (controlChanged()) continue;
+              return {
+                state: "interrupted" as const,
+                diagnostic:
+                  "Native admission preflight interrupted before any repair reservation; exact handoff and acknowledgment retained",
+              };
+            }
             if (
               !(
                 error instanceof Error &&
@@ -598,39 +610,45 @@ export async function runWorkspacePrWorker(
         }
       }
       const pr = await current();
-      const ignoredThreadIds = await recordNativePrRisk({
-        ...riskPr,
-        repositoryRoot: catalog.projects[0]!.repositoryRoot,
-        headBranch: task.branch,
-        targetBranch: rule.targetBranch,
-        expectedHead: pr.head.sha,
-        canPublish: () =>
-          evaluateOrchestrationFocus(config.focus, {
-            projectId: task.projectId,
-            action: "publish-pr",
-            ...proposal.source.scope,
-          }).allowed && !controlChanged(),
-        beforeComment: async (riskSignal) => {
-          const issue = z
-            .object({
-              state: z.literal("open"),
-              labels: z.array(z.object({ name: z.string() })),
-            })
-            .parse(
-              await api(
-                `${endpoint}/issues/${proposal.source.id}`,
-                "GET",
-                undefined,
-                riskSignal,
-                authentication,
-              ),
-            );
-          if (
-            humanStop([...task.labels, ...issue.labels.map(({ name }) => name)])
-          )
-            throw new Error("Issue requires human intervention");
-        },
-      });
+      const acknowledgmentOnly = watch.pendingAcknowledgment !== undefined;
+      const ignoredThreadIds = acknowledgmentOnly
+        ? recordedNativeRiskThreads(riskPr)
+        : await recordNativePrRisk({
+            ...riskPr,
+            repositoryRoot: catalog.projects[0]!.repositoryRoot,
+            headBranch: task.branch,
+            targetBranch: rule.targetBranch,
+            expectedHead: pr.head.sha,
+            canPublish: () =>
+              evaluateOrchestrationFocus(config.focus, {
+                projectId: task.projectId,
+                action: "publish-pr",
+                ...proposal.source.scope,
+              }).allowed && !controlChanged(),
+            beforeComment: async (riskSignal) => {
+              const issue = z
+                .object({
+                  state: z.literal("open"),
+                  labels: z.array(z.object({ name: z.string() })),
+                })
+                .parse(
+                  await api(
+                    `${endpoint}/issues/${proposal.source.id}`,
+                    "GET",
+                    undefined,
+                    riskSignal,
+                    authentication,
+                  ),
+                );
+              if (
+                humanStop([
+                  ...task.labels,
+                  ...issue.labels.map(({ name }) => name),
+                ])
+              )
+                throw new Error("Issue requires human intervention");
+            },
+          });
       if (controlChanged())
         return {
           state: "paused" as const,
@@ -664,6 +682,7 @@ export async function runWorkspacePrWorker(
               context.signal,
             ),
         acknowledgment: watch.pendingAcknowledgment,
+        acknowledgmentOnly,
         ignoredThreadIds: [
           ...new Set([...ignoredThreadIds, ...lateRiskThreads]),
         ],
@@ -714,6 +733,22 @@ export async function runWorkspacePrWorker(
           : {}),
       };
       write();
+      if (
+        acknowledgmentOnly &&
+        result.outcome === "acknowledged" &&
+        !watch.pendingAcknowledgment &&
+        !["completed", "abandoned"].includes(
+          String(result.feedback.pullRequestStatus),
+        )
+      ) {
+        if (context.signal.aborted)
+          return {
+            state: "interrupted" as const,
+            diagnostic:
+              "Native acknowledgment settled; observation resumes next pass",
+          };
+        continue;
+      }
       if (result.outcome !== "handed_off")
         return {
           state: result.outcome,

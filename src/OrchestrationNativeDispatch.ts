@@ -293,6 +293,7 @@ export function createWorkspaceNativeDispatcher(options: {
   });
   const read = (id: string) =>
     readNativeDispatchBinding(store, configuration.id, id);
+  const riskReports: Array<() => Promise<unknown>> = [];
   const advance = async (id: string, signal: AbortSignal) => {
     if (!available)
       throw new Error("Native dispatch requires the fenced same-file journal");
@@ -1278,21 +1279,26 @@ export function createWorkspaceNativeDispatcher(options: {
         state.revision &&
         target?.source.hub.kind === "github" &&
         target.source.authentication?.kind === "github-cli"
-      )
-        await recordNativePrRisk({
-          store,
-          namespace: configuration.id,
-          repository: target.source.hub.repository,
-          repositoryRoot: project.repositoryRoot,
-          pullRequest: state.pullRequest,
-          headBranch: target.headBranch,
-          targetBranch: target.targetBranch,
-          expectedHead: state.revision,
-          authentication: target.source.authentication,
-          signal,
-          github: options.github,
-          beforeComment: assertCurrent,
-        });
+      ) {
+        const { pullRequest, revision } = state;
+        const { authentication } = target.source;
+        riskReports.push(() =>
+          recordNativePrRisk({
+            store,
+            namespace: configuration.id,
+            repository: target.source.hub.repository,
+            repositoryRoot: project.repositoryRoot,
+            pullRequest,
+            headBranch: target.headBranch,
+            targetBranch: target.targetBranch,
+            expectedHead: revision,
+            authentication,
+            signal,
+            github: options.github,
+            beforeComment: assertCurrent,
+          }),
+        );
+      }
       return result;
     } finally {
       journal.close();
@@ -1300,6 +1306,12 @@ export function createWorkspaceNativeDispatcher(options: {
   };
   return {
     available,
+    async reportRisk() {
+      for (const report of riskReports.splice(0)) {
+        if (context.signal.aborted) break;
+        await report();
+      }
+    },
     async dispatch(
       item: OrchestrationDiscoveredItem,
       proposal: OrchestrationProposal,

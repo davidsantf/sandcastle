@@ -45,6 +45,24 @@ const record = z.array(
 const riskKey = (namespace: string, repository: string, pullRequest: number) =>
   `native-pr-risk/${digest([namespace, repository.toLowerCase(), pullRequest])}`;
 
+export function recordedNativeRiskThreads(options: RiskPr): string[] {
+  const key = riskKey(
+    options.namespace,
+    options.repository,
+    options.pullRequest,
+  );
+  const prior = record.safeParse(options.store.read(key).value ?? []);
+  if (!prior.success) {
+    process.emitWarning("Invalid retained native PR risk evidence", {
+      code: "SANDCASTLE_PR_RISK",
+    });
+    return [];
+  }
+  return prior.data.flatMap((row) =>
+    row.state === "published" ? [row.threadId] : [],
+  );
+}
+
 async function classifyRevision(
   repositoryRoot: string,
   binding: { head: string; target: string },

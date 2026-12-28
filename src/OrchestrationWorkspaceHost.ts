@@ -665,6 +665,7 @@ export function createWorkspaceNativeTick(
         "Native lifecycle is admitted, not complete: inspect retained task state; independent proof, acceptance and publication gates remain enforced.",
       );
     }
+    await dispatcher.reportRisk();
     return {
       status:
         readiness && !readiness.executionReady

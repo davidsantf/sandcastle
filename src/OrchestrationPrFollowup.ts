@@ -217,6 +217,7 @@ export function assertNativeFeedbackUnchanged(result: unknown) {
 
 /** Native finish-pr owns observation and acknowledgment; this command owns bounded local repair admission. */
 export class StaleNativePrHandoff extends Error {}
+export class InterruptedNativePrPreflight extends Error {}
 
 export async function runWorkspacePrFollowup(
   database: string,
@@ -442,23 +443,36 @@ export async function runWorkspacePrFollowup(
       historicalWork: true,
     });
     if (command.action === "begin") {
-      const pr = await currentPr();
-      if (
-        pr.head.sha !== command.expectedHead ||
-        pr.base.sha !== command.targetRevision
-      )
-        throw new StaleNativePrHandoff(
-          "Fresh native handoff and exact remote/local head/target required",
-        );
-      if (
-        pr.mergeable === null ||
-        (await git("rev-parse", `refs/heads/${task.branch}`)) !==
-          (command.localHead ?? command.expectedHead) ||
-        command.handoff.outcome !== "handed_off"
-      )
-        throw new Error(
-          "Fresh native handoff and exact remote/local head/target required",
-        );
+      const pr = await (async () => {
+        try {
+          const remote = await currentPr();
+          if (
+            remote.head.sha !== command.expectedHead ||
+            remote.base.sha !== command.targetRevision
+          )
+            throw new StaleNativePrHandoff(
+              "Fresh native handoff and exact remote/local head/target required",
+            );
+          if (
+            remote.mergeable === null ||
+            (await git("rev-parse", `refs/heads/${task.branch}`)) !==
+              (command.localHead ?? command.expectedHead) ||
+            command.handoff.outcome !== "handed_off"
+          )
+            throw new Error(
+              "Fresh native handoff and exact remote/local head/target required",
+            );
+          signal.throwIfAborted();
+          return remote;
+        } catch (error) {
+          if (signal.aborted)
+            throw new InterruptedNativePrPreflight(
+              "PR follow-up preflight interrupted before repair reservation",
+              { cause: error },
+            );
+          throw error;
+        }
+      })();
       const index = z
         .array(z.string())
         .parse(guarded.read(indexKey).value ?? []);
