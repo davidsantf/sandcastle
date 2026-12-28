@@ -30,6 +30,56 @@ const recordSchema = z.object({
     }),
   ),
 });
+/** Scrubbed, offline-leaning environment shared by host-run local checks. */
+export function hostValidationEnvironment(): Record<string, string> {
+  const environment: Record<string, string> = Object.fromEntries(
+    Object.keys(process.env).map((name) => [name, ""]),
+  );
+  for (const name of [
+    "PATH",
+    "Path",
+    "SystemRoot",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+  ])
+    if (process.env[name]) environment[name] = process.env[name]!;
+  Object.assign(environment, {
+    PYTHONDONTWRITEBYTECODE: "1",
+    PYTHONNOUSERSITE: "1",
+    NPM_CONFIG_OFFLINE: "true",
+    UV_OFFLINE: "1",
+    GIT_CONFIG_NOSYSTEM: "1",
+  });
+  return environment;
+}
+
+/** A check is passed/failed only with a nonzero-scope receipt matching its exit code. */
+export function readHostValidationReceipt(result: {
+  exitCode: number;
+  stdout: string;
+}) {
+  const parsed = receiptSchema.safeParse(
+    (() => {
+      try {
+        return JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1) ?? "");
+      } catch {
+        return undefined;
+      }
+    })(),
+  );
+  const valid =
+    parsed.success &&
+    parsed.data.evaluatedScope > 0 &&
+    (result.exitCode === 0) === (parsed.data.state === "passed");
+  return {
+    valid,
+    state: valid ? parsed.data.state : ("unknown" as const),
+    evaluatedScope: parsed.success ? parsed.data.evaluatedScope : 0,
+  };
+}
+
 export const nativeValidationKey = (workspaceId: string, proposalId: string) =>
   `native-local-validation/${digest([workspaceId, proposalId])}`;
 export function readNativeLocalValidation(
@@ -93,26 +143,7 @@ export async function runNativeLocalValidation(options: {
   const snapshot = path.join(temporary, "snapshot");
   const hooks = path.join(temporary, "hooks");
   await mkdir(hooks);
-  const environment: Record<string, string> = Object.fromEntries(
-    Object.keys(process.env).map((name) => [name, ""]),
-  );
-  for (const name of [
-    "PATH",
-    "Path",
-    "SystemRoot",
-    "SYSTEMROOT",
-    "TEMP",
-    "TMP",
-    "TMPDIR",
-  ])
-    if (process.env[name]) environment[name] = process.env[name]!;
-  Object.assign(environment, {
-    PYTHONDONTWRITEBYTECODE: "1",
-    PYTHONNOUSERSITE: "1",
-    NPM_CONFIG_OFFLINE: "true",
-    UV_OFFLINE: "1",
-    GIT_CONFIG_NOSYSTEM: "1",
-  });
+  const environment = hostValidationEnvironment();
   const handle = await noSandbox({ maxOutputTailChars: 16000 }).create({
     worktreePath: options.repositoryRoot,
     env: environment,
@@ -157,21 +188,8 @@ export async function runNativeLocalValidation(options: {
         snapshot,
         check.timeoutMs,
       );
-      const parsed = receiptSchema.safeParse(
-        (() => {
-          try {
-            return JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1) ?? "");
-          } catch {
-            return undefined;
-          }
-        })(),
-      );
-      const valid =
-        parsed.success &&
-        parsed.data.evaluatedScope > 0 &&
-        (result.exitCode === 0) === (parsed.data.state === "passed");
-      const evaluatedScope = parsed.success ? parsed.data.evaluatedScope : 0;
-      const state = valid ? parsed.data.state : "unknown";
+      const { valid, state, evaluatedScope } =
+        readHostValidationReceipt(result);
       record.checks.push({
         name: check.label,
         state,
