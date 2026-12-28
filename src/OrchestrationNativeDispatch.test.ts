@@ -1206,6 +1206,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "worker-external-head",
     "worker-risk-head-race",
     "worker-risk-deadline",
+    "worker-risk-credential-deadline",
     "worker-risk-preflight-deadline",
     "worker-preparation",
     "worker-preparation-admitted",
@@ -1656,6 +1657,65 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             ownReplies: [],
           };
           const cursorKey = prWorkerKey(config.id, lifecycle.proposalId);
+          if (mode === "worker-risk-credential-deadline") {
+            const deadline = new AbortController();
+            const credential = vi
+              .spyOn(githubAccount, "createGithubAccountEnvironment")
+              .mockReturnValue(async () => {
+                expect(riskComments).toHaveLength(1);
+                deadline.abort(new Error("fixture observer setup deadline"));
+                throw deadline.signal.reason;
+              });
+            const pass = (retry: boolean) =>
+              runLocalOrchestrationPass({
+                configuration: config,
+                store: f.store,
+                tick: async (context) => {
+                  const result = await runWorkspacePrWorker(
+                    {
+                      ...context,
+                      journalPath: f.filename,
+                      ...(retry ? {} : { signal: deadline.signal }),
+                    },
+                    lifecycle.proposalId,
+                    {
+                      github,
+                      ...(retry
+                        ? {
+                            observe: async (request) => {
+                              expect(request.ignoredThreadIds).toEqual(["IC_1"]);
+                              request.spawned(process.pid);
+                              return {
+                                schemaVersion: 1,
+                                outcome: "waiting",
+                                feedback: {},
+                                nativeText: "",
+                              };
+                            },
+                          }
+                        : {}),
+                    },
+                  );
+                  expect(result.state).toBe(retry ? "waiting" : "interrupted");
+                },
+              });
+            expect(await pass(false)).toMatchObject({ passes: 1 });
+            expect(credential).toHaveBeenCalledOnce();
+            expect(f.store.read(cursorKey).value).toMatchObject({
+              state: "interrupted",
+              deferRiskUntilObservation: true,
+            });
+            github.mockClear();
+            expect(await pass(true)).toMatchObject({ passes: 1 });
+            expect(github.mock.calls.map(([endpoint]) => endpoint)).toEqual([
+              "repos/fixture/api/pulls/91",
+            ]);
+            expect(f.store.read(cursorKey).value).not.toHaveProperty(
+              "deferRiskUntilObservation",
+            );
+            expect(f.store.read(limitsKey).value).toEqual(historical);
+            return;
+          }
           let pushes = 0;
           let acknowledgments = 0;
           let optionalReadsBeforeAck = 0;

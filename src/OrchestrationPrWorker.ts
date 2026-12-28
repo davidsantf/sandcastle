@@ -434,23 +434,10 @@ export async function runWorkspacePrWorker(
           throw new Error("Issue requires human intervention");
       },
     });
-  const reportWithoutStarvingObservation = async (
-    head: string,
-    target: string,
-  ) => {
+  const reportWithObservationBackoff = (head: string) => {
     watch = { ...watch, deferRiskUntilObservation: true };
     write();
-    const threads = await reportRisk(head);
-    if (
-      !context.signal.aborted &&
-      !controlChanged() &&
-      hasRecordedNativeRiskHead(riskPr, head, target, true)
-    ) {
-      const { deferRiskUntilObservation: _, ...cursor } = watch;
-      watch = cursor;
-      write();
-    }
-    return threads;
+    return reportRisk(head);
   };
   try {
     for (;;) {
@@ -678,7 +665,7 @@ export async function runWorkspacePrWorker(
       const ignoredThreadIds =
         acknowledgmentOnly || watch.deferRiskUntilObservation
           ? recordedNativeRiskThreads(riskPr)
-          : await reportWithoutStarvingObservation(pr.head.sha, pr.base.sha);
+          : await reportWithObservationBackoff(pr.head.sha);
       if (controlChanged())
         return {
           state: "paused" as const,
@@ -689,6 +676,24 @@ export async function runWorkspacePrWorker(
           state: "interrupted" as const,
           diagnostic:
             "Worker execution window ended before observation; feedback settlement and any pending acknowledgment are retained",
+        };
+      const environment = options.observe
+        ? {}
+        : await createGithubAccountEnvironment(authentication)(context.signal)
+            .catch((error: unknown) => {
+              if (!context.signal.aborted) throw error;
+              return null;
+            });
+      if (controlChanged())
+        return {
+          state: "paused" as const,
+          diagnostic: "Service control changed; no new PR observation admitted",
+        };
+      if (environment === null || context.signal.aborted)
+        return {
+          state: "interrupted" as const,
+          diagnostic:
+            "Worker execution window ended during observer setup; exact acknowledgment retained",
         };
       const {
         childPid: _previousPid,
@@ -706,11 +711,7 @@ export async function runWorkspacePrWorker(
         url: `https://github.com/${source.hub.repository}/pull/${pullRequest}`,
         account: authentication.account,
         signal: context.signal,
-        environment: options.observe
-          ? {}
-          : await createGithubAccountEnvironment(authentication)(
-              context.signal,
-            ),
+        environment,
         acknowledgment: watch.pendingAcknowledgment,
         acknowledgmentOnly,
         ignoredThreadIds: [
@@ -777,13 +778,21 @@ export async function runWorkspacePrWorker(
         !watch.pendingAcknowledgment &&
         !watch.deferRiskUntilObservation
       ) {
-        await reportWithoutStarvingObservation(pr.head.sha, pr.base.sha);
+        await reportWithObservationBackoff(pr.head.sha);
         if (context.signal.aborted && !controlChanged())
           return {
             state: "interrupted" as const,
             diagnostic:
               "Native acknowledgment settled; exact new handoff retained",
           };
+        if (
+          !controlChanged() &&
+          hasRecordedNativeRiskHead(riskPr, pr.head.sha, pr.base.sha, true)
+        ) {
+          const { deferRiskUntilObservation: _, ...cursor } = watch;
+          watch = cursor;
+          write();
+        }
       }
       if (
         acknowledgmentOnly &&
