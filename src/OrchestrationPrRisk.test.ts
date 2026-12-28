@@ -127,6 +127,8 @@ describe("host-owned PR risk rules", { timeout: 30_000 }, () => {
     ).resolves.toEqual({
       tier: "low",
       reason: "Documentation-only changes",
+      headRevision: docs,
+      targetRevision: f.base,
       mergeBase: f.base,
       changedFiles: ["README.md"],
     });
@@ -188,6 +190,8 @@ describe("host-owned PR risk rules", { timeout: 30_000 }, () => {
       readGitPrRisk(f.root, f.base, head.padEnd(64, "0"), signal()),
     ).resolves.toMatchObject({
       tier: "high",
+      headRevision: null,
+      targetRevision: null,
       reason: "Git did not resolve the exact target and head commits",
     });
   });

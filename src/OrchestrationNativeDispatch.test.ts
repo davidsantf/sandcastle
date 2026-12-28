@@ -2702,24 +2702,14 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         expect(f.lifecycleHost.observe).not.toHaveBeenCalled();
         const journal = new MultiProjectJournal(f.filename);
         try {
-          const task = held.result!.lifecycles[0]!.tasks[0]!;
-          const runId = ready.result!.lifecycles[0]!.runId;
-          const { revision } = journal
-            .states(runId)
-            .find(({ key }) => key === task.key)!;
-          const base = git(f.repositoryRoot, "rev-parse", "main");
           const records = journal.readHostRecord(
-            publicationReadinessKey(runId, task.key),
+            publicationReadinessKey(
+              ready.result!.lifecycles[0]!.runId,
+              held.result!.lifecycles[0]!.tasks[0]!.key,
+            ),
           ).value;
           expect(records).toMatchObject({
-            readiness: {
-              trust: "trusted-local",
-              backendAttested: false,
-              revision,
-              evidence: expect.stringContaining(
-                `Informational risk: low (Fewer than 100 changed lines and no sensitive changes). Head: ${revision}; target: ${base}; merge base: ${base}.`,
-              ),
-            },
+            readiness: { trust: "trusted-local", backendAttested: false },
             phasePolicy: { state: "needs-human" },
           });
         } finally {

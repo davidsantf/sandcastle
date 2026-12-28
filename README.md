@@ -84,8 +84,8 @@ and [user-local service controls](docs/agents/local-orchestration-service.md).
 For an end-to-end operator runbook (installation, credential preflight,
 diagnostics, recovery, retention, limits and supported profiles), see
 [local Copilot lifecycle operations](docs/agents/local-copilot-operations.md).
-Native publication-only readiness records a [local risk tier](docs/agents/orchestration-workspace.md#native-publication-handoff)
-for the exact revision without changing review or approval requirements.
+Host integrations can opt into [revision-bound risk reporting](docs/agents/orchestration-workspace.md#native-publication-handoff)
+without changing review or approval requirements.
 GitHub sources support [linked allowed accounts](docs/agents/orchestration-workspace.md#linked-allowed-accounts):
 pin an existing named account for discovery and workflow writes, with identity
 verification and no silent fallback to another owner when access is denied.

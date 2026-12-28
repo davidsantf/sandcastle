@@ -103,6 +103,13 @@ export {
   createCoworkOrchestrationHost,
   createGitCoworkClassifier,
 } from "./MultiProjectCoworkPolicy.js";
+export { classifyPrRisk, readGitPrRisk } from "./OrchestrationPrRisk.js";
+export type {
+  GitPrRiskEvidence,
+  PrRiskClassification,
+  PrRiskTier,
+  RiskNumstatRow,
+} from "./OrchestrationPrRisk.js";
 export type {
   CoworkOrchestrationClassification,
   CoworkOrchestrationProducerEvidence,

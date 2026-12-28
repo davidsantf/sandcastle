@@ -61,7 +61,6 @@ import {
 } from "./OrchestrationNativeValidation.js";
 import type { createGithubWorkflow } from "./OrchestrationGithubWorkflow.js";
 import { retainedGithubWorkflowAdmission } from "./OrchestrationWorkflowContract.js";
-import { readGitPrRisk } from "./OrchestrationPrRisk.js";
 import {
   nativeReviewKey,
   readNativeReviewRecord,
@@ -1162,12 +1161,6 @@ export function createWorkspaceNativeDispatcher(options: {
           throw new Error(
             "Publication review does not bind to the original implementation request",
           );
-        const risk = await readGitPrRisk(
-          project.repositoryRoot,
-          request.baseRevision,
-          revision,
-          abort,
-        );
         return {
           policy: "trusted-local-reviewed",
           trust: "trusted-local",
@@ -1178,8 +1171,7 @@ export function createWorkspaceNativeDispatcher(options: {
           validationDigest: digest(validation),
           reviewDigest: digest(review),
           evidence:
-            "Explicit revisioned publication-only policy; current human approval, host-run acceptance and separate clean CLI review. Trusted-local, not backend-attested; independent phase/final proof and remote checks remain required. " +
-            `Informational risk: ${risk.tier} (${risk.reason}). Head: ${revision}; target: ${request.baseRevision ?? "unavailable"}; merge base: ${risk.mergeBase ?? "unavailable"}.`,
+            "Explicit revisioned publication-only policy; current human approval, host-run acceptance and separate clean CLI review. Trusted-local, not backend-attested; independent phase/final proof and remote checks remain required.",
         };
       },
       async afterTask(registeredProject, registeredTask, state, abort) {

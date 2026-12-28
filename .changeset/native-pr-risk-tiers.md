@@ -2,4 +2,4 @@
 "@ai-hero/sandcastle": minor
 ---
 
-Record a host-computed risk tier in native local publication readiness. Risk is informational and leaves approval, review, and validation unchanged. Cowork hosts can opt into the Git classifier through their existing review classification callback.
+Add opt-in host APIs for deterministic, revision-bound Git risk evidence. Native approval, review, validation, and publication are unchanged. Cowork hosts can opt into the classifier through their existing review classification callback.

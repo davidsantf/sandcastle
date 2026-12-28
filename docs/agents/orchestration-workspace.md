@@ -594,12 +594,15 @@ finished-before-PR circular gate. Pending/missing/failed checks, final review or
 final policy still prevent completion. Publication does not authorize merge,
 deployment, uploads or broader edits.
 
-Trusted-local publication-only readiness retains an **informational risk tier**
-with the exact candidate head, the run's pinned base revision, the merge base
-and the reason. It does not post GitHub comments or refresh risk during PR
-observation or repair. Sandcastle reads committed Git numstat using the installed
-host's policy and merge-base attributes, not rules or attributes from the
-candidate checkout. Sensitive paths (including substring matches),
+Host integrations can call `readGitPrRisk(repositoryRoot, targetRevision,
+headRevision, signal)` with exact revisions to collect an **informational risk
+tier** and reason. The result includes the verified head, pinned target and
+merge base when available, or a conservative high tier when the inventory
+cannot be verified. The stock native flow does not call the API or post risk
+comments. Integrations should collect and record risk separately from mandatory
+readiness, validation and PR observation. Sandcastle reads Git numstat using
+the installed host's policy and merge-base attributes, not rules or attributes
+from the candidate checkout. Sensitive paths (including substring matches),
 classifier/rule or attribute changes, test line removals, renames,
 binary or unavailable diffs, changes of at least 500 lines, and more than 500
 file entries are high risk.

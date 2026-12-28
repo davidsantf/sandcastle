@@ -17,6 +17,13 @@ export interface PrRiskClassification {
   readonly reason: string;
 }
 
+export interface GitPrRiskEvidence extends PrRiskClassification {
+  readonly headRevision: string | null;
+  readonly targetRevision: string | null;
+  readonly mergeBase: string | null;
+  readonly changedFiles: string[];
+}
+
 // This policy runs from the installed host, not the repository being assessed.
 const policyPath =
   /(?:^|\/)(?:orchestrationprrisk[^/]*|multiprojectcoworkpolicy\.ts|\.gitattributes|\.gitmodules)$/i;
@@ -114,21 +121,21 @@ export function classifyPrRisk(
 
 const riskRevisionPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
+/** Read exact committed trees with the installed policy; no remote writes or gate decisions. */
 export async function readGitPrRisk(
   repositoryRoot: string,
   targetRevision: string | undefined,
   headRevision: string,
   signal: AbortSignal,
-): Promise<
-  PrRiskClassification & {
-    mergeBase: string | null;
-    changedFiles: string[];
-  }
-> {
+): Promise<GitPrRiskEvidence> {
+  let head: string | null = null;
+  let target: string | null = null;
   let mergeBase: string | null = null;
-  const unknown = (reason: string) => ({
-    tier: "high" as const,
+  const unknown = (reason: string): GitPrRiskEvidence => ({
+    tier: "high",
     reason,
+    headRevision: head,
+    targetRevision: target,
     mergeBase,
     changedFiles: [],
   });
@@ -226,6 +233,8 @@ export async function readGitPrRisk(
       commits[1] !== headRevision
     )
       return unknown("Git did not resolve the exact target and head commits");
+    head = headRevision;
+    target = targetRevision;
     const base = (
       await git("merge-base", "--all", targetRevision, headRevision)
     )
@@ -268,6 +277,8 @@ export async function readGitPrRisk(
           );
     return {
       ...(rows === unpaired ? unpairedRisk : classifyPrRisk(rows)),
+      headRevision: head,
+      targetRevision: target,
       mergeBase,
       changedFiles: [
         ...new Set(
