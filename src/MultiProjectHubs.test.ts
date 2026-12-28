@@ -241,6 +241,51 @@ describe("native GitHub readiness adapter", () => {
     )(github, signal());
     expect(ambiguous.policiesKnown).toBe(false);
   });
+  it("never counts bot approvals and does not let a later comment mask a decision", async () => {
+    const reviewState = async (reviews: unknown[]) =>
+      (
+        await createGitHubOrchestrationHub(
+          githubTransport({
+            "/protection": {
+              required_status_checks: { contexts: ["build"], checks: [] },
+              required_pull_request_reviews: {
+                required_approving_review_count: 1,
+              },
+            },
+            "/reviews?": reviews,
+          }),
+        )(github, signal())
+      ).checks.find((c) => c.name === "policy:reviews")?.state;
+    const user = { login: "reviewer", type: "User" };
+    expect(
+      await reviewState([
+        {
+          id: 1,
+          state: "APPROVED",
+          commit_id: sha,
+          user: { login: "copilot[bot]", type: "Bot" },
+        },
+      ]),
+    ).toBe("pending");
+    expect(
+      await reviewState([
+        { id: 1, state: "APPROVED", commit_id: sha, user },
+        { id: 2, state: "COMMENTED", commit_id: sha, user },
+      ]),
+    ).toBe("passed");
+    expect(
+      await reviewState([
+        { id: 1, state: "CHANGES_REQUESTED", commit_id: sha, user },
+        { id: 2, state: "COMMENTED", commit_id: sha, user },
+      ]),
+    ).toBe("failed");
+    expect(
+      await reviewState([
+        { id: 1, state: "APPROVED", commit_id: sha, user },
+        { id: 2, state: "DISMISSED", commit_id: sha, user },
+      ]),
+    ).toBe("pending");
+  });
   it("does not conflate legacy status and check-run namespaces", async () => {
     const evidence = await createGitHubOrchestrationHub(
       githubTransport({

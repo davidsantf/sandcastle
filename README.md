@@ -308,6 +308,9 @@ workers, use `sandcastle orchestrate --config <trusted-host-module>` with explic
 authorization, validation, sandbox, and native GitHub/ADO evidence adapters.
 Use `createDevsquadOrchestrationWorker()` as the host's `execute` capability
 to select installed named DevSquad phase agents through Copilot CLI `--agent`.
+The GitHub evidence adapter counts only human (`User`) approvals on the exact
+PR head toward a configured review rule. Bot approvals never count, and a later
+comment review neither masks an approval nor clears a change request.
 Use `model: { id: "auto", family: "auto" }` to let Copilot select a model, or
 set `autoTier` on that model to `efficiency`, `balance`, or `intelligence`.
 Unavailable framework capabilities do not fall back to generic workers.
