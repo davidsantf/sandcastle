@@ -8,11 +8,13 @@ import { claudeCode } from "./AgentProvider.js";
 import { createBindMountSandboxProvider } from "./SandboxProvider.js";
 import { run } from "./run.js";
 import { StructuredOutputError } from "./Output.js";
+import * as nativeUsage from "./OrchestrationCopilotUsage.js";
 import {
   createSandcastleOrchestrationWorker,
   createDevsquadOrchestrationWorker,
   resolveOrchestrationGitRevision,
   type DevsquadPhaseCapability,
+  type OrchestrationLocalExecutionEvidence,
 } from "./MultiProjectWorker.js";
 import { createMultiProjectSandcastleHost } from "./MultiProjectHostFactory.js";
 import { runMultiProjectEntrypoint } from "./MultiProjectEntrypoint.js";
@@ -140,6 +142,62 @@ describe("explicit installed DevSquad execution", () => {
     vi.mocked(run).mockResolvedValue(result);
     return { execute, resolveCapability, authorizeCapability, attestExecution };
   };
+  it("keeps completed mandatory launch evidence when optional model storage fails", async () => {
+    const observation = {
+      source: "copilot-session-usage",
+      sessionId: randomUUID(),
+      sessionDigest: "a".repeat(64),
+      models: ["gpt-6-luna"],
+      family: "gpt",
+    } as const;
+    vi.spyOn(nativeUsage, "createCopilotUsageCollector").mockImplementation(
+      (_request, _model, telemetry) => ({
+        capture: () => {},
+        finish: async () => {
+          telemetry?.observe({
+            ...observation,
+            models: [...observation.models],
+          });
+          return {
+            state: "unknown",
+            diagnostic: "Fixture accounting not available",
+          };
+        },
+      }),
+    );
+    const recordLocalExecution = vi.fn(
+      async (_evidence: OrchestrationLocalExecutionEvidence) => {},
+    );
+    const input = request();
+    const recordModelObservation = vi.fn(() => {
+      expect(recordLocalExecution).toHaveBeenLastCalledWith(
+        expect.objectContaining({ outcome: "completed" }),
+      );
+      throw new Error("Fixture optional telemetry storage failure");
+    });
+    const warning = vi
+      .spyOn(process, "emitWarning")
+      .mockImplementation(() => {});
+    vi.mocked(run).mockResolvedValue(result);
+    const execute = createDevsquadOrchestrationWorker({
+      sandbox: () => sandbox,
+      resolveCapability: async () => capability(),
+      authorizeCapability: async () => true,
+      attestExecution: async () => false,
+      executionTrust: "trusted-local",
+      hostPreparedWorktree: true,
+      recordLocalExecution,
+      recordModelObservation,
+    });
+    expect(await execute(input, signal())).toMatchObject({ kind: "completed" });
+    expect(recordLocalExecution.mock.lastCall?.[0]).not.toHaveProperty(
+      "modelObservation",
+    );
+    expect(recordModelObservation).toHaveBeenCalledWith(input, observation);
+    expect(warning).toHaveBeenCalledWith(
+      "Optional native launch model evidence could not be recorded",
+    );
+  });
   it("retains complete credits and the causal stop when receipt extraction masks a real credit exhaustion", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "worker-credits-"));
     folders.push(root);
