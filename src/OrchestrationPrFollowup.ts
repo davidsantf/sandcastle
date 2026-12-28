@@ -216,6 +216,8 @@ export function assertNativeFeedbackUnchanged(result: unknown) {
 }
 
 /** Native finish-pr owns observation and acknowledgment; this command owns bounded local repair admission. */
+export class StaleNativePrHandoff extends Error {}
+
 export async function runWorkspacePrFollowup(
   database: string,
   input: unknown,
@@ -443,7 +445,12 @@ export async function runWorkspacePrFollowup(
       const pr = await currentPr();
       if (
         pr.head.sha !== command.expectedHead ||
-        pr.base.sha !== command.targetRevision ||
+        pr.base.sha !== command.targetRevision
+      )
+        throw new StaleNativePrHandoff(
+          "Fresh native handoff and exact remote/local head/target required",
+        );
+      if (
         pr.mergeable === null ||
         (await git("rev-parse", `refs/heads/${task.branch}`)) !==
           (command.localHead ?? command.expectedHead) ||
@@ -1380,7 +1387,8 @@ export async function runWorkspacePrFollowup(
         "pr-followup-pushed",
       );
       write({ ...value, state: "pushed" });
-      if (source.hub.kind === "github")
+      // The worker reports risk only after settling feedback for this push.
+      if (!options.context && source.hub.kind === "github")
         await recordNativePrRisk({
           store: guarded,
           namespace: config.id,

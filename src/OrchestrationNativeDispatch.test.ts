@@ -1198,6 +1198,8 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "worker-ready",
     "worker-late-risk",
     "worker-external-head",
+    "worker-risk-head-race",
+    "worker-risk-deadline",
     "worker-preparation",
     "worker-preparation-admitted",
     "worker-pause",
@@ -1343,8 +1345,10 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           plan: "Fixture conflict-only native handoff. Preserve original work and merge target; no PR merge.",
         };
         let currentHead = head;
+        const headRace = mode === "worker-risk-head-race";
+        const lostRiskReceipt = mode === "worker-late-risk" || headRace;
         const externalHead =
-          mode === "worker-external-head"
+          mode === "worker-external-head" || headRace
             ? git(
                 f.repositoryRoot,
                 "-c",
@@ -1360,13 +1364,15 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
               )
             : head;
         let riskIdentityReads = 0;
+        let postPushReads = 0;
+        let interruptRisk: (() => void) | undefined;
         const riskComments: string[] = [];
         const github = vi.fn(
           async (endpoint: string, method?: string, body?: unknown) => {
             if (endpoint.endsWith("/issues/91/comments") && method === "POST") {
               const { body: text } = z.object({ body: z.string() }).parse(body);
               const id = riskComments.push(text);
-              if (mode === "worker-late-risk")
+              if (lostRiskReceipt && id === 1)
                 throw new Error("Injected lost risk comment response");
               return {
                 id,
@@ -1375,19 +1381,25 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                 user: { login: "fixture-account" },
               };
             }
-            if (mode === "worker-late-risk") {
+            if (lostRiskReceipt) {
               if (endpoint.startsWith("repos/fixture/api/issues/91/comments?"))
                 return [];
               if (endpoint === "graphql" && method === "POST") {
-                if (++riskIdentityReads === 1)
+                riskIdentityReads++;
+                if (headRace) currentHead = externalHead;
+                else if (riskIdentityReads === 1)
                   throw new Error("Injected risk comment identity timeout");
                 return {
                   data: {
                     nodes: [
                       {
                         id: "IC_1",
-                        body: riskComments[0],
-                        author: { login: "fixture-account" },
+                        body: headRace
+                          ? "Genuine reviewer feedback"
+                          : riskComments[0],
+                        author: {
+                          login: headRace ? "reviewer" : "fixture-account",
+                        },
                         issue: {
                           number: 91,
                           repository: { nameWithOwner: "fixture/api" },
@@ -1397,6 +1409,17 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                   },
                 };
               }
+            }
+            if (
+              interruptRisk &&
+              currentHead !== head &&
+              endpoint.endsWith("/pulls/91") &&
+              ++postPushReads === 3
+            ) {
+              interruptRisk();
+              throw new Error(
+                "Injected deadline during optional risk reporting",
+              );
             }
             return endpoint.endsWith("/pulls/91")
               ? {
@@ -1622,9 +1645,14 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
               if (mode === "worker-late-risk")
                 expect(request.acknowledgment).toEqual(pendingAcknowledgment);
               expect(request.ignoredThreadIds).toEqual(
-                mode === "worker-late-risk" && observations === 0
-                  ? []
-                  : riskComments.map((_, index) => `IC_${index + 1}`),
+                riskComments
+                  .map((_, index) => `IC_${index + 1}`)
+                  .filter(
+                    (id) =>
+                      !lostRiskReceipt ||
+                      id !== "IC_1" ||
+                      (mode === "worker-late-risk" && observations > 0),
+                  ),
               );
               request.spawned(process.pid);
               observedHeads.push(currentHead);
@@ -1646,9 +1674,11 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                 schemaVersion: 1,
                 outcome: observations === 1 ? "handed_off" : "waiting",
                 feedback:
-                  mode === "worker-late-risk" && observations === 1
+                  lostRiskReceipt && observations === 1
                     ? {
-                        snapshotToken: "risk-only-fixture",
+                        snapshotToken: headRace
+                          ? "head-race-fixture"
+                          : "risk-only-fixture",
                         changedThreadIds: ["IC_1"],
                       }
                     : mode === "worker-late-risk"
@@ -1672,7 +1702,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             },
           });
           let outcome: Awaited<ReturnType<typeof tick>> | undefined;
-          if (mode === "worker-late-risk" || mode === "worker-external-head") {
+          if (lostRiskReceipt || mode === "worker-external-head") {
             const calls = vi.mocked(run).mock.calls.length;
             const pass = () =>
               runLocalOrchestrationPass({
@@ -1705,6 +1735,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                 "pendingAcknowledgment",
               );
             } else {
+              if (headRace) expect(riskIdentityReads).toBe(1);
               expect(riskComments).toHaveLength(2);
               expect(riskComments[1]).toContain(`Head: \`${externalHead}\``);
               expect(riskComments[1]).toContain("risk: low");
@@ -1718,6 +1749,51 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             expect(
               issueLimitsRecordSchema.parse(f.store.read(limitsKey).value),
             ).toEqual(historical);
+            return;
+          }
+          if (mode === "worker-risk-deadline") {
+            const deadline = new AbortController();
+            interruptRisk = () =>
+              deadline.abort(new Error("fixture pass deadline"));
+            const status = await runLocalOrchestrationPass({
+              configuration: config,
+              store: f.store,
+              tick: async (context) => {
+                outcome = await tick({
+                  ...context,
+                  journalPath: f.filename,
+                  signal: deadline.signal,
+                  settlementSignal: deadline.signal,
+                });
+              },
+            });
+            expect(status).toMatchObject({ passes: 1 });
+            expect(postPushReads).toBe(3);
+            expect(deadline.signal.aborted).toBe(true);
+            expect(outcome).toMatchObject({
+              postPublication: { state: "interrupted" },
+            });
+            expect(observedHeads).toEqual([head]);
+            expect(pushes).toBe(1);
+            expect(f.store.read(cursorKey).value).toMatchObject({
+              state: "interrupted",
+            });
+            interruptRisk = undefined;
+            const calls = vi.mocked(run).mock.calls.length;
+            await runLocalOrchestrationPass({
+              configuration: config,
+              store: f.store,
+              tick: async (context) => {
+                outcome = await tick({ ...context, journalPath: f.filename });
+              },
+            });
+            expect(outcome).toMatchObject({
+              postPublication: { state: "waiting" },
+            });
+            expect(observedHeads).toEqual([head, currentHead]);
+            expect(riskComments).toHaveLength(2);
+            expect(pushes).toBe(1);
+            expect(vi.mocked(run).mock.calls).toHaveLength(calls);
             return;
           }
           if (mode === "worker-pause") {

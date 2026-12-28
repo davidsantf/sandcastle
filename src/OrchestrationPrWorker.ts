@@ -11,6 +11,7 @@ import {
   prFollowupKey,
   prFollowupRecordSchema,
   runWorkspacePrFollowup,
+  StaleNativePrHandoff,
 } from "./OrchestrationPrFollowup.js";
 import {
   githubWorkflowTransport,
@@ -62,6 +63,7 @@ const watchSchema = z.object({
   observerHostname: z.string().optional(),
   operationId: z.string().uuid().optional(),
   observedHead: z.string().optional(),
+  observedTarget: z.string().optional(),
   repairLocalHead: z.string().optional(),
   repairReason: z.string().optional(),
   handoff: z.record(z.string(), z.unknown()).optional(),
@@ -415,7 +417,11 @@ export async function runWorkspacePrWorker(
         if (existing.value === null) {
           const fresh = await current();
           if (controlChanged()) continue;
-          if (fresh.head.sha !== watch.observedHead) {
+          if (
+            fresh.head.sha !== watch.observedHead ||
+            (watch.observedTarget !== undefined &&
+              fresh.base.sha !== watch.observedTarget)
+          ) {
             restartObservation();
             continue;
           }
@@ -456,6 +462,10 @@ export async function runWorkspacePrWorker(
               plan: `Evaluate every native conflict/review finding against the approved PR scope. Preserve existing source changes. Resolve only reported target conflicts by merging the target, fix in-scope defects, run registered acceptance and obtain a fresh separate native review before ordinary publication. No PR merge, ready transition or auto-merge.\n${watch.repairReason ?? ""}`,
             });
           } catch (error) {
+            if (error instanceof StaleNativePrHandoff) {
+              if (!controlChanged()) restartObservation();
+              continue;
+            }
             if (
               !(
                 error instanceof Error &&
@@ -626,6 +636,12 @@ export async function runWorkspacePrWorker(
           state: "paused" as const,
           diagnostic: "Service control changed; no new PR observation admitted",
         };
+      if (context.signal.aborted)
+        return {
+          state: "interrupted" as const,
+          diagnostic:
+            "Worker execution window ended before observation; feedback settlement and any pending acknowledgment are retained",
+        };
       const {
         childPid: _previousPid,
         observerHostname: _previousHost,
@@ -635,6 +651,7 @@ export async function runWorkspacePrWorker(
         ...nextObservation,
         state: "observing",
         observedHead: pr.head.sha,
+        observedTarget: pr.base.sha,
       };
       write();
       const result = await (options.observe ?? observeNativePr)({
