@@ -1768,11 +1768,11 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                         observations > 0),
                   ),
               );
+              request.spawned(process.pid);
               if (recoveredDuringAck && observations > 0)
                 expect(f.store.read(cursorKey).value).not.toHaveProperty(
                   "deferRiskUntilObservation",
                 );
-              request.spawned(process.pid);
               observedHeads.push(currentHead);
               observations++;
               if (mode === "worker-external-head" && observations === 1) {
