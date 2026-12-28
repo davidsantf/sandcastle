@@ -228,7 +228,11 @@ the host verification artifact, including after repair. It captures the actual
 request and host validation; unavailable optional metadata stays explicitly
 `null`, without inventing post-PR merge provenance. Newly dispatched initial and
 repaired reviews require the same exact-envelope typed assessment; empty legacy
-findings alone cannot become clean. Marked retained reviews revalidate the raw
+findings alone cannot become clean. Separate host telemetry records the
+model-family relationship for each exact initial-loop review and the implementation
+or repair it reviewed. It reports `unknown` when host evidence is missing or ambiguous,
+including mixed-family Auto/Fusion routing. This does not change readiness or
+substitute for human approval. Marked retained reviews revalidate the raw
 receipt and typed outcome before clean reuse, automatic publication readiness or
 explicit reviewed publication. Unmarked historical records retain their legacy
 mode without backfill or replay. These checks do not grant publication authority

@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
   nativeReviewKey,
   expiredUnadmittedNativeFix,
   hasCleanInitialReviewEvidence,
   readNativeReviewRecord,
+  readNativeReviewModelDiversity,
   runNativeReviewLoop,
   type NativeReviewLoopOptions,
   type NativeReviewRecord,
@@ -209,6 +211,36 @@ describe("bounded native named reviewer/fix loop", () => {
     expect((await runNativeReviewLoop(f.options)).state).toBe("clean");
     expect(f.execute).toHaveBeenCalledOnce();
     expect(f.validate).not.toHaveBeenCalled();
+  });
+
+  it("keeps a clean review reusable when the optional telemetry write fails", async () => {
+    const f = fixture();
+    const reviewKey = nativeReviewKey(f.options.namespace, f.options.runKey);
+    const write = f.store.compareAndSwap;
+    const warning = vi
+      .spyOn(process, "emitWarning")
+      .mockImplementation(() => {});
+    try {
+      f.options.readModelObservation = () => undefined;
+      f.options.store = {
+        ...f.store,
+        compareAndSwap: (key, ...args) =>
+          key === reviewKey && write(key, ...args),
+      };
+      expect(await runNativeReviewLoop(f.options)).toMatchObject({
+        state: "clean",
+      });
+      expect(
+        readNativeReviewModelDiversity(f.store, f.record().history.at(-1)!),
+      ).toEqual({ relationship: "unknown" });
+      expect(await runNativeReviewLoop(f.options)).toMatchObject({
+        state: "clean",
+      });
+      expect(f.execute).toHaveBeenCalledOnce();
+      expect(warning).toHaveBeenCalledOnce();
+    } finally {
+      warning.mockRestore();
+    }
   });
 
   it.each([
@@ -892,6 +924,13 @@ describe("bounded native named reviewer/fix loop", () => {
   it("plans a scoped repair before the next implementation and separate review without replacing approval", async () => {
     const f = fixture();
     f.options.planRepairs = true;
+    f.options.readModelObservation = ({ stage }) => ({
+      source: "copilot-session-usage",
+      sessionId: randomUUID(),
+      sessionDigest: digest(stage),
+      models: [stage === "fix" ? "gpt-6-luna" : "claude-opus-5.5"],
+      family: stage === "fix" ? "gpt" : "claude",
+    });
     let reviews = 0;
     f.execute.mockImplementation(async (input) => {
       expect(input.artifacts.plan).toBe(f.options.request.artifacts.plan);
@@ -930,6 +969,15 @@ describe("bounded native named reviewer/fix loop", () => {
       "fix",
       "review",
     ]);
+    const [first, , fix, second] = f.record().history;
+    expect(readNativeReviewModelDiversity(f.store, first!)).toMatchObject({
+      implementerInvocation: f.options.request.invocation,
+      relationship: "same-family",
+    });
+    expect(readNativeReviewModelDiversity(f.store, second!)).toMatchObject({
+      implementerInvocation: fix?.invocation,
+      relationship: "different-family",
+    });
   });
   it("never implements a repair plan that widens the approved plan", async () => {
     const f = fixture();
