@@ -450,18 +450,30 @@ async function fixture(
   const tick = createWorkspaceNativeTick({
     transport: () => transport,
     invoke: run,
+    githubWorkflowTransport: async () => {
+      throw new Error("Fixture has no remote PR evidence transport");
+    },
   });
   const pass = async (
     activeConfiguration = configuration,
     lifecycleHost?: WorkspaceNativeLifecycleHost,
+    githubWorkflowTransport?: NonNullable<
+      Parameters<typeof createWorkspaceNativeTick>[0]
+    >["githubWorkflowTransport"],
   ) => {
-    const activeTick = lifecycleHost
-      ? createWorkspaceNativeTick({
-          transport: () => transport,
-          invoke: run,
-          lifecycleHost,
-        })
-      : tick;
+    const activeTick =
+      lifecycleHost || githubWorkflowTransport
+        ? createWorkspaceNativeTick({
+            transport: () => transport,
+            invoke: run,
+            lifecycleHost,
+            githubWorkflowTransport:
+              githubWorkflowTransport ??
+              (async () => {
+                throw new Error("Fixture has no remote PR evidence transport");
+              }),
+          })
+        : tick;
     let result: Awaited<ReturnType<typeof tick>> | undefined;
     const status = await runLocalOrchestrationPass({
       configuration: activeConfiguration,
@@ -1329,26 +1341,44 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           plan: "Fixture conflict-only native handoff. Preserve original work and merge target; no PR merge.",
         };
         let currentHead = head;
-        const github = vi.fn(async (endpoint: string) =>
-          endpoint.endsWith("/pulls/91")
-            ? {
-                state: "open",
-                merged: false,
-                draft: mode !== "worker-ready",
-                mergeable:
-                  (mode === "worker-conflict" ||
-                    mode.startsWith("worker-preparation")) &&
-                  currentHead === head
-                    ? false
-                    : true,
-                head: {
-                  ref: binding.task.branch,
-                  sha: currentHead,
-                  repo: { full_name: "fixture/api" },
-                },
-                base: { ref: "main", sha: target },
-              }
-            : { state: "open", labels: [] },
+        const riskComments: string[] = [];
+        const github = vi.fn(
+          async (endpoint: string, method?: string, body?: unknown) => {
+            if (endpoint.endsWith("/issues/91/comments") && method === "POST") {
+              const { body: text } = z.object({ body: z.string() }).parse(body);
+              const id = riskComments.push(text);
+              return {
+                id,
+                node_id: `IC_${id}`,
+                body: text,
+                user: { login: "fixture-account" },
+              };
+            }
+            return endpoint.endsWith("/pulls/91")
+              ? {
+                  number: 91,
+                  state: "open",
+                  merged: false,
+                  draft: mode !== "worker-ready",
+                  mergeable:
+                    (mode === "worker-conflict" ||
+                      mode.startsWith("worker-preparation")) &&
+                    currentHead === head
+                      ? false
+                      : true,
+                  head: {
+                    ref: binding.task.branch,
+                    sha: currentHead,
+                    repo: { full_name: "fixture/api" },
+                  },
+                  base: {
+                    ref: "main",
+                    sha: target,
+                    repo: { full_name: "fixture/api" },
+                  },
+                }
+              : { state: "open", labels: [] };
+          },
         );
         if (mode.startsWith("worker")) {
           if (mode === "worker-conflict") {
@@ -1519,6 +1549,9 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             githubWorkflowTransport: github,
             invoke: run,
             prObserver: async (request) => {
+              expect(request.ignoredThreadIds).toEqual(
+                riskComments.map((_, index) => `IC_${index + 1}`),
+              );
               request.spawned(process.pid);
               observedHeads.push(currentHead);
               observations++;
@@ -1696,6 +1729,9 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           expect(observedHeads).toEqual([head, currentHead]);
           expect(currentHead).not.toBe(head);
           expect(pushes).toBe(1);
+          expect(riskComments).toHaveLength(2);
+          expect(riskComments[0]).toContain(`Head: \`${head}\``);
+          expect(riskComments[1]).toContain(`Head: \`${currentHead}\``);
           if (mode === "worker-conflict") {
             expect(
               git(f.repositoryRoot, "show", `${currentHead}:target-only.txt`),
@@ -2676,11 +2712,50 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "publishes reviewed %s changes with explicit publication-only policy (repair %s), without independent proof or lifecycle injection",
     async (provider, repair) => {
       const f = await publicationFixture(provider, undefined, repair, true);
+      const riskComments: string[] = [];
+      const github: NonNullable<Parameters<typeof f.pass>[2]> = async (
+        endpoint,
+        method,
+        body,
+      ) => {
+        if (endpoint.endsWith("/issues/91/comments") && method === "POST") {
+          const { body: text } = z.object({ body: z.string() }).parse(body);
+          const id = riskComments.push(text);
+          return {
+            id,
+            node_id: `IC_${id}`,
+            body: text,
+            user: { login: "fixture-account" },
+          };
+        }
+        if (endpoint !== "repos/fixture/api/pulls/91" || method !== "GET")
+          throw new Error("Unexpected PR risk request");
+        const branch = f.requests.find(
+          (request) => request.stage === "implement",
+        )!.task.branch;
+        const repo = { full_name: "fixture/api" };
+        return {
+          number: 91,
+          state: "open",
+          merged: false,
+          head: {
+            ref: branch,
+            sha: git(f.repositoryRoot, "rev-parse", branch),
+            repo,
+          },
+          base: {
+            ref: "main",
+            sha: git(f.repositoryRoot, "rev-parse", "main"),
+            repo,
+          },
+        };
+      };
+      const pass = () => f.pass(f.configuration, undefined, github);
       const selected = vi
         .spyOn(nativePublisher, "createNativeChangeRequestPublisher")
         .mockReturnValue(f.publisher);
       try {
-        const ready = await f.pass(f.configuration);
+        const ready = await pass();
         expect(ready.result!.lifecycles[0]!.tasks[0]!.reason).toBeUndefined();
         expect(ready.result!.lifecycles[0]!.tasks[0]).toMatchObject({
           stage: "verify",
@@ -2688,8 +2763,8 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           publicationOnly: true,
         });
         expect(f.lifecycleHost.assessPhase).not.toHaveBeenCalled();
-        await f.pass(f.configuration);
-        const held = await f.pass(f.configuration);
+        await pass();
+        const held = await pass();
         expect(held.result!.lifecycles[0]!.tasks[0]).toMatchObject({
           stage: "verify",
           status: "needs-input",
@@ -2715,9 +2790,16 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         } finally {
           journal.close();
         }
-        await f.pass(f.configuration);
+        await pass();
         expect(f.publisher.create).toHaveBeenCalledOnce();
         expect(vi.mocked(run)).toHaveBeenCalledTimes(repair ? 4 : 2);
+        expect(riskComments).toHaveLength(provider === "github" ? 1 : 0);
+        if (provider === "github") {
+          expect(riskComments[0]).toContain("risk: low");
+          expect(riskComments[0]).toContain(
+            "not approval, review, or validation",
+          );
+        }
       } finally {
         selected.mockRestore();
       }

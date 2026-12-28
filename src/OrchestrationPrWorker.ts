@@ -24,6 +24,8 @@ import {
 } from "./OrchestrationPrFeedbackEffects.js";
 import { checkNativePrFeedback } from "./OrchestrationPrFollowup.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
+import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
+import { recordNativePrRisk } from "./OrchestrationPrRiskEvidence.js";
 import type { run } from "./run.js";
 
 const observerResult = z
@@ -89,6 +91,7 @@ export type NativePrObserver = (request: {
   signal: AbortSignal;
   environment: NodeJS.ProcessEnv;
   acknowledgment?: Record<string, unknown>;
+  ignoredThreadIds?: readonly string[];
   spawned(pid: number): void;
 }) => Promise<ReturnType<typeof decodeNativePrObservation>>;
 
@@ -120,6 +123,8 @@ export const observeNativePr: NativePrObserver = async (request) => {
     "fix",
     "--full-instructions",
   ];
+  for (const thread of request.ignoredThreadIds ?? [])
+    args.push("--ignored-thread", thread);
   if (request.acknowledgment) {
     const ack = z
       .object({
@@ -530,6 +535,30 @@ export async function runWorkspacePrWorker(
         }
       }
       const pr = await current();
+      const ignoredThreadIds = await recordNativePrRisk({
+        store,
+        namespace: config.id,
+        repository: source.hub.repository,
+        repositoryRoot: catalog.projects[0]!.repositoryRoot,
+        pullRequest,
+        headBranch: task.branch,
+        targetBranch: rule.targetBranch,
+        expectedHead: pr.head.sha,
+        authentication,
+        signal: context.signal,
+        github: api,
+        canPublish: () =>
+          evaluateOrchestrationFocus(config.focus, {
+            projectId: task.projectId,
+            action: "publish-pr",
+            ...proposal.source.scope,
+          }).allowed && !controlChanged(),
+      });
+      if (controlChanged())
+        return {
+          state: "paused" as const,
+          diagnostic: "Service control changed; no new PR observation admitted",
+        };
       const {
         childPid: _previousPid,
         observerHostname: _previousHost,
@@ -551,6 +580,7 @@ export async function runWorkspacePrWorker(
               context.signal,
             ),
         acknowledgment: watch.pendingAcknowledgment,
+        ignoredThreadIds,
         spawned(pid) {
           watch = { ...watch, childPid: pid, observerHostname: os.hostname() };
           write();

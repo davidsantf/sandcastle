@@ -99,7 +99,10 @@ export { runMultiProjectCoworkDemo } from "./MultiProjectCoworkDemo.js";
 export { runMultiProjectEntrypoint } from "./MultiProjectEntrypoint.js";
 export type { MultiProjectHostConfiguration } from "./MultiProjectEntrypoint.js";
 export { createMultiProjectSandcastleHost } from "./MultiProjectHostFactory.js";
-export { createCoworkOrchestrationHost } from "./MultiProjectCoworkPolicy.js";
+export {
+  createCoworkOrchestrationHost,
+  createGitCoworkClassifier,
+} from "./MultiProjectCoworkPolicy.js";
 export type {
   CoworkOrchestrationClassification,
   CoworkOrchestrationProducerEvidence,

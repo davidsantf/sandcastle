@@ -48,6 +48,7 @@ import {
 } from "./OrchestrationReviewVerdict.js";
 import { createGithubAccountEnvironment } from "./OrchestrationGithubAccount.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
+import { recordNativePrRisk } from "./OrchestrationPrRiskEvidence.js";
 import type { run } from "./run.js";
 import type { WorkspaceStore } from "./OrchestrationWorkspaceContract.js";
 
@@ -1361,7 +1362,7 @@ export async function runWorkspacePrFollowup(
       )
     )
       throw new Error("PR follow-up candidate exceeds approved literal scopes");
-    const settlePush = (value: z.infer<typeof recordSchema>) => {
+    const settlePush = async (value: z.infer<typeof recordSchema>) => {
       journal.checkpoint(
         catalog.id,
         lease!,
@@ -1376,6 +1377,21 @@ export async function runWorkspacePrFollowup(
         "pr-followup-pushed",
       );
       write({ ...value, state: "pushed" });
+      if (source.hub.kind === "github")
+        await recordNativePrRisk({
+          store: guarded,
+          namespace: config.id,
+          repository: source.hub.repository,
+          repositoryRoot: project.repositoryRoot,
+          pullRequest: state.pullRequest!,
+          headBranch: task.branch,
+          targetBranch: rule.targetBranch,
+          expectedHead: revision,
+          authentication,
+          signal,
+          github: api,
+          beforeComment: assertGuards,
+        });
       return {
         key,
         state: "pushed" as const,
@@ -1406,7 +1422,7 @@ export async function runWorkspacePrFollowup(
         );
     }
     if (recoveringPush)
-      return { ...settlePush(record), recoveredRemoteOutcome: true };
+      return { ...(await settlePush(record)), recoveredRemoteOutcome: true };
     if (command.action === "review") {
       if (!["reserved", "fixed"].includes(record.state))
         throw new Error("Review already admitted or completed; do not replay");

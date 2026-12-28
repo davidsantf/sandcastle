@@ -415,6 +415,7 @@ export function createWorkspaceNativeTick(
       transport,
       invoke: options.invoke,
       workflow,
+      github: options.githubWorkflowTransport,
       lifecycleHost: options.lifecycleHost,
     });
     const retained = dispatcher.summaries();

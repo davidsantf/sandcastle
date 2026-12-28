@@ -58,7 +58,11 @@ import {
   readNativeLocalValidation,
   runNativeLocalValidation,
 } from "./OrchestrationNativeValidation.js";
-import type { createGithubWorkflow } from "./OrchestrationGithubWorkflow.js";
+import type {
+  createGithubWorkflow,
+  GithubWorkflowTransport,
+} from "./OrchestrationGithubWorkflow.js";
+import { recordNativePrRisk } from "./OrchestrationPrRiskEvidence.js";
 import { retainedGithubWorkflowAdmission } from "./OrchestrationWorkflowContract.js";
 import {
   nativeReviewKey,
@@ -250,6 +254,7 @@ export function createWorkspaceNativeDispatcher(options: {
   ) => OrchestrationDiscoveryTransport | undefined;
   invoke?: typeof run;
   workflow?: ReturnType<typeof createGithubWorkflow>;
+  github?: GithubWorkflowTransport;
   lifecycleHost?: WorkspaceNativeLifecycleHost;
 }) {
   const { context } = options;
@@ -1170,7 +1175,7 @@ export function createWorkspaceNativeDispatcher(options: {
             configuration,
             target: gate.target,
           });
-        return createOrchestrationChangeRequestRegistrar(
+        const registration = await createOrchestrationChangeRequestRegistrar(
           registrationContext,
           {
             async authorize(...args) {
@@ -1195,6 +1200,27 @@ export function createWorkspaceNativeDispatcher(options: {
           },
           gate.target,
         )(request, abort);
+        const { source, targetBranch, headBranch } = gate.target;
+        if (
+          registration.state === "registered" &&
+          source.hub.kind === "github" &&
+          source.authentication?.kind === "github-cli"
+        )
+          await recordNativePrRisk({
+            store,
+            namespace: configuration.id,
+            repository: source.hub.repository,
+            repositoryRoot: project.repositoryRoot,
+            pullRequest: registration.pullRequest,
+            headBranch,
+            targetBranch,
+            expectedHead: registration.revision,
+            authentication: source.authentication,
+            signal: abort,
+            github: options.github,
+            beforeComment: assertPublishable,
+          });
+        return registration;
       },
     };
     try {

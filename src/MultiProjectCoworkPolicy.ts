@@ -10,6 +10,7 @@ import type {
   CoworkStageCriticHost,
 } from "./CoworkReviewContract.js";
 import type { CoworkGovernanceResult } from "./CoworkGovernanceContract.js";
+import { readGitPrRisk } from "./OrchestrationPrRisk.js";
 import type {
   MultiProjectHost,
   OrchestrationHostRunContext,
@@ -78,6 +79,33 @@ export interface CoworkOrchestrationHostOptions {
       collected: unknown,
       signal: AbortSignal,
     ) => Promise<CoworkGovernanceResult>;
+  };
+}
+
+/** Optional default for a host that independently identifies the implementation author. */
+export function createGitCoworkClassifier(
+  identifyAuthor: (
+    request: OrchestrationWorkerRequest,
+    revision: string,
+    signal: AbortSignal,
+  ) => Promise<CoworkModelIdentity>,
+): CoworkOrchestrationHostOptions["classify"] {
+  return async (request, revision, signal) => {
+    const evidence = await readGitPrRisk(
+      request.project.repositoryRoot,
+      request.baseRevision,
+      revision,
+      signal,
+    );
+    if (!evidence.changedFiles.length)
+      throw new Error(
+        `Cowork classification requires changed-file evidence: ${evidence.reason}`,
+      );
+    return {
+      author: await identifyAuthor(request, revision, signal),
+      risk: evidence.tier === "high" ? "critical" : "ordinary",
+      changedFiles: evidence.changedFiles,
+    };
   };
 }
 
