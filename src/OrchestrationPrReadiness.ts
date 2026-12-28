@@ -1,0 +1,699 @@
+import { z } from "zod";
+import {
+  createGitHubOrchestrationHub,
+  type OrchestrationHubTransport,
+} from "./MultiProjectHubs.js";
+import {
+  digest,
+  evaluateOrchestrationChecks,
+  humanStop,
+  type OrchestrationHubEvidence,
+  type OrchestrationProject,
+} from "./MultiProjectProtocol.js";
+import type { FailBeforeFixProof } from "./OrchestrationFailBeforeFix.js";
+
+/**
+ * Exact-head post-PR readiness (#35). A record is a timestamp-free observation
+ * of one PR head, never approval, merge or completion authority. Only an
+ * authorized human approval on the exact head satisfies the human gate; agent
+ * evidence (#90 fail-before-fix proof, #92 reviewer model family) can only
+ * block readiness, never satisfy or substitute for it.
+ */
+const sha = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/);
+const hash = z.string().regex(/^[a-f0-9]{64}$/);
+const line = z.string().min(1).max(300);
+
+export const prReadinessStates = [
+  "ready",
+  "pending",
+  "blocked",
+  "unknown",
+  "stale",
+] as const;
+export type PrReadinessState = (typeof prReadinessStates)[number];
+
+export const prReadinessAgentEvidenceSchema = z.strictObject({
+  kind: z.enum(["fail-before-fix", "reviewer-model-family"]),
+  producer: z.string().min(1).max(100),
+  revision: sha,
+  digest: hash,
+  outcome: z.string().min(1).max(100),
+  line,
+});
+export type PrReadinessAgentEvidence = z.infer<
+  typeof prReadinessAgentEvidenceSchema
+>;
+
+const approvalSchema = z.strictObject({
+  login: z.string().min(1),
+  id: z.number().int().positive(),
+  commitId: sha,
+});
+
+export const prReadinessRecordSchema = z
+  .strictObject({
+    schemaVersion: z.literal(1),
+    provider: z.literal("github"),
+    repository: z.string().min(1),
+    pullRequest: z.number().int().positive(),
+    headRevision: sha.nullable(),
+    baseRef: z.string().min(1).nullable(),
+    observationDigest: hash.nullable(),
+    state: z.enum(prReadinessStates),
+    reasons: z.array(line).max(50),
+    humanApproval: z.strictObject({
+      state: z.enum(["approved", "pending", "changes-requested", "unknown"]),
+      requiredCount: z.number().int().min(1),
+      approvals: z.array(approvalSchema).max(100),
+    }),
+    requiredChecks: z.strictObject({
+      state: z.enum(["passed", "none", "failed", "pending", "unknown"]),
+      required: z.array(z.string().min(1)).max(200),
+    }),
+    remoteGateConflicts: z.array(z.string().min(1)).max(200),
+    localValidation: z.strictObject({
+      state: z.enum([
+        "passed",
+        "failed",
+        "pending",
+        "missing",
+        "unknown",
+        "stale",
+      ]),
+      revision: sha.nullable(),
+      commandsDigest: z.string().min(1).nullable(),
+      evaluatedScope: z.number().int().nonnegative(),
+    }),
+    agentEvidence: z.array(prReadinessAgentEvidenceSchema).max(20),
+    // Fixed authority markers: readiness never approves, merges or closes.
+    approvalSubstitute: z.literal(false),
+    mergeAuthorized: z.literal(false),
+  })
+  .superRefine((value, context) => {
+    const contradictory =
+      value.state === "ready" &&
+      (value.headRevision === null ||
+        value.observationDigest === null ||
+        value.humanApproval.state !== "approved" ||
+        value.humanApproval.approvals.length <
+          value.humanApproval.requiredCount ||
+        value.humanApproval.approvals.some(
+          (approval) => approval.commitId !== value.headRevision,
+        ) ||
+        !["passed", "none"].includes(value.requiredChecks.state) ||
+        value.remoteGateConflicts.length > 0 ||
+        value.localValidation.state !== "passed" ||
+        value.localValidation.revision !== value.headRevision ||
+        value.agentEvidence.some(
+          (evidence) => evidence.revision !== value.headRevision,
+        ));
+    if (contradictory)
+      context.addIssue({
+        code: "custom",
+        message: "Ready readiness lacks exact-head human and local evidence",
+      });
+  });
+export type PrReadinessRecord = z.infer<typeof prReadinessRecordSchema>;
+
+const reviewSchema = z.object({
+  id: z.number().int().positive(),
+  state: z.string(),
+  commit_id: z.string().nullable().optional(),
+  user: z
+    .object({
+      login: z.string().min(1),
+      id: z.number().int().positive(),
+      type: z.string(),
+    })
+    .nullable(),
+});
+type Review = z.infer<typeof reviewSchema>;
+export type PrReviewerAuthorization = "authorized" | "unauthorized" | "unknown";
+
+const decisive = new Set(["APPROVED", "CHANGES_REQUESTED", "DISMISSED"]);
+
+/** Latest decisive review per reviewer id; COMMENTED never masks a decision. */
+function latestDecisiveReviews(reviews: readonly Review[]) {
+  const latest = new Map<number, Review>();
+  for (const review of [...reviews].sort((a, b) => a.id - b.id))
+    if (review.user && decisive.has(review.state))
+      latest.set(review.user.id, review);
+  return [...latest.values()];
+}
+
+/** Reviews that could count as a human approval, before authorization. */
+export function prApprovalCandidates(
+  reviews: unknown,
+  context: { headRevision: string; authorId: number },
+) {
+  const parsed = z.array(reviewSchema).safeParse(reviews);
+  if (!parsed.success) return null;
+  return latestDecisiveReviews(parsed.data).filter(
+    (review) =>
+      review.state === "APPROVED" &&
+      review.user!.type === "User" &&
+      review.user!.id !== context.authorId &&
+      review.commit_id === context.headRevision,
+  );
+}
+
+/**
+ * Human-only gate. Requires at least one approval even without a configured
+ * repository review rule; bots, the author, stale or dismissed reviews and
+ * unauthorized reviewers never count.
+ */
+export function classifyPrHumanApproval(input: {
+  reviews: unknown;
+  headRevision: string;
+  authorId: number;
+  configuredCount: number | null;
+  authorization: Readonly<Record<number, PrReviewerAuthorization>>;
+}): {
+  state: PrReadinessRecord["humanApproval"]["state"];
+  requiredCount: number;
+  approvals: PrReadinessRecord["humanApproval"]["approvals"];
+  reason?: string;
+} {
+  const requiredCount = Math.max(1, input.configuredCount ?? 1);
+  const parsed = z.array(reviewSchema).safeParse(input.reviews);
+  if (!parsed.success || input.configuredCount === null)
+    return {
+      state: "unknown",
+      requiredCount,
+      approvals: [],
+      reason: !parsed.success
+        ? "review evidence unavailable, malformed or truncated"
+        : "review policy unknown",
+    };
+  const latest = latestDecisiveReviews(parsed.data);
+  if (latest.some((review) => review.state === "CHANGES_REQUESTED"))
+    return {
+      state: "changes-requested",
+      requiredCount,
+      approvals: [],
+      reason: "a reviewer currently requests changes",
+    };
+  const candidates = prApprovalCandidates(parsed.data, input)!;
+  const approvals = candidates
+    .filter((review) => input.authorization[review.user!.id] === "authorized")
+    .map((review) => ({
+      login: review.user!.login,
+      id: review.user!.id,
+      commitId: review.commit_id!,
+    }));
+  if (approvals.length >= requiredCount)
+    return { state: "approved", requiredCount, approvals };
+  const unresolved = candidates.filter(
+    (review) =>
+      (input.authorization[review.user!.id] ?? "unknown") === "unknown",
+  ).length;
+  if (approvals.length + unresolved >= requiredCount)
+    return {
+      state: "unknown",
+      requiredCount,
+      approvals,
+      reason: "reviewer authorization unavailable",
+    };
+  return {
+    state: "pending",
+    requiredCount,
+    approvals,
+    reason: `authorized human approvals on head ${approvals.length}/${requiredCount}`,
+  };
+}
+
+const localValidationSchema = z.object({
+  revision: z.string(),
+  commandsDigest: z.string().min(1),
+  state: z.enum(["reserved", "passed", "failed", "unknown"]),
+  evaluatedScope: z.number().int().nonnegative(),
+  checks: z.array(
+    z.object({
+      state: z.enum(["passed", "failed", "unknown"]),
+      evaluatedScope: z.number().int().nonnegative(),
+    }),
+  ),
+});
+
+function assessLocalValidation(
+  value: unknown,
+  headRevision: string | null,
+): PrReadinessRecord["localValidation"] {
+  if (value === undefined || value === null)
+    return {
+      state: "missing",
+      revision: null,
+      commandsDigest: null,
+      evaluatedScope: 0,
+    };
+  const parsed = localValidationSchema.safeParse(value);
+  if (!parsed.success || !sha.safeParse(parsed.data.revision).success)
+    return {
+      state: "unknown",
+      revision: null,
+      commandsDigest: null,
+      evaluatedScope: 0,
+    };
+  const record = parsed.data;
+  const base = {
+    revision: record.revision,
+    commandsDigest: record.commandsDigest,
+    evaluatedScope: record.evaluatedScope,
+  };
+  if (headRevision === null) return { state: "unknown", ...base };
+  if (record.revision !== headRevision) return { state: "stale", ...base };
+  if (record.state === "reserved") return { state: "pending", ...base };
+  if (record.state === "failed") return { state: "failed", ...base };
+  const coherent =
+    record.state === "passed" &&
+    record.evaluatedScope > 0 &&
+    record.checks.length > 0 &&
+    record.checks.every((check) => check.state === "passed") &&
+    record.checks.reduce((sum, check) => sum + check.evaluatedScope, 0) ===
+      record.evaluatedScope;
+  return { state: coherent ? "passed" : "unknown", ...base };
+}
+
+export interface PrReadinessExpectations {
+  /** Host-known pushed head; a different PR head makes readiness stale. */
+  headRevision?: string;
+  headRef?: string;
+  baseRef?: string;
+  /** Future opt-in policies (#92) may require a kind with accepted outcomes. */
+  requiredAgentEvidence?: readonly {
+    kind: PrReadinessAgentEvidence["kind"];
+    accept: readonly string[];
+  }[];
+}
+
+export interface PrReadinessInput {
+  repository: string;
+  pullRequest: number;
+  pr: {
+    state: string;
+    merged: boolean;
+    headRevision: string;
+    headRef: string;
+    baseRef: string;
+    authorId: number;
+  } | null;
+  checks: OrchestrationHubEvidence | null;
+  humanApproval: ReturnType<typeof classifyPrHumanApproval>;
+  localValidation: unknown;
+  agentEvidence?: readonly unknown[];
+  expectations?: PrReadinessExpectations;
+  observationDigest: string | null;
+  observationChanged?: boolean;
+}
+
+const sanitize = (text: string) =>
+  text
+    .replace(/[\r\n\t]+/g, " ")
+    .replaceAll("@", "@\u200b")
+    .slice(0, 300);
+
+/** Pure evaluator. Precedence: stale, blocked, unknown, pending, ready. */
+export function evaluatePrReadiness(
+  input: PrReadinessInput,
+): PrReadinessRecord {
+  const reasons = {
+    stale: [],
+    blocked: [],
+    unknown: [],
+    pending: [],
+  } as Record<Exclude<PrReadinessState, "ready">, string[]>;
+  const pr = input.pr;
+  const head =
+    pr && sha.safeParse(pr.headRevision).success ? pr.headRevision : null;
+  if (!pr || !head) reasons.unknown.push("pull request head unobservable");
+  else {
+    if (pr.state !== "open" || pr.merged)
+      reasons.blocked.push("pull request is closed or merged");
+    const expected = input.expectations;
+    if (expected?.headRevision && expected.headRevision !== head)
+      reasons.stale.push(
+        "pull request head differs from the expected revision",
+      );
+    if (
+      (expected?.headRef && expected.headRef !== pr.headRef) ||
+      (expected?.baseRef && expected.baseRef !== pr.baseRef)
+    )
+      reasons.unknown.push("pull request branch binding differs");
+  }
+  if (input.observationChanged)
+    reasons.stale.push("pull request evidence changed between reads");
+
+  const human = input.humanApproval;
+  if (human.state === "changes-requested")
+    reasons.blocked.push(human.reason ?? "changes requested");
+  else if (human.state === "unknown")
+    reasons.unknown.push(human.reason ?? "human approval unknown");
+  else if (human.state === "pending")
+    reasons.pending.push(human.reason ?? "human approval pending");
+
+  let checksState: PrReadinessRecord["requiredChecks"]["state"] = "unknown";
+  let required: string[] = [];
+  let conflicts: string[] = [];
+  const hub = input.checks;
+  if (!hub || !hub.policiesKnown || !head || hub.revision !== head)
+    reasons.unknown.push(
+      hub?.diagnostic
+        ? `required checks unknown: ${hub.diagnostic}`
+        : "required checks or repository policy unknown",
+    );
+  else {
+    if (humanStop(hub.labels))
+      reasons.blocked.push("hub requires human intervention");
+    // The human gate is evaluated above; never reuse the hub's weaker review count.
+    required = hub.required.filter((name) => name !== "policy:reviews");
+    if (!required.length) checksState = "none";
+    else {
+      const result = evaluateOrchestrationChecks(
+        {
+          ...hub,
+          required,
+          checks: hub.checks.filter((check) => check.name !== "policy:reviews"),
+        },
+        head,
+      );
+      checksState = result.state;
+      conflicts = required.filter(
+        (name) =>
+          hub.checks.find((check) => check.name === name)?.state !== "passed",
+      );
+      if (result.state === "failed")
+        reasons.blocked.push("a required repository check failed");
+      else if (result.state === "pending")
+        reasons.pending.push("required repository checks pending");
+      else if (result.state === "unknown")
+        reasons.unknown.push("required repository checks missing or ambiguous");
+    }
+    if (conflicts.length)
+      reasons.pending.push(
+        `repository-required remote gates not passed: ${conflicts.join(", ")}`,
+      );
+  }
+
+  const local = assessLocalValidation(input.localValidation, head);
+  if (local.state === "stale")
+    reasons.stale.push("local validation is for another revision");
+  else if (local.state === "failed")
+    reasons.blocked.push("local validation failed");
+  else if (local.state === "unknown")
+    reasons.unknown.push("local validation ambiguous");
+  else if (local.state !== "passed")
+    reasons.pending.push(`local validation ${local.state}`);
+
+  const agentEvidence: PrReadinessAgentEvidence[] = [];
+  for (const item of input.agentEvidence ?? []) {
+    const parsed = prReadinessAgentEvidenceSchema.safeParse(item);
+    if (!parsed.success) {
+      reasons.unknown.push("malformed agent evidence");
+      continue;
+    }
+    // A new head invalidates agent evidence; it is dropped, never carried forward.
+    if (parsed.data.revision !== head) continue;
+    agentEvidence.push(parsed.data);
+  }
+  for (const policy of input.expectations?.requiredAgentEvidence ?? []) {
+    const current = agentEvidence.filter((item) => item.kind === policy.kind);
+    if (!current.length)
+      reasons.pending.push(`required ${policy.kind} evidence missing for head`);
+    else if (current.some((item) => !policy.accept.includes(item.outcome)))
+      reasons.blocked.push(`required ${policy.kind} evidence not accepted`);
+  }
+
+  const state: PrReadinessState = reasons.stale.length
+    ? "stale"
+    : reasons.blocked.length
+      ? "blocked"
+      : reasons.unknown.length
+        ? "unknown"
+        : reasons.pending.length
+          ? "pending"
+          : "ready";
+  return prReadinessRecordSchema.parse({
+    schemaVersion: 1,
+    provider: "github",
+    repository: input.repository,
+    pullRequest: input.pullRequest,
+    headRevision: head,
+    baseRef: pr?.baseRef || null,
+    observationDigest: input.observationDigest,
+    state,
+    reasons: [
+      ...reasons.stale,
+      ...reasons.blocked,
+      ...reasons.unknown,
+      ...reasons.pending,
+    ]
+      .map(sanitize)
+      .slice(0, 50),
+    humanApproval: {
+      state: human.state,
+      requiredCount: human.requiredCount,
+      approvals: human.approvals,
+    },
+    requiredChecks: { state: checksState, required },
+    remoteGateConflicts: conflicts,
+    localValidation: local,
+    agentEvidence,
+    approvalSubstitute: false,
+    mergeAuthorized: false,
+  });
+}
+
+/** Any new PR head invalidates a retained readiness record. */
+export function isPrReadinessCurrent(record: unknown, headRevision: string) {
+  const parsed = prReadinessRecordSchema.safeParse(record);
+  return parsed.success && parsed.data.headRevision === headRevision;
+}
+
+/** One line per item for a future PR evidence comment; nothing is posted here. */
+export function renderPrReadinessLines(record: PrReadinessRecord): string[] {
+  const head = record.headRevision
+    ? `\`${record.headRevision}\``
+    : "(unknown head)";
+  const lines = [
+    `Readiness: ${record.state} at ${head}`,
+    `Human approval (only merge gate): ${record.humanApproval.state}, ${record.humanApproval.approvals.length}/${record.humanApproval.requiredCount} authorized on head`,
+    `Required repository checks: ${record.requiredChecks.state}${record.remoteGateConflicts.length ? `; remote gates not passed: ${record.remoteGateConflicts.join(", ")}` : ""}`,
+    `Local validation: ${record.localValidation.state}`,
+    ...record.agentEvidence.map(
+      (item) => `${item.line} (evidence, not approval)`,
+    ),
+    ...record.reasons.map((reason) => `Reason: ${reason}`),
+  ];
+  return lines.map(sanitize);
+}
+
+/** #90 adapter: a proof is attached only for its own head revision. */
+export function failBeforeFixReadinessEvidence(
+  proof: FailBeforeFixProof,
+): PrReadinessAgentEvidence {
+  return prReadinessAgentEvidenceSchema.parse({
+    kind: "fail-before-fix",
+    producer: "host-fail-before-fix",
+    revision: proof.headRevision,
+    digest: digest(proof),
+    outcome: proof.outcome,
+    line: sanitize(`Fail-before-fix: ${proof.outcome} (${proof.reason})`),
+  });
+}
+
+/** #92 adapter: the relationship is host telemetry for one exact revision. */
+export function reviewerModelFamilyReadinessEvidence(input: {
+  revision: string;
+  relationship: "same-family" | "different-family" | "unknown";
+  evidenceDigest: string;
+}): PrReadinessAgentEvidence {
+  return prReadinessAgentEvidenceSchema.parse({
+    kind: "reviewer-model-family",
+    producer: "host-copilot-usage",
+    revision: input.revision,
+    digest: input.evidenceDigest,
+    outcome: input.relationship,
+    line: `Reviewer/implementer model family: ${input.relationship}`,
+  });
+}
+
+const object = z.record(z.string(), z.unknown());
+const obj = (value: unknown) => object.parse(value);
+const rows = (value: unknown) => z.array(object).parse(value);
+
+async function readReviewRequirement(
+  transport: OrchestrationHubTransport,
+  base: string,
+  target: string,
+  signal: AbortSignal,
+): Promise<number | null> {
+  try {
+    const [protection, rules] = await Promise.all([
+      transport(
+        `${base}/branches/${encodeURIComponent(target)}/protection`,
+        signal,
+      ),
+      transport(`${base}/rules/branches/${encodeURIComponent(target)}`, signal),
+    ]);
+    const policy = obj(protection).required_pull_request_reviews;
+    const counts = [
+      policy ? Number(obj(policy).required_approving_review_count ?? 0) : 0,
+      ...rows(rules)
+        .filter((rule) => rule.type === "pull_request")
+        .map((rule) =>
+          Number(obj(rule.parameters).required_approving_review_count ?? 0),
+        ),
+    ];
+    return counts.every((count) => Number.isSafeInteger(count) && count >= 0)
+      ? Math.max(...counts)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readOnce(
+  transport: OrchestrationHubTransport,
+  project: OrchestrationProject,
+  signal: AbortSignal,
+) {
+  if (project.hub.kind !== "github" || !project.hub.pullRequest)
+    throw new Error("GitHub PR binding required");
+  const base = `/repos/${project.hub.repository}`;
+  const number = project.hub.pullRequest;
+  let pr: PrReadinessInput["pr"] = null;
+  try {
+    const raw = obj(await transport(`${base}/pulls/${number}`, signal));
+    pr = {
+      state: z.string().parse(raw.state),
+      merged: raw.merged === true,
+      headRevision: z.string().parse(obj(raw.head).sha),
+      headRef: z.string().parse(obj(raw.head).ref),
+      baseRef: z.string().parse(obj(raw.base).ref),
+      authorId: z.number().int().positive().parse(obj(raw.user).id),
+    };
+  } catch {
+    pr = null;
+  }
+  const binding = pr
+    ? { sourceBranch: pr.headRef, targetBranch: pr.baseRef }
+    : undefined;
+  const checks = pr
+    ? await createGitHubOrchestrationHub(transport)(project, signal, binding)
+    : null;
+  let reviews: unknown = null;
+  if (pr)
+    try {
+      const value = await transport(
+        `${base}/pulls/${number}/reviews?per_page=100`,
+        signal,
+      );
+      // Refuse a possibly truncated page rather than select a convenient subset.
+      reviews = Array.isArray(value) && value.length < 100 ? value : null;
+    } catch {
+      reviews = null;
+    }
+  const configuredCount = pr
+    ? await readReviewRequirement(transport, base, pr.baseRef, signal)
+    : null;
+  const authorization: Record<number, PrReviewerAuthorization> = {};
+  for (const review of (pr &&
+    prApprovalCandidates(reviews, {
+      headRevision: pr.headRevision,
+      authorId: pr.authorId,
+    })) ??
+    []) {
+    const user = review.user!;
+    try {
+      const value = obj(
+        await transport(
+          `${base}/collaborators/${encodeURIComponent(user.login)}/permission`,
+          signal,
+        ),
+      );
+      const role = value.role_name ?? value.permission;
+      // Bind the permission to the reviewer id, not a renameable login.
+      authorization[user.id] =
+        obj(value.user).id !== user.id
+          ? "unknown"
+          : ["admin", "maintain", "write"].includes(String(role))
+            ? "authorized"
+            : "unauthorized";
+    } catch {
+      authorization[user.id] = "unknown";
+    }
+  }
+  const humanApproval = pr
+    ? classifyPrHumanApproval({
+        reviews,
+        headRevision: pr.headRevision,
+        authorId: pr.authorId,
+        configuredCount,
+        authorization,
+      })
+    : {
+        state: "unknown" as const,
+        requiredCount: 1,
+        approvals: [],
+        reason: "pull request unobservable",
+      };
+  const fingerprint = digest({
+    pr,
+    checks,
+    reviews,
+    configuredCount,
+    authorization,
+  });
+  return { pr, checks, humanApproval, fingerprint };
+}
+
+/**
+ * GET-only exact-head readiness observation. Reads all evidence twice and
+ * reports `stale` when anything (push, closure, dismissal, check result or a
+ * late review) changed between reads. Makes no merge, approval or close call.
+ */
+export async function observeGitHubPrReadiness(options: {
+  transport: OrchestrationHubTransport;
+  project: OrchestrationProject;
+  signal: AbortSignal;
+  localValidation: unknown;
+  agentEvidence?: readonly unknown[];
+  expectations?: PrReadinessExpectations;
+}): Promise<PrReadinessRecord> {
+  const { project } = options;
+  if (project.hub.kind !== "github" || !project.hub.pullRequest)
+    return evaluatePrReadiness({
+      repository:
+        project.hub.kind === "github"
+          ? project.hub.repository
+          : `${project.hub.organization}/${project.hub.project}/${project.hub.repository}`,
+      pullRequest: project.hub.pullRequest ?? 1,
+      pr: null,
+      checks: null,
+      humanApproval: {
+        state: "unknown",
+        requiredCount: 1,
+        approvals: [],
+        reason:
+          project.hub.kind === "github"
+            ? "change request registration required"
+            : "ADO readiness unsupported in this slice",
+      },
+      localValidation: options.localValidation,
+      observationDigest: null,
+    });
+  const first = await readOnce(options.transport, project, options.signal);
+  const second = await readOnce(options.transport, project, options.signal);
+  return evaluatePrReadiness({
+    repository: project.hub.repository,
+    pullRequest: project.hub.pullRequest,
+    pr: second.pr,
+    checks: second.checks,
+    humanApproval: second.humanApproval,
+    localValidation: options.localValidation,
+    agentEvidence: options.agentEvidence,
+    expectations: options.expectations,
+    observationDigest: second.pr ? second.fingerprint : null,
+    observationChanged: first.fingerprint !== second.fingerprint,
+  });
+}

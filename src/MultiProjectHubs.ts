@@ -367,13 +367,23 @@ export function createGitHubOrchestrationHub(
           ),
         );
         if (reviews.length >= 100) known = false;
+        // Only decisive reviews replace a reviewer's state; COMMENTED never masks one.
         const latest = new Map<string, Record<string, unknown>>();
         for (const review of reviews.sort(
           (a, b) => Number(a.id) - Number(b.id),
         ))
-          latest.set(str(obj(review.user).login), review);
+          if (
+            ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(
+              str(review.state),
+            )
+          )
+            latest.set(str(obj(review.user).login), review);
+        // Bot or app approvals never satisfy the human review gate.
         const approvals = [...latest.values()].filter(
-          (r) => r.state === "APPROVED" && r.commit_id === sha,
+          (r) =>
+            r.state === "APPROVED" &&
+            r.commit_id === sha &&
+            obj(r.user).type === "User",
         ).length;
         const denied = [...latest.values()].some(
           (r) => r.state === "CHANGES_REQUESTED",

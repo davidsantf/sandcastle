@@ -1,0 +1,397 @@
+import { describe, expect, it, vi } from "vitest";
+import type { OrchestrationProject } from "./MultiProjectProtocol.js";
+import {
+  classifyPrHumanApproval,
+  evaluatePrReadiness,
+  failBeforeFixReadinessEvidence,
+  isPrReadinessCurrent,
+  observeGitHubPrReadiness,
+  prReadinessRecordSchema,
+  renderPrReadinessLines,
+  reviewerModelFamilyReadinessEvidence,
+} from "./OrchestrationPrReadiness.js";
+import { notAssessedFailBeforeFixProof } from "./OrchestrationFailBeforeFix.js";
+
+const head = "a".repeat(40);
+const pushed = "c".repeat(40);
+const stale = "b".repeat(40);
+const author = { login: "author", id: 1, type: "User" };
+const human = { login: "maintainer", id: 2, type: "User" };
+const outsider = { login: "drive-by", id: 3, type: "User" };
+const bot = { login: "copilot[bot]", id: 4, type: "Bot" };
+const project: OrchestrationProject = {
+  id: "api",
+  repositoryRoot: process.cwd(),
+  mode: "individual",
+  hub: { kind: "github", repository: "org/repo", pullRequest: 7 },
+};
+const signal = () => new AbortController().signal;
+const validation = (revision = head) => ({
+  revision,
+  configurationRevision: 1,
+  commandsDigest: "d".repeat(64),
+  state: "passed",
+  evaluatedScope: 3,
+  checks: [{ name: "unit", state: "passed", evaluatedScope: 3 }],
+});
+const approve = (user = human, commit = head, id = 10) => ({
+  id,
+  state: "APPROVED",
+  commit_id: commit,
+  user,
+});
+
+interface World {
+  head: string;
+  state: string;
+  reviews: unknown[];
+  checkConclusion: string;
+  protection: Record<string, unknown>;
+  permission: Record<string, string>;
+}
+const world = (overrides: Partial<World> = {}): World => ({
+  head,
+  state: "open",
+  reviews: [approve()],
+  checkConclusion: "success",
+  protection: {
+    required_status_checks: { contexts: [], checks: [] },
+    required_pull_request_reviews: { required_approving_review_count: 1 },
+  },
+  permission: { maintainer: "maintain", "drive-by": "read" },
+  ...overrides,
+});
+
+/** Fake GitHub; `between` mutates the world after the first full read. */
+const github = (initial: World, between?: (world: World) => void) => {
+  const state = structuredClone(initial);
+  let prReads = 0;
+  return vi.fn(async (url: string) => {
+    if (url === "/repos/org/repo/pulls/7") {
+      prReads += 1;
+      // Each read fetches the PR twice (readiness, then hub); 3 starts read two.
+      if (prReads === 3) between?.(state);
+      return {
+        state: state.state,
+        merged: false,
+        head: { sha: state.head, ref: "work/one" },
+        base: { ref: "main" },
+        user: author,
+      };
+    }
+    if (url.includes("/protection")) return state.protection;
+    if (url.includes("/rules/")) return [];
+    if (url.includes("/check-runs")) return { total_count: 0, check_runs: [] };
+    if (url.includes("/status?")) return { statuses: [] };
+    if (url.includes("/issues/")) return { labels: [] };
+    if (url.includes("/reviews?")) return state.reviews;
+    const permission = /\/collaborators\/([^/]+)\/permission$/.exec(url);
+    if (permission) {
+      const login = decodeURIComponent(permission[1]!);
+      const role = state.permission[login];
+      if (!role) throw new Error("inaccessible");
+      const user = [human, outsider, author, bot].find(
+        (candidate) => candidate.login === login,
+      )!;
+      return { permission: role, role_name: role, user };
+    }
+    throw new Error(`unexpected ${url}`);
+  });
+};
+const observe = (
+  transport: ReturnType<typeof github>,
+  extra: Partial<Parameters<typeof observeGitHubPrReadiness>[0]> = {},
+) =>
+  observeGitHubPrReadiness({
+    transport,
+    project,
+    signal: signal(),
+    localValidation: validation(),
+    ...extra,
+  });
+
+describe("exact-head PR readiness", () => {
+  it("is ready only with an authorized human approval and passed local validation on the head", async () => {
+    const transport = github(world());
+    const record = await observe(transport, {
+      expectations: { headRevision: head },
+    });
+    expect(record).toMatchObject({
+      state: "ready",
+      headRevision: head,
+      humanApproval: {
+        state: "approved",
+        approvals: [{ login: "maintainer", id: 2, commitId: head }],
+      },
+      requiredChecks: { state: "none" },
+      approvalSubstitute: false,
+      mergeAuthorized: false,
+    });
+    expect(isPrReadinessCurrent(record, head)).toBe(true);
+    expect(isPrReadinessCurrent(record, pushed)).toBe(false);
+    // GET-only: the transport has no method, and no mutating endpoint is read.
+    for (const [url] of transport.mock.calls)
+      expect(url).not.toMatch(/\/merge|auto-merge|\/events$/);
+  });
+
+  it.each([
+    ["bot approval", [approve(bot)], "pending"],
+    ["author self-approval", [approve(author)], "pending"],
+    ["unauthorized approver", [approve(outsider)], "pending"],
+    ["stale approval", [approve(human, stale)], "pending"],
+    [
+      "dismissed approval",
+      [approve(), { id: 11, state: "DISMISSED", commit_id: head, user: human }],
+      "pending",
+    ],
+    [
+      "changes requested",
+      [
+        approve(),
+        { id: 11, state: "CHANGES_REQUESTED", commit_id: head, user: outsider },
+      ],
+      "blocked",
+    ],
+  ])("%s cannot satisfy the human gate", async (_, reviews, state) => {
+    const record = await observe(github(world({ reviews })));
+    expect(record.state).toBe(state);
+    expect(record.humanApproval.approvals).toEqual([]);
+  });
+
+  it("keeps an approval through a later comment and requires one even without a review rule", async () => {
+    const commented = await observe(
+      github(
+        world({
+          reviews: [
+            approve(),
+            { id: 11, state: "COMMENTED", commit_id: head, user: human },
+          ],
+          protection: { required_status_checks: { contexts: [], checks: [] } },
+        }),
+      ),
+    );
+    expect(commented.state).toBe("ready");
+    expect(commented.humanApproval.requiredCount).toBe(1);
+    const none = await observe(
+      github(
+        world({
+          reviews: [],
+          protection: { required_status_checks: { contexts: [], checks: [] } },
+        }),
+      ),
+    );
+    expect(none.state).toBe("pending");
+  });
+
+  it("treats inaccessible authorization or truncated reviews as unknown", async () => {
+    expect(
+      (await observe(github(world({ permission: {} })))).humanApproval.state,
+    ).toBe("unknown");
+    const truncated = await observe(
+      github(
+        world({
+          reviews: Array.from({ length: 100 }, (_, i) =>
+            approve(human, head, i + 1),
+          ),
+        }),
+      ),
+    );
+    expect(truncated.state).toBe("unknown");
+  });
+
+  it.each([
+    ["missing", undefined, "pending"],
+    ["other head", validation(stale), "stale"],
+    ["failed", { ...validation(), state: "failed" }, "blocked"],
+    ["reserved", { ...validation(), state: "reserved" }, "pending"],
+    ["vacuous", { ...validation(), evaluatedScope: 0, checks: [] }, "unknown"],
+  ])(
+    "does not treat %s local validation as success",
+    async (_, local, state) => {
+      const record = await observe(github(world()), { localValidation: local });
+      expect(record.state).toBe(state);
+    },
+  );
+
+  it("reports pending or wrong-source required remote checks as conflicts, never passes", async () => {
+    const transport = github(
+      world({
+        protection: {
+          required_status_checks: {
+            contexts: ["build"],
+            checks: [{ context: "build", app_id: 42 }],
+          },
+          required_pull_request_reviews: { required_approving_review_count: 1 },
+        },
+      }),
+    );
+    const record = await observe(transport);
+    expect(record.state).toBe("unknown");
+    expect(record.remoteGateConflicts).toEqual(["build@42"]);
+  });
+
+  it.each([
+    [
+      "concurrent push",
+      (w: World) => {
+        w.head = pushed;
+        w.reviews = [approve(human, pushed)];
+      },
+    ],
+    ["PR closure", (w: World) => void (w.state = "closed")],
+    [
+      "review dismissal",
+      (w: World) =>
+        void w.reviews.push({
+          id: 11,
+          state: "DISMISSED",
+          commit_id: head,
+          user: human,
+        }),
+    ],
+    [
+      "out-of-order late review",
+      (w: World) =>
+        void w.reviews.unshift({
+          id: 5,
+          state: "CHANGES_REQUESTED",
+          commit_id: head,
+          user: outsider,
+        }),
+    ],
+    [
+      "changed check result",
+      (w: World) => {
+        w.protection = {
+          ...w.protection,
+          required_status_checks: { contexts: ["lint"], checks: [] },
+        };
+      },
+    ],
+  ])("is stale when %s happens between reads", async (_, between) => {
+    const record = await observe(github(world(), between), {
+      localValidation: validation(),
+    });
+    expect(record.state).toBe("stale");
+    expect(record.reasons[0]).toContain("changed between reads");
+  });
+
+  it("is stale when the PR head differs from the host-expected revision", async () => {
+    const record = await observe(github(world()), {
+      expectations: { headRevision: pushed },
+    });
+    expect(record.state).toBe("stale");
+  });
+
+  it("drops agent evidence for another head and never lets it satisfy the human gate", async () => {
+    const proof = notAssessedFailBeforeFixProof({
+      headRevision: head,
+      reason: "feature task",
+    });
+    const family = reviewerModelFamilyReadinessEvidence({
+      revision: stale,
+      relationship: "different-family",
+      evidenceDigest: "e".repeat(64),
+    });
+    const record = await observe(github(world({ reviews: [] })), {
+      agentEvidence: [failBeforeFixReadinessEvidence(proof), family],
+    });
+    expect(record.state).toBe("pending");
+    expect(record.humanApproval.state).toBe("pending");
+    expect(record.agentEvidence.map((item) => item.kind)).toEqual([
+      "fail-before-fix",
+    ]);
+    expect(renderPrReadinessLines(record)).toContain(
+      "Fail-before-fix: not-assessed (feature task) (evidence, not approval)",
+    );
+  });
+
+  it("lets a required agent-evidence policy block but never unblock", async () => {
+    const family = (relationship: "same-family" | "different-family") =>
+      reviewerModelFamilyReadinessEvidence({
+        revision: head,
+        relationship,
+        evidenceDigest: "e".repeat(64),
+      });
+    const policy = {
+      requiredAgentEvidence: [
+        {
+          kind: "reviewer-model-family" as const,
+          accept: ["different-family"],
+        },
+      ],
+    };
+    expect(
+      (
+        await observe(github(world()), {
+          agentEvidence: [family("same-family")],
+          expectations: policy,
+        })
+      ).state,
+    ).toBe("blocked");
+    expect(
+      (await observe(github(world()), { expectations: policy })).state,
+    ).toBe("pending");
+    expect(
+      (
+        await observe(github(world({ reviews: [] })), {
+          agentEvidence: [family("different-family")],
+          expectations: policy,
+        })
+      ).state,
+    ).toBe("pending");
+  });
+
+  it("rejects a contradictory ready record and reports ADO as unknown", async () => {
+    const ready = await observe(github(world()));
+    expect(
+      prReadinessRecordSchema.safeParse({
+        ...ready,
+        humanApproval: { ...ready.humanApproval, approvals: [] },
+      }).success,
+    ).toBe(false);
+    const ado = await observeGitHubPrReadiness({
+      transport: vi.fn(),
+      project: {
+        ...project,
+        hub: {
+          kind: "ado",
+          organization: "o",
+          project: "p",
+          repository: "r",
+          pullRequest: 7,
+        },
+      },
+      signal: signal(),
+      localValidation: validation(),
+    });
+    expect(ado.state).toBe("unknown");
+  });
+
+  it("classifies approvals purely by latest decisive review per reviewer id", () => {
+    const renamed = { ...human, login: "renamed" };
+    expect(
+      classifyPrHumanApproval({
+        reviews: [
+          { id: 2, state: "APPROVED", commit_id: head, user: renamed },
+          { id: 1, state: "CHANGES_REQUESTED", commit_id: head, user: human },
+        ],
+        headRevision: head,
+        authorId: 1,
+        configuredCount: 0,
+        authorization: { 2: "authorized" },
+      }),
+    ).toMatchObject({ state: "approved", requiredCount: 1 });
+    expect(
+      evaluatePrReadiness({
+        repository: "org/repo",
+        pullRequest: 7,
+        pr: null,
+        checks: null,
+        humanApproval: { state: "approved", requiredCount: 1, approvals: [] },
+        localValidation: validation(),
+        observationDigest: null,
+      }).state,
+    ).toBe("unknown");
+  });
+});
