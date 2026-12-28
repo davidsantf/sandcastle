@@ -73,10 +73,11 @@ export interface CoworkReviewContext {
 
 export function isCoworkReviewPath(value: string): boolean {
   return (
-    /^[A-Za-z0-9.][A-Za-z0-9._/-]{0,199}$/.test(value) &&
+    value.length <= 200 &&
+    !/[\p{Cc}\\:]/u.test(value) &&
     value
       .split("/")
-      .every((part) => part.length > 0 && part !== "." && part !== "..")
+      .every((part) => part.length > 0 && !/[. ]$/.test(part))
   );
 }
 

@@ -217,6 +217,7 @@ describe("host-owned PR risk rules", { timeout: 30_000 }, () => {
     f.write("src/value.ts", "export const value = 2;\n".repeat(100));
     const medium = f.commit();
     f.write(".github/workflows/check.yml", "name: Fixture\n");
+    f.write("docs/app/docs/[[...slug]]/page.tsx", "export default null;\n");
     const high = f.commit();
     const request: OrchestrationWorkerRequest = {
       invocation: "fixture",
@@ -259,6 +260,7 @@ describe("host-owned PR risk rules", { timeout: 30_000 }, () => {
       changedFiles: [
         ".github/workflows/check.yml",
         "README.md",
+        "docs/app/docs/[[...slug]]/page.tsx",
         "src/value.ts",
       ],
     });

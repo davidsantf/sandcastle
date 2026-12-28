@@ -553,10 +553,12 @@ describe("staged review evidence, not worker approval", () => {
       );
     }
   });
-  it("reviews repository dot-directories without admitting non-canonical paths", async () => {
+  it("reviews literal Git paths without admitting ambiguous path aliases", async () => {
     const changedFiles = [
       ".github/workflows/check.yml",
       ".sandcastle/config.ts",
+      "docs/app/docs/[[...slug]]/page.tsx",
+      "docs/Getting started.md",
     ];
     expect(
       (
@@ -567,7 +569,16 @@ describe("staged review evidence, not worker approval", () => {
         )
       ).state,
     ).toBe("ready");
-    for (const path of ["../outside", "src//file", "src/./file", "/absolute"])
+    for (const path of [
+      "../outside",
+      "src//file",
+      "src/./file",
+      "src/.. /file",
+      "/absolute",
+      "C:/absolute",
+      "src\\..\\outside",
+      "src/line\nbreak.ts",
+    ])
       expect(
         (
           await runCoworkReview(
