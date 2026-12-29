@@ -1,7 +1,16 @@
 # Agentic evidence implementation plan
 
-Status: proposed. Implements [specification](spec.md) in small independently
+Status (December 28, 2026): partially implemented; the roadmap is not fully
+accepted. Implements [specification](spec.md) in small independently
 reviewable slices, under existing ADR authority. No deployment/remote effects.
+Slice admissions, issue-cycle governance and the acceptance/residual matrix
+are recorded on [#44](https://github.com/davidsantf/sandcastle/issues/44),
+starting from the
+[dated governance record](https://github.com/davidsantf/sandcastle/issues/44#issuecomment-7359092432).
+That record raised the issue-tracking cap from 10 to 50 iterations. It does
+not change the product's runtime ten-cycle accounting in the specification.
+The E1a candidate section and the cycle counts below are historical.
+The original status was "proposed".
 
 ## First candidate: E1a, host-owned post-PR envelope binding
 
@@ -66,7 +75,8 @@ view. Full R, full V1/V2 and recovery/owner/effect qualification remain separate
 No seven-panel completion, evidence-body navigation, redesign, controls, provider
 polling, live attestation or authority expansion. This exception does not amend
 other prerequisites in the table. Issue44 admits cycle8/10, preserving all prior
-history and two remaining cycles; no automatic continuation.
+history and two remaining cycles; no automatic continuation. (Historical count
+as of December 9; see #44 for the current governance count.)
 
 | Slice                      | Prerequisites                        | Targets / expected evidence                                                                                         |
 | -------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |

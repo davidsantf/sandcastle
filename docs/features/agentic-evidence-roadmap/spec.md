@@ -1,6 +1,12 @@
 # Agentic evidence, evaluation and visualization
 
-Status: independently reviewed as ready for E1a proposal; not slice approval.
+Status (December 28, 2026): partially implemented; the roadmap is not fully
+accepted. Slice admissions, governance and the acceptance/residual matrix are
+recorded on [#44](https://github.com/davidsantf/sandcastle/issues/44), starting
+from the [dated governance record](https://github.com/davidsantf/sandcastle/issues/44#issuecomment-7359092432).
+That record raised the issue-tracking cap from 10 to 50 iterations. It does not
+change the product's runtime ten-cycle invariant below.
+Original status: independently reviewed as ready for E1a proposal; not slice approval.
 Baseline: `0da06cdb5bd88bee9233cc1e0f38694d3f53f8b4`, clean worktree
 observed 2026-11-25. This specification extends existing host-owned orchestration,
 not its authority. Each implementation slice requires explicit slice approval.
@@ -191,8 +197,8 @@ independent review and shared issue-cycle accounting. No fake GitHub-to-ADO IDs.
 The independent read-only `roadmap-spec-review` runtime reviewer returned no
 material findings on 2026-11-25. This is specification review, not executable
 acceptance or implementation authorization; installed/native/live evidence
-remains unverified. E1a still requires the spec-slice agent's explicit proposal
-and approval.
+remains unverified. At that time, E1a still required the spec-slice agent's
+explicit proposal and approval (historical; E1a has since merged in PR42).
 
 All requirements are specification scope, not permission to implement them in one
 turn. See plan/tasks for approved-slice boundaries. Test current behavior before
