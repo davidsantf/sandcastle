@@ -524,18 +524,18 @@ async function fixture(
     pass,
   };
 }
-// These scenarios execute multiple real Git/check/review subprocess stages:
-// one full lifecycle spawns about 190 Git processes, several synchronously
-// (for example the per-pass repository check in
+// Every scenario here runs real Git/check/review subprocess stages: one full
+// lifecycle spawns about 190 subprocesses, almost all Git, several of them
+// synchronous (for example the per-pass repository check in
 // OrchestrationWorkspaceRepositories.ts). Windows process creation slows with
-// CPU contention, so under concurrent suite runs (#131) these tests ran
-// 1.5-3x longer while still finishing. With three concurrent full runs the
-// slowest test outside the lifecycle families took 27 s, and the multi-cycle
-// lifecycle families took 39-61 s. The budgets keep about 2x that headroom
-// and still fail a genuine hang.
-const suiteBudgetMs = 60_000;
+// CPU contention, so concurrent suite runs (#131) made tests 1.5-3x slower
+// while they still finished. Under three concurrent full runs the slowest test
+// took 61 s, and the same test varied about 2x between rounds. Below the
+// budget, timed-out tests kept running and broke the next test through the
+// shared `run` mock and publisher spy. The budget is about 2x the worst
+// observation and still fails a genuine hang.
 const lifecycleBudgetMs = 120_000;
-describe("native lifecycle fixtures", { timeout: suiteBudgetMs }, () => {
+describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
   const controls: CopilotExecutionControls = {
     profile: "local-files",
     maxAiCredits: 30,
@@ -1063,7 +1063,6 @@ describe("native lifecycle fixtures", { timeout: suiteBudgetMs }, () => {
       await f.pass(activeConfiguration);
       expect(vi.mocked(run).mock.calls.length).toBe(calls);
     },
-    lifecycleBudgetMs,
   );
 
   it.each(["fresh", "stale"] as const)(
@@ -1115,7 +1114,6 @@ describe("native lifecycle fixtures", { timeout: suiteBudgetMs }, () => {
       await f.pass(f.configuration);
       expect(vi.mocked(run).mock.calls.length).toBe(calls);
     },
-    lifecycleBudgetMs,
   );
 
   it("E2b typed initial-loop verdict never turns unknown review billing into clean or a new cycle", async () => {
@@ -3305,7 +3303,6 @@ describe("native lifecycle fixtures", { timeout: suiteBudgetMs }, () => {
         selected.mockRestore();
       }
     },
-    lifecycleBudgetMs,
   );
   it.each([
     ["github", false],
@@ -3361,7 +3358,6 @@ describe("native lifecycle fixtures", { timeout: suiteBudgetMs }, () => {
         selected.mockRestore();
       }
     },
-    lifecycleBudgetMs,
   );
   it("accepts ADO follow-up only as readiness-only Azure CLI policy", async () => {
     const approver = "00000000-0000-0000-0000-00000000000A";
