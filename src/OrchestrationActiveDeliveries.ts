@@ -123,8 +123,9 @@ export const decisionTime = (proposal: OrchestrationProposal) =>
 export type DeliveryPullRequestState = "open" | "merged" | "closed";
 
 /**
- * At capacity only: GET-reads each active delivery's PR and durably releases
- * merged or closed ones. Unreadable or ambiguous state keeps the slot held.
+ * Only at capacity with an approval waiting: GET-reads each active delivery's
+ * PR and durably releases merged or closed ones. Unreadable or ambiguous state
+ * keeps the slot held.
  */
 export async function releaseTerminalDeliveries(input: {
   store: OrchestrationIntakeStore;
@@ -148,7 +149,7 @@ export async function releaseTerminalDeliveries(input: {
     input.focus,
     input.proposals,
   );
-  if (capacity.available) return diagnostics;
+  if (capacity.available || !capacity.queued.length) return diagnostics;
   for (const id of capacity.active) {
     const proposal = input.proposals.find((value) => value.id === id)!;
     const pullRequest = input.pullRequest(id);

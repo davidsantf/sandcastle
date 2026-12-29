@@ -1149,12 +1149,24 @@ describe("active delivery release records", () => {
     list: () => OrchestrationProposal[],
     readState: Parameters<typeof releaseTerminalDeliveries>[0]["readState"],
     pullRequest: number | null = 9,
+    waiting = true,
   ) =>
     releaseTerminalDeliveries({
       store: ctx.store,
       namespace: ctx.configuration.id,
       focus: ctx.configuration.focus,
-      proposals: list(),
+      // A second issue's approval waiting for the slot.
+      proposals: waiting
+        ? [
+            ...list(),
+            {
+              ...list()[0]!,
+              id: "waiting",
+              status: "approved",
+              source: { ...list()[0]!.source, id: "2" },
+            },
+          ]
+        : list(),
       pullRequest: () => pullRequest ?? undefined,
       readState,
       signal: signal(),
@@ -1185,10 +1197,11 @@ describe("active delivery release records", () => {
       deliveryCapacity(ctx.store, ctx.configuration.id, {}, list()),
     ).toMatchObject({ active: [], available: true });
   });
-  it("does not read PR state below the limit or for a delivery without a PR", async () => {
+  it("does not read PR state below the limit, with nothing waiting, or for a delivery without a PR", async () => {
     const { ctx, list } = await proposals();
     const readState = vi.fn(async () => "merged" as const);
     expect(await release(ctx, list, readState, null)).toEqual([]);
+    expect(await release(ctx, list, readState, 9, false)).toEqual([]);
     ctx.configuration.focus.maxActiveDeliveries = 2;
     expect(await release(ctx, list, readState)).toEqual([]);
     expect(readState).not.toHaveBeenCalled();
