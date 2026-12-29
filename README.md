@@ -212,8 +212,10 @@ An opt-in `followup.readiness` setting makes the worker observe exact-head
 readiness once nothing is left to fix, and can maintain one evidence comment on
 the PR. `ready` requires an authorized human approval and passed local validation
 on that exact head. When the branch requires approval of the most recent push,
-that approval must come from someone other than the latest pusher; unevaluated
-policies such as code-owner reviews keep readiness `unknown`. ADO sources with
+that approval must come from someone other than the latest pusher. When code-owner
+review is required, each changed path needs an approval from an individual code
+owner; team- or email-owned paths and other unevaluated policies keep readiness
+`unknown`. ADO sources with
 Azure CLI authentication can opt into a readiness-only follow-up
 (`reviewComments: "none"`, `readiness.ado`) that validates and observes the
 exact head read-only, counting only configured approver identities, within a

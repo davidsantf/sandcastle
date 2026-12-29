@@ -4,6 +4,8 @@ import {
   adoReadinessDeadlineReason,
   observeAdoPrReadiness,
   classifyAdoPrHumanApproval,
+  classifyPrCodeOwnerApproval,
+  codeOwnersPatternMatcher,
   classifyPrHumanApproval,
   classifyPrLastPushApproval,
   evaluatePrReadiness,
@@ -19,6 +21,7 @@ import { notAssessedFailBeforeFixProof } from "./OrchestrationFailBeforeFix.js";
 const head = "a".repeat(40);
 const pushed = "c".repeat(40);
 const stale = "b".repeat(40);
+const baseSha = "d".repeat(40);
 const author = { login: "author", id: 1, type: "User" };
 const human = { login: "maintainer", id: 2, type: "User" };
 const outsider = { login: "drive-by", id: 3, type: "User" };
@@ -61,6 +64,10 @@ interface World {
   headRepo?: string;
   rules?: unknown[];
   pushActivity?: unknown;
+  baseSha?: string;
+  codeowners?: Record<string, string>;
+  codeownersErrors?: unknown;
+  files?: unknown[];
 }
 const world = (overrides: Partial<World> = {}): World => ({
   head,
@@ -92,15 +99,36 @@ const github = (initial: World, between?: (world: World) => void) => {
           ref: "work/one",
           ...(state.headRepo ? { repo: { full_name: state.headRepo } } : {}),
         },
-        base: { ref: "main" },
+        base: { ref: "main", sha: baseSha },
         user: author,
       };
     }
     if (url.includes("/protection")) return state.protection;
+    if (url === "/repos/org/repo/branches/main")
+      return { commit: { sha: state.baseSha ?? baseSha } };
     if (url.includes("/rules/")) return state.rules ?? [];
     if (url.includes("/activity?")) {
       if (state.pushActivity === undefined) throw new Error("HTTP 404");
       return state.pushActivity;
+    }
+    const contents = /\/contents\/(.+)\?ref=/.exec(url);
+    if (contents) {
+      const text = state.codeowners?.[contents[1]!];
+      if (text === undefined)
+        throw new Error("GitHub workflow GET failed (404)");
+      return {
+        type: "file",
+        encoding: "base64",
+        size: text.length,
+        content: Buffer.from(text).toString("base64"),
+      };
+    }
+    if (url.includes("/codeowners/errors?"))
+      return state.codeownersErrors ?? { errors: [] };
+    const page = /\/pulls\/7\/files\?per_page=100&page=(\d+)$/.exec(url);
+    if (page) {
+      const start = (Number(page[1]) - 1) * 100;
+      return (state.files ?? []).slice(start, start + 100);
     }
     if (url.includes("/check-runs")) return { total_count: 0, check_runs: [] };
     if (url.includes("/status?")) return { statuses: [] };
@@ -517,7 +545,7 @@ describe("latest-push approval and named unknown policies", () => {
     expect(record.state).toBe("stale");
   });
 
-  it("names policies readiness does not evaluate, including code owners", async () => {
+  it("names policies readiness does not evaluate", async () => {
     const record = await observe(
       github(
         lastPushWorld({
@@ -537,7 +565,7 @@ describe("latest-push approval and named unknown policies", () => {
     );
     expect(record.state).toBe("unknown");
     expect(record.reasons).toContain(
-      "repository policy not evaluated: code-owner-review, linear-history, rule:merge_queue",
+      "repository policy not evaluated: linear-history, rule:merge_queue",
     );
   });
 
@@ -1110,5 +1138,203 @@ describe("ADO readiness observer (GET-only)", () => {
     });
     controller.abort(new Error("stopped"));
     await expect(pending).rejects.toThrow("stopped");
+  });
+});
+
+describe("code-owner review (individual owners)", () => {
+  it.each([
+    ["*", "a.txt", true],
+    ["*", "x/y/z.go", true],
+    ["*.js", "src/app.js", true],
+    ["*.js", "app.jsx", false],
+    ["/build/logs/", "build/logs/a.txt", true],
+    ["/build/logs/", "build/logs/x/y.txt", true],
+    ["/build/logs/", "src/build/logs/a.txt", false],
+    ["/build/logs/", "build/logs", false],
+    ["docs/*", "docs/getting-started.md", true],
+    ["docs/*", "docs/build-app/troubleshooting.md", false],
+    ["docs/*", "x/docs/a.md", false],
+    ["apps/", "apps/a.ts", true],
+    ["apps/", "x/apps/b/c.ts", true],
+    ["/docs/", "docs/a/b.md", true],
+    ["/docs/", "x/docs/y.md", false],
+    ["**/logs", "logs/a", true],
+    ["**/logs", "deeply/nested/logs/x", true],
+    ["/apps/github", "apps/github/x.ts", true],
+    ["/apps/github", "apps/githubx/y.ts", false],
+    ["src/**/test.ts", "src/test.ts", true],
+    ["src/**/test.ts", "src/a/b/test.ts", true],
+  ])(
+    "matches %s against %s as %s (GitHub doc semantics)",
+    (pattern, path, expected) => {
+      expect(codeOwnersPatternMatcher(pattern)!(path)).toBe(expected);
+    },
+  );
+
+  it.each([
+    "!foo",
+    "[ab].js",
+    "a?.js",
+    "\\#x",
+    "/",
+    "/src/a.*b**",
+    "**.*",
+    "a**",
+  ])("refuses unsupported pattern %s", (pattern) =>
+    expect(codeOwnersPatternMatcher(pattern)).toBeNull(),
+  );
+
+  const classify = (
+    codeowners: string | null,
+    files: unknown,
+    approvals = [{ login: "Maintainer" }],
+    errors: unknown = { errors: [] },
+  ) => classifyPrCodeOwnerApproval({ codeowners, errors, files, approvals });
+  const file = (filename: string, previous_filename?: string) => ({
+    filename,
+    ...(previous_filename ? { previous_filename } : {}),
+  });
+
+  it("is satisfied only when every owned path has an owner approval; the last match wins", () => {
+    const owners =
+      "*  @global\n*.js @maintainer # inline comment\n/apps/github\n";
+    expect(classify(owners, [file("src/app.js")]).state).toBe("satisfied");
+    expect(classify(owners, [file("apps/github/x.md")]).state).toBe(
+      "satisfied",
+    );
+    expect(classify(owners, [file("README.md")])).toEqual({
+      state: "pending",
+      reason: "code owner approval missing for 1 changed path(s)",
+    });
+    expect(classify(owners, [file("src/app.js")], []).state).toBe("pending");
+    // Renames need the owners of both the old and new path.
+    expect(classify(owners, [file("src/app.js", "README.md")]).state).toBe(
+      "pending",
+    );
+  });
+
+  it.each([
+    ["no CODEOWNERS file", null, [file("a.js")], undefined],
+    [
+      "a reported CODEOWNERS error",
+      "* @maintainer",
+      [file("a.js")],
+      { errors: [{ line: 1 }] },
+    ],
+    ["unavailable errors", "* @maintainer", [file("a.js")], null],
+    ["unsupported syntax", "!a.js @maintainer", [file("a.js")], undefined],
+    ["a team owner", "* @org/team", [file("a.js")], undefined],
+    ["an email owner", "* owner@example.com", [file("a.js")], undefined],
+    ["a truncated file list", "* @maintainer", null, undefined],
+  ])("is unknown for %s", (_, owners, files, errors) => {
+    expect(
+      classify(
+        owners,
+        files,
+        undefined,
+        errors === undefined ? { errors: [] } : errors,
+      ).state,
+    ).toBe("unknown");
+  });
+
+  it("lets an individual owner on a team line satisfy the path", () => {
+    expect(classify("* @org/team @maintainer", [file("a.js")]).state).toBe(
+      "satisfied",
+    );
+  });
+
+  const ownersWorld = (overrides: Partial<World> = {}) =>
+    world({
+      protection: {
+        required_status_checks: { contexts: [], checks: [] },
+        required_pull_request_reviews: {
+          required_approving_review_count: 1,
+          require_code_owner_reviews: true,
+        },
+      },
+      codeowners: { CODEOWNERS: "* @maintainer\n" },
+      files: [file("src/a.ts")],
+      ...overrides,
+    });
+
+  it("is ready when an owner approves the head, reading CODEOWNERS at the base revision GET-only", async () => {
+    const transport = github(ownersWorld());
+    const record = await observe(transport);
+    expect(record.state).toBe("ready");
+    const urls = transport.mock.calls.map(([url]) => url);
+    expect(urls).toContain(
+      `/repos/org/repo/contents/CODEOWNERS?ref=${baseSha}`,
+    );
+    expect(urls).toContain(`/repos/org/repo/codeowners/errors?ref=${baseSha}`);
+    expect(urls).toContain("/repos/org/repo/pulls/7/files?per_page=100&page=1");
+  });
+
+  it("uses .github before the root and docs locations", async () => {
+    const record = await observe(
+      github(
+        ownersWorld({
+          codeowners: {
+            ".github/CODEOWNERS": "* @someone-else\n",
+            CODEOWNERS: "* @maintainer\n",
+          },
+        }),
+      ),
+    );
+    expect(record.state).toBe("pending");
+    expect(record.reasons).toContain(
+      "code owner approval missing for 1 changed path(s)",
+    );
+  });
+
+  it("is unknown for a team-owned path and stale when the base moves between reads", async () => {
+    const team = await observe(
+      github(ownersWorld({ codeowners: { CODEOWNERS: "* @org/team\n" } })),
+    );
+    expect(team.state).toBe("unknown");
+    expect(team.reasons).toContain(
+      "a changed path is owned by a team or email code owner",
+    );
+    const moved = await observe(
+      github(ownersWorld(), (w) => void (w.baseSha = "e".repeat(40))),
+    );
+    expect(moved.state).toBe("stale");
+  });
+
+  it("reads CODEOWNERS at the current base branch tip, not the PR base snapshot", async () => {
+    const tip = "f".repeat(40);
+    const transport = github(
+      ownersWorld({
+        baseSha: tip,
+        codeowners: { CODEOWNERS: "* @maintainer\n/src/ @someone-else\n" },
+      }),
+    );
+    const record = await observe(transport);
+    expect(record.state).toBe("pending");
+    expect(transport.mock.calls.map(([url]) => url)).toContain(
+      `/repos/org/repo/contents/CODEOWNERS?ref=${tip}`,
+    );
+  });
+
+  it("is unknown when the base branch tip is unobservable", async () => {
+    const transport = github(ownersWorld());
+    const inner = transport.getMockImplementation()!;
+    transport.mockImplementation(async (url: string) => {
+      if (url === "/repos/org/repo/branches/main") throw new Error("HTTP 500");
+      return inner(url);
+    });
+    const record = await observe(transport);
+    expect(record.state).toBe("unknown");
+  });
+
+  it("is unknown when more than 1000 changed files may exist", async () => {
+    const record = await observe(
+      github(
+        ownersWorld({
+          files: Array.from({ length: 1000 }, (_, i) => file(`f${i}.ts`)),
+        }),
+      ),
+    );
+    expect(record.state).toBe("unknown");
+    expect(record.reasons).toContain("changed files unavailable or truncated");
   });
 });
