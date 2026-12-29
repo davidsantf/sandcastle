@@ -434,7 +434,7 @@ describe("discovery anchored lifecycle [W042]", () => {
       },
     });
   });
-});
+}, 60_000);
 
 // W044 / FR-047/051/052 / CC-012/034/035: integrated finalization uses
 // real authority and publication, including abort raised by mandatory cleanup.
@@ -733,7 +733,7 @@ describe("integrated discovery finalization [W044]", () => {
       });
     },
   );
-});
+}, 60_000);
 
 // W044 / FR-036/051-053/059: no abandoned ledger writes or late seam effects.
 describe("discovery cancellation boundaries and retired lifecycles [W044]", () => {
@@ -1037,7 +1037,7 @@ describe("discovery cancellation boundaries and retired lifecycles [W044]", () =
         }
     },
   );
-});
+}, 60_000);
 
 // W044 / SEC-A01-A07 / CC-024/027/031: only public IDs and expressly
 // authorized workflow values may leave the private fact/authorization boundary.
@@ -1172,7 +1172,7 @@ describe("discovery integrated privacy [W044]", () => {
       JSON.stringify(await readWatcherLedgerArtifacts(f.repositoryRoot)),
     ).toContain("authorized-initial-phase");
   });
-});
+}, 60_000);
 
 // W044 / FR-036/052/059: signal eligibility survives abort and failed cleanup,
 // but it never survives an invalid or missing checkpoint acknowledgement.
@@ -1264,4 +1264,4 @@ describe("awaited checkpoint settlement [W044]", () => {
         expect(JSON.stringify(surface)).not.toMatch(/private-/);
     },
   );
-});
+}, 60_000);

@@ -498,7 +498,7 @@ describe("whole-page matching [W040 / TEST-034/038]", () => {
       });
     },
   );
-});
+}, 60_000);
 
 // W040 / CC-004 and FR-036a: shared claim and stale-anchor protections.
 describe("discovery existing-record controls", () => {
@@ -659,4 +659,4 @@ describe("discovery existing-record controls", () => {
       expect(effect).not.toHaveBeenCalled();
     },
   );
-});
+}, 60_000);

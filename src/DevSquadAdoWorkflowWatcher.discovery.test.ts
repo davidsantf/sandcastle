@@ -702,4 +702,4 @@ describe("public offline examples and inference [W045]", () => {
       (await read("../README.md")).includes(example ?? "missing fixture"),
     ).toBe(true);
   });
-});
+}, 60_000);

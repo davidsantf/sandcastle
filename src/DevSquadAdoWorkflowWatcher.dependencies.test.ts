@@ -331,7 +331,7 @@ describe("DevSquadAdoWorkflowWatcher dependency boundary", () => {
     expect(outcome.value.outcomes[0]).toMatchObject({ kind: "acted" });
     expect(delaySource.backoffs()).toEqual([]);
   }, 60_000);
-});
+}, 60_000);
 
 describe("DevSquadAdoWorkflowWatcher public surface", () => {
   it("[TEST-025] exposes every watcher operation from the package entry point", () => {

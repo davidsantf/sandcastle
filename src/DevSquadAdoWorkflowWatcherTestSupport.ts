@@ -364,7 +364,15 @@ export const openWatcherLedger = async (
   return opened.value;
 };
 
-/** Create a temporary repository root and open an isolated ledger in it. */
+/**
+ * Create a temporary repository root and open an isolated ledger in it.
+ *
+ * Every ledger mutation is real filesystem publication (exclusive create,
+ * write, hard-link, directory listing) even on the trusted test platform, so
+ * suites built on this fixture declare a 60_000 ms budget like the original
+ * watcher suites. Under parallel worker load such tests routinely take several
+ * seconds (#124); pure seam and validation suites keep vitest's 5s default.
+ */
 export const createWatcherLedgerFixture = async (
   now?: () => Date,
 ): Promise<WatcherLedgerFixture> => {

@@ -717,7 +717,7 @@ describe("retained discovery scheduling [W043]", () => {
     expect(entry).not.toHaveBeenCalled();
     expect(effect).not.toHaveBeenCalled();
   });
-});
+}, 60_000);
 
 // Empty/missing-record seams keep large bounds tests offline without filesystem cost.
 const boundedOptions = (): RunDevSquadAdoDiscoveryWatchPassOptions => {
@@ -1104,7 +1104,7 @@ describe("multi-page traversal and restart [W043]", () => {
     expect(clock).toHaveBeenCalledTimes(3);
     expect(discover).toHaveBeenCalledTimes(1);
   });
-});
+}, 60_000);
 
 // Construct exact canonical JSON boundaries, independently of the production meter.
 // Each retained scalar is bounded; only the tests serialize the full payload.
@@ -1606,4 +1606,4 @@ describe("terminal observation disposition [W043]", () => {
       expect(f.tracked.releaseClaim).toHaveBeenCalledTimes(1);
     },
   );
-});
+}, 60_000);
