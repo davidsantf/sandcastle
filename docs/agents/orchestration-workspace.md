@@ -1021,12 +1021,52 @@ is not evidence that a live issue was implemented or independently reviewed.
 
 `focus` accepts the full focus object from `list`: `mode` (`observe`, `propose`,
 `execute`), `projectIds`, optional `team`/`iteration`/`query`, `priorities`,
-`maxConcurrency`, `budgets` (`maxItems`, `maxAttempts`, `maxRuntimeMs`) and exact
+`maxConcurrency`, optional `maxActiveDeliveries`, `budgets` (`maxItems`,
+`maxAttempts`, `maxRuntimeMs`) and exact
 `permissions` (`projectId`, `action`). Actions are `discover`, `investigate`,
 `implement`, `publish-item`, `publish-pr`, `downstream`. Initial mode is observe,
 with no focused projects and no permissions. Changing the mode does not imply
 any permission. Broader focus/grants require a trusted local configuration edit;
 the service control channel may only narrow its current focus.
+
+### Active delivery limit
+
+`maxActiveDeliveries` (whole number 1-16; absent means 1) limits native
+deliveries across all issues and sources in the workspace. A delivery is active
+from native admission (`dispatching`, `dispatched`, or an approved proposal
+whose dispatch outcome is `unknown`) until a durable
+`native-delivery-release/<digest>` record says its PR was merged or closed, or
+an operator abandoned it. Awaiting human PR approval still counts as active, and
+completing the core lifecycle never releases a slot because it never merges.
+`maxConcurrency` is unrelated: it limits tasks inside one admitted catalog.
+
+At the limit, approved proposals stay `approved` in the durable queue with a
+`queued: active delivery limit N reached` diagnostic. No reservation, ledger
+entry or worker is created for them, and they are never dropped. Planning and
+policy decisions for other issues continue, so plans are ready when a slot
+frees. Freed slots go to the oldest approval or policy decision within the
+existing project priority; a proposal approved by policy in the current pass
+waits for older approvals in that pass. The count is recomputed from the store
+before every admission and again atomically inside the queue's dispatch
+reservation, so restart and replay cannot admit beyond the limit.
+
+While the limit is reached, each execute-mode tick reads (GET only) the PR of
+each active delivery that recorded one, using the source's exact GitHub account
+or ADO read transport. Merged or closed PRs (ADO `completed`/`abandoned`) get a
+create-only host release record. Unreadable or ambiguous state keeps the slot
+held. A delivery without a PR, such as one blocked before publication, is
+released only by the operator:
+
+```powershell
+sandcastle orchestrate workspace release-delivery --database C:\work\orchestration.sqlite --proposal <proposal-id> --reason "Abandoned after review; superseded by #123"
+```
+
+The command requires a stopped/released service with no reserved operations and
+an admitted, unreleased proposal. It records `abandoned` with the operator's
+reason. Released lifecycles get no further recovery, advance or PR follow-up
+effects, and summaries show `released`. It never closes a PR, deletes a branch
+or discards retained evidence. Existing workspaces with more active deliveries
+than the limit keep them but admit nothing new until enough are released.
 
 `discovery-add` accepts:
 

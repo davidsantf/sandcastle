@@ -26,6 +26,8 @@ import {
   prFollowupRecordSchema,
 } from "./OrchestrationPrFollowup.js";
 import { prWorkerKey, runWorkspacePrWorker } from "./OrchestrationPrWorker.js";
+import { releaseWorkspaceDelivery } from "./OrchestrationDeliveryRelease.js";
+import { deliveryCapacity } from "./OrchestrationActiveDeliveries.js";
 import { capturedNativeThreadIds } from "./OrchestrationPrFeedbackEffects.js";
 import {
   prReadinessEvidenceKey,
@@ -6124,6 +6126,139 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       ),
     ).toBe(true);
     expect(observed.implementationRecorded).toBe(true);
+  });
+  it("recovers the slot holder at capacity, then gives it no further effects once operator-released", async () => {
+    const f = await fixture();
+    const admit = () =>
+      runLocalOrchestrationPass({
+        configuration: f.configuration,
+        store: f.store,
+        tick: async (context) => {
+          const dispatcher = createWorkspaceNativeDispatcher({
+            context: { ...context, journalPath: f.filename },
+            transport: () => f.transport,
+            invoke: run,
+          });
+          await f.queue.execute(
+            {
+              proposalId: f.proposal.id,
+              configurationRevision: f.configuration.revision,
+            },
+            {
+              authorize: () => true,
+              refresh: async (item) => item,
+              dispatch: (item, approved) =>
+                dispatcher.dispatch(item, approved, AbortSignal.abort()),
+            },
+            context.signal,
+          );
+        },
+      });
+    await admit();
+    const secondRaw = {
+      ...f.raw,
+      number: 2,
+      html_url: "https://github.com/fixture/api/issues/2",
+    };
+    const original = f.transport.getMockImplementation()!;
+    f.transport.mockImplementation(async (request) =>
+      request.url.includes("/issues/2")
+        ? { status: 200, body: secondRaw }
+        : original(request),
+    );
+    const second = await createOrchestrationDiscoveryAdapter(
+      f.source,
+      f.transport,
+    ).refresh({ ...f.item, id: "2", url: secondRaw.html_url }, signal());
+    const planned = await f.queue.plan(
+      f.queue.ingest(second, f.configuration.revision).id,
+      async () => artifacts,
+      signal(),
+    );
+    f.queue.review({
+      proposalId: planned.id,
+      proposalDigest: planned.digest!,
+      sourceRevision: planned.sourceRevision,
+      configurationRevision: planned.configurationRevision,
+      decision: "approve",
+    });
+    const proposals = () => f.queue.list().map((entry) => entry.proposal);
+    const held = f.queue.get(f.proposal.id).proposal;
+    // At capacity for new issues, but recovering the stranded slot holder is
+    // the same delivery, never a new admission.
+    expect(
+      deliveryCapacity(
+        f.store,
+        f.configuration.id,
+        f.configuration.focus,
+        proposals(),
+        f.queue.get(planned.id).proposal,
+      ),
+    ).toMatchObject({ active: [f.proposal.id], available: false });
+    expect(
+      deliveryCapacity(
+        f.store,
+        f.configuration.id,
+        f.configuration.focus,
+        proposals(),
+        held,
+      ),
+    ).toMatchObject({ active: [], available: true });
+    await runLocalOrchestrationPass({
+      configuration: f.configuration,
+      store: f.store,
+      tick: async (context) => {
+        await createWorkspaceNativeDispatcher({
+          context: { ...context, journalPath: f.filename },
+          transport: () => f.transport,
+          invoke: run,
+        }).recover(context.signal);
+      },
+    });
+    expect(run).toHaveBeenCalled();
+    expect(f.queue.get(planned.id).proposal.status).toBe("approved");
+    vi.mocked(run).mockClear();
+    expect(() =>
+      releaseWorkspaceDelivery(f.store, {
+        proposalId: "missing",
+        reason: "Operator abandoned the delivery",
+      }),
+    ).toThrow("Only an admitted delivery can be released");
+    expect(
+      releaseWorkspaceDelivery(f.store, {
+        proposalId: f.proposal.id,
+        reason: "Operator abandoned the delivery",
+      }),
+    ).toMatchObject({
+      release: { reason: "abandoned", actor: "operator" },
+      deliveryCapacity: { max: 1, active: [] },
+    });
+    expect(() =>
+      releaseWorkspaceDelivery(f.store, {
+        proposalId: f.proposal.id,
+        reason: "Operator abandoned the delivery",
+      }),
+    ).toThrow("already released");
+    const observed: { diagnostics: string[]; released?: string } = {
+      diagnostics: [],
+    };
+    await runLocalOrchestrationPass({
+      configuration: f.configuration,
+      store: f.store,
+      tick: async (context) => {
+        const dispatcher = createWorkspaceNativeDispatcher({
+          context: { ...context, journalPath: f.filename },
+          transport: () => f.transport,
+          invoke: run,
+        });
+        observed.diagnostics = await dispatcher.recover(context.signal);
+        observed.released = dispatcher
+          .summaries()
+          .find((entry) => entry.proposalId === f.proposal.id)?.released;
+      },
+    });
+    expect(run).not.toHaveBeenCalled();
+    expect(observed).toEqual({ diagnostics: [], released: "abandoned" });
   });
   it("exposes retained real lifecycle evidence through compiled manual and service commands", async () => {
     const f = await fixture();

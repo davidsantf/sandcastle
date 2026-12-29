@@ -24,7 +24,19 @@ import {
   type OrchestrationIntakeFocusEvaluator,
   type OrchestrationNativeTickContext,
 } from "./OrchestrationNativeHost.js";
-import { createOrchestrationProposalQueue } from "./OrchestrationProposal.js";
+import {
+  createOrchestrationProposalQueue,
+  type OrchestrationProposal,
+} from "./OrchestrationProposal.js";
+import {
+  deliveryCapacity,
+  maxActiveDeliveries,
+  readDeliveryRelease,
+  recordDeliveryRelease,
+  releaseTerminalDeliveries,
+} from "./OrchestrationActiveDeliveries.js";
+import { readDeliveryPullRequestState } from "./OrchestrationWorkspaceHost.js";
+import type { GithubWorkflowTransport } from "./OrchestrationGithubWorkflow.js";
 import {
   createOrchestrationDiscoveryAdapter,
   OrchestrationDiscoveryError,
@@ -32,7 +44,10 @@ import {
   type OrchestrationDiscoveryTransport,
 } from "./OrchestrationDiscovery.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
-import type { WorkspaceConfiguration } from "./OrchestrationWorkspaceContract.js";
+import {
+  workspaceFocusSchema,
+  type WorkspaceConfiguration,
+} from "./OrchestrationWorkspaceContract.js";
 
 vi.mock("./run.js", () => ({ run: vi.fn() }));
 const signal = () => new AbortController().signal;
@@ -924,6 +939,388 @@ describe("native service intake integration", () => {
     });
     expect((await tick(ctx)).diagnostics.join()).toContain("grant");
     expect(dispatch).not.toHaveBeenCalled();
+  });
+});
+describe("workspace-wide active delivery limit", () => {
+  const row = (n: number) => ({
+    number: n,
+    html_url: `https://github.com/org/api/issues/${n}`,
+    title: `Issue ${n}`,
+    body: "Untrusted body",
+    state: "open",
+    updated_at: item().updatedAt,
+    assignees: [{ login: "owner" }],
+  });
+  const transport: OrchestrationDiscoveryTransport = async (request) => {
+    const single = /\/issues\/(\d+)(?:\?|$)/.exec(request.url);
+    return {
+      status: 200,
+      body: single ? row(Number(single[1])) : [row(1), row(2)],
+    };
+  };
+  const executing = (maxActiveDeliveries?: number) => {
+    const configuration = config();
+    configuration.focus.mode = "execute";
+    configuration.focus.budgets.maxItems = 10;
+    configuration.focus.permissions.push({
+      projectId: "api",
+      action: "implement",
+    });
+    if (maxActiveDeliveries !== undefined)
+      configuration.focus.maxActiveDeliveries = maxActiveDeliveries;
+    return context(configuration);
+  };
+  /** Plans both issues through the real tick, then approves in the given order. */
+  const approveBoth = async (
+    ctx: ReturnType<typeof context>,
+    order: string[] = ["1", "2"],
+  ) => {
+    const planned = await createOrchestrationNativeTick({
+      evaluateFocus,
+      planner: async () => artifacts,
+      transport: () => transport,
+    })(ctx);
+    expect(planned.proposals.map(({ proposal }) => proposal.status)).toEqual([
+      "ready",
+      "ready",
+    ]);
+    let time = 1_000;
+    const queue = createOrchestrationProposalQueue({
+      store: ctx.store,
+      namespace: ctx.configuration.id,
+      now: () => (time += 1_000),
+    });
+    for (const id of order) {
+      const proposal = queue
+        .list()
+        .find(({ item }) => item.id === id)!.proposal;
+      queue.review({
+        proposalId: proposal.id,
+        proposalDigest: proposal.digest!,
+        sourceRevision: proposal.sourceRevision,
+        configurationRevision: 1,
+        decision: "approve",
+      });
+    }
+  };
+  const dispatcher = () =>
+    vi.fn(async (work: OrchestrationDiscoveredItem) => ({
+      receipt: `admitted-${work.id}`,
+    }));
+  const statuses = (result: {
+    proposals: { item: { id: string }; proposal: { status: string } }[];
+  }) =>
+    Object.fromEntries(
+      result.proposals.map(({ item, proposal }) => [item.id, proposal.status]),
+    );
+
+  it("admits one delivery by default and keeps the next approval durably queued across restart", async () => {
+    const ctx = executing();
+    await approveBoth(ctx);
+    const dispatch = dispatcher();
+    const tick = createOrchestrationNativeTick({
+      evaluateFocus,
+      dispatch,
+      transport: () => transport,
+    });
+    const first = await tick(ctx);
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(dispatch.mock.calls[0]![0].id).toBe("1");
+    expect(statuses(first)).toEqual({ "1": "dispatched", "2": "approved" });
+    expect(first.diagnostics.join()).toContain(
+      "queued: active delivery limit 1 reached",
+    );
+    ctx.store.close();
+    stores.splice(stores.indexOf(ctx.store), 1);
+    const store = new OrchestrationWorkspaceStore(ctx.database);
+    stores.push(store);
+    const restarted = await createOrchestrationNativeTick({
+      evaluateFocus,
+      dispatch,
+      transport: () => transport,
+    })({ ...ctx, store });
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(statuses(restarted)).toEqual({ "1": "dispatched", "2": "approved" });
+  });
+  it("frees the slot only for a durable release record, then admits the queued approval", async () => {
+    const ctx = executing();
+    await approveBoth(ctx);
+    const dispatch = dispatcher();
+    const tick = createOrchestrationNativeTick({
+      evaluateFocus,
+      dispatch,
+      transport: () => transport,
+    });
+    const first = await tick(ctx);
+    const admitted = first.proposals.find(({ item }) => item.id === "1")!;
+    recordDeliveryRelease(ctx.store, ctx.configuration.id, {
+      schemaVersion: 1,
+      proposalId: admitted.proposal.id,
+      reason: "pr-merged",
+      pullRequest: 7,
+      actor: "host",
+      evidence: "PR #7 observed merged",
+      at: new Date(0).toISOString(),
+    });
+    const second = await tick(ctx);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(dispatch.mock.calls[1]![0].id).toBe("2");
+    expect(statuses(second)).toEqual({ "1": "dispatched", "2": "dispatched" });
+  });
+  it("admits both when maxActiveDeliveries is opted up to 2", async () => {
+    const ctx = executing(2);
+    await approveBoth(ctx);
+    const dispatch = dispatcher();
+    const result = await createOrchestrationNativeTick({
+      evaluateFocus,
+      dispatch,
+      transport: () => transport,
+    })(ctx);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(statuses(result)).toEqual({ "1": "dispatched", "2": "dispatched" });
+  });
+  it("gives a freed slot to the oldest approval, not the first discovered issue", async () => {
+    const ctx = executing();
+    await approveBoth(ctx, ["2", "1"]);
+    const dispatch = dispatcher();
+    const result = await createOrchestrationNativeTick({
+      evaluateFocus,
+      dispatch,
+      transport: () => transport,
+    })(ctx);
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(dispatch.mock.calls[0]![0].id).toBe("2");
+    expect(statuses(result)).toEqual({ "1": "approved", "2": "dispatched" });
+  });
+  it("counts an uncertain admission as active", async () => {
+    const ctx = executing();
+    await approveBoth(ctx);
+    const dispatch = vi.fn(async () => {
+      throw new Error("worker outcome unknown");
+    });
+    const tick = createOrchestrationNativeTick({
+      evaluateFocus,
+      dispatch,
+      transport: () => transport,
+    });
+    const first = await tick(ctx);
+    expect(statuses(first)).toEqual({ "1": "unknown", "2": "approved" });
+    const second = await tick(ctx);
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(statuses(second)).toEqual({ "1": "unknown", "2": "approved" });
+  });
+});
+describe("active delivery release records", () => {
+  const proposals = async () => {
+    const ctx = context();
+    const queue = createOrchestrationProposalQueue({
+      store: ctx.store,
+      namespace: ctx.configuration.id,
+    });
+    const ready = await queue.plan(
+      queue.ingest(item(), 1).id,
+      async () => artifacts,
+      signal(),
+    );
+    queue.review({
+      proposalId: ready.id,
+      proposalDigest: ready.digest!,
+      sourceRevision: ready.sourceRevision,
+      configurationRevision: 1,
+      decision: "approve",
+    });
+    await queue.execute(
+      { proposalId: ready.id, configurationRevision: 1 },
+      {
+        authorize: () => true,
+        refresh: async (work) => work,
+        dispatch: async () => ({ receipt: "admitted" }),
+      },
+      signal(),
+    );
+    return {
+      ctx,
+      list: () => queue.list().map((entry) => entry.proposal),
+      id: ready.id,
+    };
+  };
+  const release = (
+    ctx: ReturnType<typeof context>,
+    list: () => OrchestrationProposal[],
+    readState: Parameters<typeof releaseTerminalDeliveries>[0]["readState"],
+    pullRequest: number | null = 9,
+  ) =>
+    releaseTerminalDeliveries({
+      store: ctx.store,
+      namespace: ctx.configuration.id,
+      focus: ctx.configuration.focus,
+      proposals: list(),
+      pullRequest: () => pullRequest ?? undefined,
+      readState,
+      signal: signal(),
+      now: () => 0,
+    });
+  it("keeps the slot when PR state is unreadable or open, and releases once when merged", async () => {
+    const { ctx, list, id } = await proposals();
+    expect(
+      deliveryCapacity(ctx.store, ctx.configuration.id, {}, list()),
+    ).toMatchObject({ max: 1, active: [id], available: false });
+    expect(
+      await release(ctx, list, async () => {
+        throw new Error("HTTP 502");
+      }),
+    ).toEqual([
+      `Delivery ${id}: PR #9 state could not be read; delivery remains active`,
+    ]);
+    await release(ctx, list, async () => "open");
+    expect(readDeliveryRelease(ctx.store, ctx.configuration.id, id)).toBeNull();
+    await release(ctx, list, async () => "merged");
+    expect(
+      readDeliveryRelease(ctx.store, ctx.configuration.id, id),
+    ).toMatchObject({ reason: "pr-merged", pullRequest: 9, actor: "host" });
+    const readState = vi.fn(async () => "closed" as const);
+    expect(await release(ctx, list, readState)).toEqual([]);
+    expect(readState).not.toHaveBeenCalled();
+    expect(
+      deliveryCapacity(ctx.store, ctx.configuration.id, {}, list()),
+    ).toMatchObject({ active: [], available: true });
+  });
+  it("does not read PR state below the limit or for a delivery without a PR", async () => {
+    const { ctx, list } = await proposals();
+    const readState = vi.fn(async () => "merged" as const);
+    expect(await release(ctx, list, readState, null)).toEqual([]);
+    ctx.configuration.focus.maxActiveDeliveries = 2;
+    expect(await release(ctx, list, readState)).toEqual([]);
+    expect(readState).not.toHaveBeenCalled();
+  });
+  it("counts one delivery per issue and lets the per-issue hold govern same-issue successors", async () => {
+    const { ctx, list, id } = await proposals();
+    const admitted = list()[0]!;
+    const successor = { ...admitted, id: `${id}-successor` };
+    const other = {
+      ...admitted,
+      id: "other-issue",
+      source: { ...admitted.source, id: "2" },
+      status: "approved" as const,
+    };
+    const all = [admitted, successor, other];
+    expect(
+      deliveryCapacity(ctx.store, ctx.configuration.id, {}, all).active,
+    ).toEqual([successor.id]);
+    expect(
+      deliveryCapacity(ctx.store, ctx.configuration.id, {}, all, {
+        ...admitted,
+        id: "candidate",
+        status: "approved",
+      }),
+    ).toMatchObject({ active: [], available: true });
+    expect(
+      deliveryCapacity(ctx.store, ctx.configuration.id, {}, all, other),
+    ).toMatchObject({ active: [successor.id], available: false });
+  });
+  it("never rewrites an existing release", async () => {
+    const { ctx, id } = await proposals();
+    const first = recordDeliveryRelease(ctx.store, ctx.configuration.id, {
+      schemaVersion: 1,
+      proposalId: id,
+      reason: "abandoned",
+      actor: "operator",
+      evidence: "Operator abandoned the delivery",
+      at: new Date(0).toISOString(),
+    });
+    expect(
+      recordDeliveryRelease(ctx.store, ctx.configuration.id, {
+        ...first,
+        reason: "pr-merged",
+        actor: "host",
+      }),
+    ).toEqual(first);
+  });
+  it("maps exact GitHub and ADO PR state and rejects ambiguous or unbound reads", async () => {
+    const { ctx, list } = await proposals();
+    const proposal = list()[0]!;
+    const configuration = structuredClone(ctx.configuration);
+    const github = vi.fn<GithubWorkflowTransport>();
+    const read = () =>
+      readDeliveryPullRequestState(
+        configuration,
+        () => undefined,
+        github,
+        proposal,
+        5,
+        signal(),
+      );
+    await expect(read()).rejects.toThrow("exact GitHub source account");
+    expect(github).not.toHaveBeenCalled();
+    configuration.discovery[0]!.authentication = {
+      kind: "github-cli",
+      account: "owner",
+      allowedAccounts: ["owner"],
+    };
+    for (const [body, state] of [
+      [{ state: "open", merged: false }, "open"],
+      [{ state: "closed", merged: true }, "merged"],
+      [{ state: "closed", merged: false }, "closed"],
+    ] as const) {
+      github.mockResolvedValueOnce(body);
+      await expect(read()).resolves.toBe(state);
+    }
+    github.mockResolvedValueOnce({ state: "draft" });
+    await expect(read()).rejects.toThrow();
+    expect(
+      github.mock.calls.every(
+        ([endpoint, method]) =>
+          endpoint === "repos/org/api/pulls/5" && method === "GET",
+      ),
+    ).toBe(true);
+    configuration.discovery[0] = {
+      ...configuration.discovery[0]!,
+      hub: {
+        kind: "ado",
+        organization: "org",
+        project: "proj",
+        repository: "repo",
+      },
+    } as (typeof configuration.discovery)[number];
+    const requests: string[] = [];
+    let status = "completed";
+    const ado: OrchestrationDiscoveryTransport = async (request) => {
+      requests.push(`${request.method} ${request.url}`);
+      return { status: 200, body: { status } };
+    };
+    const readAdo = () =>
+      readDeliveryPullRequestState(
+        configuration,
+        () => ado,
+        undefined,
+        proposal,
+        5,
+        signal(),
+      );
+    await expect(readAdo()).resolves.toBe("merged");
+    status = "abandoned";
+    await expect(readAdo()).resolves.toBe("closed");
+    status = "active";
+    await expect(readAdo()).resolves.toBe("open");
+    status = "notSet";
+    await expect(readAdo()).rejects.toThrow();
+    expect(requests[0]).toBe(
+      "GET https://dev.azure.com/org/proj/_apis/git/repositories/repo/pullrequests/5?api-version=7.1",
+    );
+  });
+  it("accepts only whole-number limits from 1 to 16", () => {
+    const focus = config().focus;
+    for (const value of [0, 17, 1.5])
+      expect(
+        workspaceFocusSchema.safeParse({ ...focus, maxActiveDeliveries: value })
+          .success,
+      ).toBe(false);
+    expect(maxActiveDeliveries(workspaceFocusSchema.parse(focus))).toBe(1);
+    expect(
+      maxActiveDeliveries(
+        workspaceFocusSchema.parse({ ...focus, maxActiveDeliveries: 3 }),
+      ),
+    ).toBe(3);
   });
 });
 describe("concrete native setup controls", () => {

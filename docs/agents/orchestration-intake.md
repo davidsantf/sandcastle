@@ -495,6 +495,12 @@ unmatched ready proposals. Pausing, narrowing focus or removing implement grants
 stops new effects; service cancellation reaches owned native process trees.
 Budgets are per pass/process, not a rolling account spending cap.
 
+Across different issues, `focus.maxActiveDeliveries` (default 1) caps admitted
+deliveries that are not yet released by a merged/closed PR record or an operator
+`release-delivery` record. Over-limit approvals stay `approved` in the durable
+queue, oldest decision first, with no reservation or launch. See
+[active delivery limit](orchestration-workspace.md#active-delivery-limit).
+
 Focused executable acceptance covers automatic three-phase planning and one
 implementation, separate policy authority, reopening without redispatch, stale
 decisions/configuration, unknown supersession, Observe/Propose denial, current

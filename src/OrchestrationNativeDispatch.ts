@@ -75,6 +75,7 @@ import {
   issueLimitsRecordSchema,
   issueUsageSchema,
 } from "./OrchestrationIssueLimits.js";
+import { readDeliveryRelease } from "./OrchestrationActiveDeliveries.js";
 
 export type WorkspaceNativeTickContext =
   LocalOrchestrationTickContext<WorkspaceConfiguration> & {
@@ -291,6 +292,8 @@ export function createWorkspaceNativeDispatcher(options: {
   const advance = async (id: string, signal: AbortSignal) => {
     if (!available)
       throw new Error("Native dispatch requires the fenced same-file journal");
+    if (readDeliveryRelease(store, configuration.id, id))
+      throw new Error("Native delivery was released; no further effects");
     const retained = read(id);
     const { proposal, template, binding, cause, catalog, task } = retained;
     const project = catalog.projects[0]!;
@@ -1393,6 +1396,7 @@ export function createWorkspaceNativeDispatcher(options: {
       const diagnostics: string[] = [];
       if (!available) return diagnostics;
       for (const id of ids()) {
+        if (readDeliveryRelease(store, configuration.id, id)) continue;
         try {
           const { catalog, proposal } = read(id);
           const journal = new MultiProjectJournal(context.journalPath!);
@@ -1443,8 +1447,10 @@ export function createWorkspaceNativeDispatcher(options: {
       try {
         return ids().map((id) => {
           const { catalog, proposal } = read(id);
+          const release = readDeliveryRelease(store, configuration.id, id);
           return {
             proposalId: id,
+            ...(release ? { released: release.reason } : {}),
             runId: catalog.id,
             configurationRevision: proposal.configurationRevision,
             currentConfiguration:

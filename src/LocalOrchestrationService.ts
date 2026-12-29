@@ -324,6 +324,7 @@ function isNarrower(
       (key) => base[key] === undefined || next[key] === base[key],
     ) &&
     next.maxConcurrency <= base.maxConcurrency &&
+    (next.maxActiveDeliveries ?? 1) <= (base.maxActiveDeliveries ?? 1) &&
     next.budgets.maxItems <= base.budgets.maxItems &&
     next.budgets.maxAttempts <= base.budgets.maxAttempts &&
     next.budgets.maxRuntimeMs <= base.budgets.maxRuntimeMs
