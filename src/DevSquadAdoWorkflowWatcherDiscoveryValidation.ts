@@ -541,29 +541,28 @@ export const prepareDiscoveryPage = (
                   if (kind !== "known") throw Error("fact");
                   return budget.object({
                     kind: () => budget.scalar(kind),
-                    value: (): string | null | readonly string[] =>
-                      dimension === "assignedTo" && fact.value === null
+                    value: (): string | null | readonly string[] => {
+                      const value = fact.value;
+                      return dimension === "assignedTo" && value === null
                         ? budget.scalar(null)
                         : dimension === "state" || dimension === "assignedTo"
                           ? budget.scalar(
-                              discoveryText(
-                                fact.value,
-                                limits.maxOpaqueValueBytes,
-                              ),
+                              discoveryText(value, limits.maxOpaqueValueBytes),
                             )
                           : budget.array(
-                              fact.value,
+                              value,
                               dimension === "area" || dimension === "iteration"
                                 ? limits.maxPathSegments
                                 : limits.maxCollectionValues,
-                              (value) =>
+                              (entry) =>
                                 budget.scalar(
                                   discoveryText(
-                                    value,
+                                    entry,
                                     limits.maxOpaqueValueBytes,
                                   ),
                                 ),
-                            ),
+                            );
+                    },
                   });
                 };
               }

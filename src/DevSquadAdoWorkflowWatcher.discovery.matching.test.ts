@@ -384,6 +384,51 @@ describe("whole-page matching [W040 / TEST-034/038]", () => {
     expect(effect).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["assigned-to", 5],
+    ["assigned-to", ["a"]],
+    ["assigned-to", {}],
+    ["state", null],
+  ] as const)(
+    "rejects a page whose required %s fact is %j",
+    async (dimension, value) => {
+      const { options, effect } = discoveryOptions();
+      const filter =
+        dimension === "state"
+          ? { dimension, operator: "one-of" as const, values: ["A"] }
+          : { dimension, operator: "one-of" as const, values: ["a"] };
+      const facts =
+        dimension === "state"
+          ? { state: { kind: "known", value } }
+          : { assignedTo: { kind: "known", value } };
+      const result = await runDevSquadAdoWorkflowWatchPass({
+        ...options,
+        discovery: {
+          ...options.discovery,
+          policy: { version: "v", filters: [filter] },
+        },
+        seam: {
+          ...options.seam,
+          discoverWorkItemsPage: async (request) => ({
+            ...request,
+            items: [
+              { workItemId: "137", facts },
+            ] as unknown as DevSquadAdoDiscoveryPage["items"],
+            next: { kind: "terminal" },
+          }),
+        },
+      });
+      expect(result).toMatchObject({
+        ok: true,
+        value: {
+          counts: { discovered: 0, pagesValidated: 0 },
+          traversal: { status: "incomplete", reason: "invalid-page" },
+        },
+      });
+      expect(effect).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([true, false])(
     "forwards existing records through fenced checkpoints; intake matches=%s",
     async (admit) => {
