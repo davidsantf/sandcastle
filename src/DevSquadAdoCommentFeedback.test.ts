@@ -317,25 +317,40 @@ describe("DevSquad ADO comment feedback routing", () => {
     },
   );
 
-  it("requires clarification for a normalized phase command in an unsupported state", async () => {
-    const f = await fixture();
-    f.normalizeFeedback.mockImplementationOnce(async (request) => ({
-      kind: "normalized",
-      request,
-      content: "/devsquad plan",
-      normalizerId: "host-normalizer",
-      immutableEvidenceId: "normalized-feedback-evidence",
-    }));
+  it.each(["Please address the feedback.", "/devsquad cancel"])(
+    "requires clarification for a normalized phase command with original text %j",
+    async (body) => {
+      const f = await fixture();
+      const before = await f.ledger.readRecord(137);
+      f.normalizeFeedback.mockImplementationOnce(async (request) => ({
+        kind: "normalized",
+        request,
+        content: "/devsquad plan",
+        normalizerId: "host-normalizer",
+        immutableEvidenceId: "normalized-feedback-evidence",
+      }));
+      const selectRoute = vi.fn(async () => ({
+        state: "routed" as const,
+        reason: "routed" as const,
+        route: null,
+        control: "cancel" as const,
+      }));
 
-    expect(
-      await runDevSquadAdoCommentFeedback(f.request, f.dependencies),
-    ).toMatchObject({
-      state: "blocked",
-      reason: "clarification-required",
-      phase: null,
-    });
-    expect(f.authorizeRoute).not.toHaveBeenCalled();
-  });
+      expect(
+        await runDevSquadAdoCommentFeedback(
+          { ...f.request, evidence: [{ ...f.evidence[0]!, body }] },
+          { ...f.dependencies, selectRoute },
+        ),
+      ).toMatchObject({
+        state: "blocked",
+        reason: "clarification-required",
+        phase: null,
+      });
+      expect(selectRoute).not.toHaveBeenCalled();
+      expect(f.authorizeRoute).not.toHaveBeenCalled();
+      expect(await f.ledger.readRecord(137)).toEqual(before);
+    },
+  );
 
   it("supports host route-selector override injection", async () => {
     const f = await routedFixture();

@@ -286,7 +286,6 @@ export async function runDevSquadAdoCommentFeedback(
       isFeedbackRoutePhase(input.selection.expected.phase) &&
       isRouteStatus(input.selection.expected.status);
     if (
-      !rawControl &&
       !phaseRoutingSupported &&
       (parseFeedbackPhaseCommand(normalized.content) !== null ||
         comments.some(
