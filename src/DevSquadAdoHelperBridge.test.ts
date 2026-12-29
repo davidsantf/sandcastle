@@ -148,6 +148,23 @@ describe("mapAdoFeedbackLoopToDevSquadEvidence", () => {
     expect(() =>
       mapAdoFeedbackLoopToDevSquadEvidence(huge, "pr-42", provenance),
     ).toThrow(/bytes/);
+    const nfd = await observe({
+      status: "changes-requested",
+      comments: [{ id: "t", body: "cafe\u0301" }],
+    });
+    expect(() =>
+      mapAdoFeedbackLoopToDevSquadEvidence(nfd, "pr-42", provenance),
+    ).toThrow(/NFC/);
+    const tooMuch = await observe({
+      status: "changes-requested",
+      comments: Array.from({ length: 33 }, (_, i) => ({
+        id: `t${i}`,
+        body: "x".repeat(4096),
+      })),
+    });
+    expect(() =>
+      mapAdoFeedbackLoopToDevSquadEvidence(tooMuch, "pr-42", provenance),
+    ).toThrow(/in total/);
     const ok = await observe(changesRequested);
     expect(() =>
       mapAdoFeedbackLoopToDevSquadEvidence(ok, "pr-42", {

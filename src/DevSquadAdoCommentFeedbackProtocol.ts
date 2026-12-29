@@ -64,7 +64,10 @@ function canonicalUtc(value: unknown): value is string {
   );
 }
 
-function boundedText(value: unknown, maximumBytes: number): value is string {
+export function boundedText(
+  value: unknown,
+  maximumBytes: number,
+): value is string {
   return (
     typeof value === "string" &&
     value.length > 0 &&

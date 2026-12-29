@@ -10,6 +10,7 @@ import type {
   AdoWorkItemId,
   AdoWorkItemUpdate,
 } from "./AdoTeam.js";
+import { boundedText } from "./DevSquadAdoCommentFeedbackProtocol.js";
 import type { DevSquadAdoCommentFeedbackEvidence } from "./DevSquadAdoCommentFeedbackTypes.js";
 import { phaseText } from "./DevSquadAdoPhaseProtocol.js";
 
@@ -97,6 +98,7 @@ export interface DevSquadAdoFeedbackEvidenceProvenance {
 
 const MAX_EVIDENCE = 64;
 const MAX_BODY_BYTES = 4096;
+const MAX_TOTAL_BODY_BYTES = 131072;
 
 const digest = (value: string): string =>
   createHash("sha256").update(value, "utf8").digest("base64url");
@@ -157,6 +159,7 @@ export const mapAdoFeedbackLoopToDevSquadEvidence = (
     );
 
   const seen = new Set<string>();
+  let totalBytes = 0;
   return comments.map((comment, index) => {
     if (!phaseText(comment.id))
       throw new Error(
@@ -167,13 +170,15 @@ export const mapAdoFeedbackLoopToDevSquadEvidence = (
         `DevSquad ADO feedback evidence has duplicate comment id '${comment.id}'`,
       );
     seen.add(comment.id);
-    if (
-      typeof comment.body !== "string" ||
-      comment.body.length === 0 ||
-      Buffer.byteLength(comment.body) > MAX_BODY_BYTES
-    )
+    // Same body rules as comment-feedback validation; never rewrite evidence.
+    if (!boundedText(comment.body, MAX_BODY_BYTES))
       throw new Error(
-        `DevSquad ADO feedback evidence body for comment '${comment.id}' must be 1..${MAX_BODY_BYTES} bytes`,
+        `DevSquad ADO feedback evidence body for comment '${comment.id}' must be 1..${MAX_BODY_BYTES} bytes of NFC text without NUL`,
+      );
+    totalBytes += Buffer.byteLength(comment.body);
+    if (totalBytes > MAX_TOTAL_BODY_BYTES)
+      throw new Error(
+        `DevSquad ADO feedback evidence bodies exceed ${MAX_TOTAL_BODY_BYTES} bytes in total`,
       );
     const eventVersion = commentVersion(comment);
     const immutableEvidenceId = provenance.immutableEvidenceId({
