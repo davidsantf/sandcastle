@@ -4310,6 +4310,214 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       selected.mockRestore();
     }
   });
+  // #32 serial happy path on controlled adapters only; not live evidence.
+  it("delivers one admitted issue serially to a draft PR that is ready only after an exact-head human approval", async () => {
+    const f = await publicationFixture(
+      "github",
+      undefined,
+      false,
+      true,
+      undefined,
+      true,
+    );
+    const selected = vi
+      .spyOn(nativePublisher, "createNativeChangeRequestPublisher")
+      .mockReturnValue(f.publisher);
+    try {
+      const implemented = await f.pass(f.configuration);
+      const lifecycle = implemented.result!.lifecycles[0]!;
+      expect(lifecycle.tasks[0]).toMatchObject({
+        stage: "verify",
+        status: "pending",
+        publicationOnly: true,
+        implementationRecorded: true,
+        localValidation: { state: "passed", evaluatedScope: 2 },
+      });
+      expect(
+        nativeReview.readNativeReviewRecord(
+          f.store,
+          nativeReview.nativeReviewKey(f.configuration.id, "assigned/api/1"),
+        )?.state,
+      ).toBe("clean");
+      expect(f.requests.map((request) => request.stage)).toEqual(["implement"]);
+      const branch = f.requests[0]!.task.branch;
+      expect(f.publisher.create).not.toHaveBeenCalled();
+
+      await f.pass(f.configuration);
+      expect(selected).toHaveBeenCalledWith({
+        configuration: expect.objectContaining({
+          revision: f.configuration.revision,
+        }),
+        target: expect.objectContaining({ targetBranch: "main", draft: true }),
+      });
+      expect(f.publisher.create).toHaveBeenCalledOnce();
+      const paidCalls = vi.mocked(run).mock.calls.length;
+      const published = await f.pass(f.configuration);
+      expect(published.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+        pullRequest: 91,
+      });
+      expect(published.result!.lifecycles[0]!.tasks[0]!.status).not.toBe(
+        "finished",
+      );
+
+      const reopened = new OrchestrationWorkspaceStore(f.filename);
+      let reopenedResult:
+        | Awaited<ReturnType<ReturnType<typeof createWorkspaceNativeTick>>>
+        | undefined;
+      try {
+        const reopenedStatus = await runLocalOrchestrationPass({
+          configuration: f.configuration,
+          store: reopened,
+          tick: async (context) => {
+            reopenedResult = await createWorkspaceNativeTick({
+              transport: () => f.transport,
+              invoke: run,
+            })({ ...context, journalPath: f.filename });
+          },
+        });
+        expect(reopenedStatus.lastFailure).toBeNull();
+        expect(reopenedStatus.state).not.toBe("blocked");
+      } finally {
+        reopened.close();
+      }
+      expect(reopenedResult!.lifecycles[0]!.tasks[0]).toMatchObject({
+        pullRequest: 91,
+      });
+      expect(f.publisher.create).toHaveBeenCalledOnce();
+      expect(vi.mocked(run).mock.calls).toHaveLength(paidCalls);
+
+      const config = updateWorkspaceConfiguration(
+        f.store,
+        f.configuration.revision,
+        (current) => ({
+          ...current,
+          runtime: {
+            ...current.runtime,
+            changeRequests: current.runtime.changeRequests!.map((rule) => ({
+              ...rule,
+              followup: {
+                pullRequests: [91],
+                reviewComments: "fix" as const,
+                readiness: { comment: false },
+              },
+            })),
+          },
+        }),
+      );
+      const head = git(f.repositoryRoot, "rev-parse", branch);
+      const target = git(f.repositoryRoot, "rev-parse", "main");
+      const author = { login: "fixture-author", id: 9, type: "User" };
+      const human = { login: "maintainer", id: 2, type: "User" };
+      const agent = { login: "copilot[bot]", id: 4, type: "Bot" };
+      let reviews: unknown[] = [];
+      const requests: { endpoint: string; method: string }[] = [];
+      const github: NonNullable<
+        NonNullable<Parameters<typeof runWorkspacePrWorker>[2]>["github"]
+      > = async (endpoint, method) => {
+        requests.push({ endpoint, method });
+        expect(method).toBe("GET");
+        if (endpoint === "repos/fixture/api/pulls/91")
+          return {
+            state: "open",
+            merged: false,
+            draft: true,
+            mergeable: true,
+            head: {
+              ref: branch,
+              sha: head,
+              repo: { full_name: "fixture/api" },
+            },
+            base: { ref: "main", sha: target },
+            user: author,
+          };
+        if (endpoint.includes("/protection"))
+          return { required_status_checks: { contexts: [], checks: [] } };
+        if (endpoint.includes("/rules/")) return [];
+        if (endpoint.includes("/check-runs"))
+          return { total_count: 0, check_runs: [] };
+        if (endpoint.includes("/status?")) return { statuses: [] };
+        if (endpoint.endsWith("/issues/91")) return { labels: [] };
+        if (endpoint.includes("/reviews?")) return reviews;
+        if (endpoint.includes("/issues/91/comments?")) return [];
+        if (endpoint.includes("/collaborators/maintainer/permission"))
+          return { role_name: "maintain", user: human };
+        throw new Error(`Unexpected fixture GitHub ${method} ${endpoint}`);
+      };
+      const workerPass = async () => {
+        let value: unknown;
+        await runLocalOrchestrationPass({
+          configuration: config,
+          store: f.store,
+          tick: async (context) => {
+            value = await runWorkspacePrWorker(
+              { ...context, journalPath: f.filename },
+              lifecycle.proposalId,
+              {
+                github,
+                observe: async () => ({
+                  schemaVersion: 1,
+                  outcome: "waiting",
+                  feedback: {},
+                  nativeText: "Injected observation; no live PR effects.",
+                }),
+              },
+            );
+          },
+        });
+        return value;
+      };
+
+      expect(await workerPass()).toMatchObject({
+        state: "waiting",
+        readiness: {
+          state: "pending",
+          headRevision: head,
+          humanApproval: { state: "pending", approvals: [] },
+          localValidation: { state: "passed", revision: head },
+          approvalSubstitute: false,
+          mergeAuthorized: false,
+        },
+      });
+      for (const approval of [
+        { id: 10, state: "APPROVED", commit_id: head, user: agent },
+        { id: 11, state: "APPROVED", commit_id: target, user: human },
+      ]) {
+        reviews = [approval];
+        expect(await workerPass()).toMatchObject({
+          state: "waiting",
+          readiness: { state: "pending", mergeAuthorized: false },
+        });
+      }
+      reviews = [{ id: 12, state: "APPROVED", commit_id: head, user: human }];
+      expect(await workerPass()).toMatchObject({
+        state: "ready",
+        readinessComment: "disabled",
+        readiness: {
+          provider: "github",
+          state: "ready",
+          headRevision: head,
+          humanApproval: {
+            state: "approved",
+            approvals: [{ login: "maintainer", commitId: head }],
+          },
+          localValidation: { state: "passed", revision: head },
+          approvalSubstitute: false,
+          mergeAuthorized: false,
+        },
+      });
+
+      for (const request of requests) {
+        expect(request.method).toBe("GET");
+        expect(request.endpoint).not.toMatch(
+          /\/merge|auto-merge|\/dispatches|\/reruns?|\/events$|\/labels/,
+        );
+      }
+      expect(vi.mocked(run).mock.calls).toHaveLength(paidCalls);
+      expect(f.publisher.create).toHaveBeenCalledOnce();
+    } finally {
+      selected.mockRestore();
+    }
+  }, 120_000);
   it.each([
     ["grant", "publish-pr"],
     ["account", "account"],
