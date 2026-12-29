@@ -1,4 +1,6 @@
-import { exec } from "node:child_process";
+import { exec, execFile } from "node:child_process";
+import { mkdtemp, realpath, rmdir } from "node:fs/promises";
+import { basename, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { Deferred, Duration, Effect, Schedule } from "effect";
 import { Display } from "./Display.js";
@@ -82,6 +84,120 @@ const execOkWithGitTimeout = (
   );
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
+
+const checkoutArgs = [
+  "rev-parse",
+  "--path-format=absolute",
+  "--show-toplevel",
+  "--absolute-git-dir",
+  "--git-common-dir",
+] as const;
+const checkoutCommand = `git ${checkoutArgs.join(" ")}`;
+
+const checkoutPaths = (stdout: string) => {
+  const [worktree, gitDir, commonDir, ...extra] = stdout
+    .replace(/\r?\n$/, "")
+    .split(/\r?\n/);
+  if (!worktree || !gitDir || !commonDir || extra.length) return undefined;
+  return [worktree, gitDir, commonDir] as const;
+};
+
+const verifyHeadWorktree = (
+  sandbox: SandboxService,
+  hostRepoDir: string,
+  sandboxRepoDir: string,
+  expectedBranch: string,
+  timeout: number,
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { stdout: hostCheckout } = yield* Effect.tryPromise({
+        try: () =>
+          execFileAsync("git", checkoutArgs, {
+            cwd: hostRepoDir,
+            timeout,
+          }),
+        catch: (error) =>
+          new ExecError({ command: checkoutCommand, message: String(error) }),
+      });
+      const { stdout: sandboxCheckout } = yield* execOkWithGitTimeout(
+        sandbox,
+        checkoutCommand,
+        timeout,
+        { cwd: sandboxRepoDir },
+      );
+      const hostPaths = checkoutPaths(hostCheckout);
+      const sandboxPaths = checkoutPaths(sandboxCheckout);
+      if (
+        !hostPaths ||
+        !sandboxPaths ||
+        sandboxPaths.some(
+          (path) =>
+            !/^(?:[A-Za-z]:)?\//.test(path) ||
+            /["$`%!\\\u0000-\u001f\u007f]/.test(path),
+        )
+      )
+        return yield* new ExecError({
+          command: checkoutCommand,
+          message: "Could not verify paths for the authorized sandbox worktree",
+        });
+      const [hostRoot, hostCwd] = yield* Effect.tryPromise({
+        try: () => Promise.all([realpath(hostPaths[0]), realpath(hostRepoDir)]),
+        catch: (error) =>
+          new ExecError({ command: checkoutCommand, message: String(error) }),
+      });
+      if (relative(hostRoot, hostCwd) !== "")
+        return yield* new ExecError({
+          command: checkoutCommand,
+          message: "The requested directory is not the host worktree root",
+        });
+
+      // These short-lived directories prove the sandbox sees the same live
+      // worktree, per-worktree Git metadata, and shared repository metadata.
+      const markers = yield* Effect.forEach(hostPaths, (path) =>
+        Effect.acquireRelease(
+          Effect.tryPromise({
+            try: () => mkdtemp(join(path, ".sandcastle-head-")),
+            catch: (error) =>
+              new ExecError({
+                command: checkoutCommand,
+                message: `Could not mark the host checkout: ${String(error)}`,
+              }),
+          }),
+          (marker) => Effect.promise(() => rmdir(marker)),
+        ),
+      );
+      const checks = sandboxPaths.map(
+        (path, i) => `-C "${path}/${basename(markers[i]!)}"`,
+      );
+      const command = `git ${checks.join(" ")} -C "${sandboxPaths[0]}" symbolic-ref --quiet HEAD`;
+      const { stdout } = yield* execOkWithGitTimeout(
+        sandbox,
+        command,
+        timeout,
+        { cwd: sandboxRepoDir },
+      ).pipe(
+        Effect.catchTag("ExecError", (error) =>
+          Effect.fail(
+            new ExecError({
+              command,
+              exitCode: error.exitCode,
+              message: `Could not verify the authorized sandbox worktree: ${error.message}`,
+            }),
+          ),
+        ),
+      );
+      const observed = stdout.trim();
+      if (observed !== `refs/heads/${expectedBranch}`)
+        return yield* new ExecError({
+          command,
+          message:
+            "The requested branch is not checked out in the sandbox worktree",
+        });
+      return observed.slice("refs/heads/".length);
+    }),
+  );
 
 export type SandboxHooks = {
   readonly host?: {
@@ -145,6 +261,7 @@ export interface SandboxLifecycleOptions {
   readonly sandboxRepoDir: string;
   readonly hooks?: SandboxHooks;
   readonly branch?: string;
+  readonly expectedHeadBranch?: string;
   /** Host-side path to the worktree directory. Required when sandboxRepoDir
    *  is a sandbox path that doesn't exist on the host (e.g. /home/agent/workspace). */
   readonly hostWorktreePath?: string;
@@ -167,6 +284,10 @@ export interface SandboxContext {
   readonly sandbox: SandboxService;
   readonly sandboxRepoDir: string;
   readonly baseHead: string;
+  readonly verifyExpectedBranch?: () => Effect.Effect<
+    string,
+    ExecError | GitSetupTimeoutError
+  >;
 }
 
 export interface SandboxLifecycleResult<A> {
@@ -188,6 +309,23 @@ export const withSandboxLifecycle = <A>(
     // Resolve effective timeouts, falling back to the built-in defaults.
     const gitSetupTimeoutMs =
       options.timeouts?.gitSetupMs ?? GIT_SETUP_TIMEOUT_MS;
+    const expectedHeadBranch = options.expectedHeadBranch;
+    const verifyExpectedBranch =
+      expectedHeadBranch === undefined
+        ? undefined
+        : () =>
+            verifyHeadWorktree(
+              sandbox,
+              hostRepoDir,
+              sandboxRepoDir,
+              expectedHeadBranch,
+              gitSetupTimeoutMs,
+            );
+    if (expectedHeadBranch !== undefined && branch !== expectedHeadBranch)
+      return yield* new ExecError({
+        command: checkoutCommand,
+        message: "Sandbox lifecycle is not bound to the requested head branch",
+      });
     const commitCollectionTimeoutMs =
       options.timeouts?.commitCollectionMs ?? COMMIT_COLLECTION_TIMEOUT_MS;
     const mergeToHostTimeoutMs =
@@ -255,13 +393,14 @@ export const withSandboxLifecycle = <A>(
           );
         }
 
-        // Repo is bind-mounted — discover branch directly
-        resolvedBranch = (yield* execOkWithGitTimeout(
-          sandbox,
-          "git rev-parse --abbrev-ref HEAD",
-          gitSetupTimeoutMs,
-          { cwd: sandboxRepoDir },
-        )).stdout.trim();
+        resolvedBranch = verifyExpectedBranch
+          ? yield* verifyExpectedBranch()
+          : (yield* execOkWithGitTimeout(
+              sandbox,
+              "git rev-parse --abbrev-ref HEAD",
+              gitSetupTimeoutMs,
+              { cwd: sandboxRepoDir },
+            )).stdout.trim();
 
         // Run sandbox.onSandboxReady and host.onSandboxReady in parallel
         const sandboxHooks = hooks?.sandbox?.onSandboxReady;
@@ -380,7 +519,18 @@ export const withSandboxLifecycle = <A>(
     });
 
     // Run the caller's work
-    const result = yield* work({ sandbox, sandboxRepoDir, baseHead });
+    if (
+      verifyExpectedBranch &&
+      (hooks?.sandbox?.onSandboxReady?.length ||
+        hooks?.host?.onSandboxReady?.length)
+    )
+      yield* verifyExpectedBranch();
+    const result = yield* work({
+      sandbox,
+      sandboxRepoDir,
+      baseHead,
+      verifyExpectedBranch,
+    });
 
     // Sync changes from sandbox to host worktree (isolated sandbox only).
     // The count resolves the base from the same sandbox-owned ref `syncOut`
@@ -537,7 +687,9 @@ export const withSandboxLifecycle = <A>(
         ),
       );
 
-      finalBranch = targetBranch;
+      finalBranch = verifyExpectedBranch
+        ? yield* verifyExpectedBranch()
+        : targetBranch;
     }
 
     return { result, branch: finalBranch, commits };

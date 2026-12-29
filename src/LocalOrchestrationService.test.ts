@@ -210,6 +210,7 @@ describe("user-local service lifecycle", () => {
     handles.push(second);
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(passes).toBe(count);
+    expect(second.status().state).toBe("paused");
     expect(second.status().focus.maxConcurrency).toBe(1);
     second.resume();
     await waitForServiceCondition(() => passes > count);
@@ -661,7 +662,7 @@ describe("user-local service lifecycle", () => {
         },
       });
       handles.push(successor);
-      expect(successor.status().state).toBe("idle");
+      expect(successor.status().state).toBe("paused");
       expect(store.read(`service-control/${namespace}`).value).toMatchObject({
         paused: true,
       });

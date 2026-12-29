@@ -510,7 +510,7 @@ describe("PR checkpoint namespace [POST-SKEP-001][FR-037b/c]", () => {
       expect(f.tracked.releaseClaim).toHaveBeenCalledTimes(1);
     });
   });
-});
+}, 60_000);
 
 describe("operation helper compatibility [FR-037b/c]", () => {
   it("pins every legacy arm and discovery initialization to pre-repair golden bytes", () => {

@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import {
   OrchestrationWorkspaceStore,
@@ -27,8 +28,25 @@ const handle = await startLocalOrchestrationService({
       },
       async () => {
         appendFileSync(marker, "effect\n");
+        if (mode === "crash-worker") {
+          // An owned worker that outlives its coordinator, like an orphaned CLI.
+          const worker = spawn(
+            process.execPath,
+            [
+              "-e",
+              "setInterval(() => require('node:fs').appendFileSync(process.argv[1], 'beat\\n'), 50)",
+              `${marker}.worker`,
+            ],
+            { stdio: "ignore", windowsHide: true },
+          );
+          process.stdout.write(`worker-pid:${worker.pid}\n`);
+        }
         process.stdout.write("effect-started\n");
-        if (mode === "crash" || mode === "pid-1-crash")
+        if (
+          mode === "crash" ||
+          mode === "pid-1-crash" ||
+          mode === "crash-worker"
+        )
           await new Promise<void>(() => undefined);
         return "fixture-receipt";
       },

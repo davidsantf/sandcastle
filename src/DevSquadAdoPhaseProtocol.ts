@@ -18,6 +18,7 @@ import type {
   DevSquadAdoPhaseInput,
   DevSquadAdoPhaseResult,
 } from "./DevSquadAdoPhaseTypes.js";
+import type { DevSquadReworkReferences } from "./DevSquadSandcastleExecutionAdapter.js";
 
 export class PhaseFault extends Error {
   constructor(readonly reason: DevSquadAdoPhaseResult["reason"]) {
@@ -181,6 +182,15 @@ export function phaseInput(value: unknown) {
       e.branch.sourceBranch !== t[5]
     )
       throw new PhaseFault("invalid-input");
+    const rework = input.feedback?.rework;
+    if (
+      rework &&
+      (rework.branch !== e.branch.sourceBranch ||
+        (t[9] !== null && rework.sessionId !== t[9]) ||
+        input.success.phase !== "implement" ||
+        e.bounds?.maxIterations !== 1)
+    )
+      throw new PhaseFault("invalid-input");
     if (
       !Array.isArray(e.validationCommands) ||
       e.validationCommands.length < 1 ||
@@ -208,6 +218,8 @@ export function phaseInput(value: unknown) {
     )
       throw new PhaseFault("invalid-input");
   } else throw new PhaseFault("invalid-input");
+  if (input.feedback?.rework && input.phase.kind !== "implement")
+    throw new PhaseFault("invalid-input");
   const canonical: DevSquadAdoPhaseInput = { ...input, workItemId };
   // Explicit field order makes insertion-order differences irrelevant.
   const intentFields = [
@@ -231,7 +243,7 @@ export function phaseInput(value: unknown) {
           sortedData(canonical.phase),
         ])
       : gateHash([
-          "dp16.intent.v2",
+          canonical.feedback.rework ? "dp16.intent.v3" : "dp16.intent.v2",
           ...intentFields,
           sortedData(canonical.feedback),
           sortedData(canonical.phase),
@@ -240,16 +252,20 @@ export function phaseInput(value: unknown) {
 }
 
 function feedbackBinding(value: DevSquadAdoPhaseFeedbackBinding) {
-  keys(value, [
-    "sourceOccurrence",
-    "sourceIntent",
-    "sourceState",
-    "sourceReservationRevision",
-    "sourceTerminalRevision",
-    "sourceReceiptDigest",
-    "evidenceDigest",
-    "normalizedDigest",
-  ]);
+  keys(
+    value,
+    [
+      "sourceOccurrence",
+      "sourceIntent",
+      "sourceState",
+      "sourceReservationRevision",
+      "sourceTerminalRevision",
+      "sourceReceiptDigest",
+      "evidenceDigest",
+      "normalizedDigest",
+    ],
+    ["rework"],
+  );
   if (
     !isB32(value.sourceOccurrence) ||
     !isB32(value.sourceIntent) ||
@@ -263,6 +279,43 @@ function feedbackBinding(value: DevSquadAdoPhaseFeedbackBinding) {
     value.sourceTerminalRevision !== value.sourceReservationRevision + 1
   )
     throw new PhaseFault("invalid-input");
+  if (value.rework !== undefined) {
+    const rework = value.rework;
+    if (
+      !rework ||
+      !rework.pullRequest ||
+      !phaseText(rework.branch) ||
+      !phaseText(rework.sessionId) ||
+      !phaseText(rework.pullRequest.id) ||
+      (rework.pullRequest.url !== null &&
+        !phaseText(rework.pullRequest.url, 2048)) ||
+      !isB32(rework.sourceEvidenceDigest)
+    )
+      throw new PhaseFault("invalid-input");
+    keys(rework, [
+      "branch",
+      "sessionId",
+      "pullRequest",
+      "sourceEvidenceDigest",
+    ]);
+    keys(rework.pullRequest, ["id", "url"]);
+  }
+}
+
+export function retainedReworkReferences(
+  record: DevSquadAdoWorkflowRecord,
+): DevSquadReworkReferences | null {
+  const { branch, session, pullRequest } = record;
+  return phaseText(branch) &&
+    phaseText(session.current) &&
+    phaseText(pullRequest.id) &&
+    (pullRequest.url === null || phaseText(pullRequest.url, 2048))
+    ? {
+        branch,
+        sessionId: session.current,
+        pullRequest: { id: pullRequest.id, url: pullRequest.url },
+      }
+    : null;
 }
 
 function sortedData(value: unknown): unknown {

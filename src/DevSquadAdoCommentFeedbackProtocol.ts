@@ -1,4 +1,5 @@
 import { gateHash } from "./DevSquadAdoDesignApprovalHistory.js";
+import { exactFeedbackControl } from "./DevSquadAdoFeedbackRouting.js";
 import {
   canonicalWorkItem,
   isB32,
@@ -33,6 +34,7 @@ export class CommentFeedbackFault extends Error {
       | "input-limit"
       | "source-unverified"
       | "normalization-rejected"
+      | "rework-context-unverified"
       | "route-denied"
       | "dependency-failed"
       | "deadline"
@@ -64,7 +66,10 @@ function canonicalUtc(value: unknown): value is string {
   );
 }
 
-function boundedText(value: unknown, maximumBytes: number): value is string {
+export function boundedText(
+  value: unknown,
+  maximumBytes: number,
+): value is string {
   return (
     typeof value === "string" &&
     value.length > 0 &&
@@ -178,13 +183,14 @@ function selection(
   keys(value.phase, ["kind"], ["phase"]);
   if (
     value.phase.kind !== "feedback-prepare" &&
-    value.phase.kind !== "phase-reentry"
+    value.phase.kind !== "phase-reentry" &&
+    value.phase.kind !== "continue-rework"
   )
     throw new CommentFeedbackFault("invalid-input");
   if (value.phase.kind === "feedback-prepare" && "phase" in value.phase)
     throw new CommentFeedbackFault("invalid-input");
   if (
-    value.phase.kind === "phase-reentry" &&
+    value.phase.kind !== "feedback-prepare" &&
     (!value.phase.phase || value.phase.phase.kind === undefined)
   )
     throw new CommentFeedbackFault("invalid-input");
@@ -213,6 +219,12 @@ function selection(
     failure: value.failure,
     phase,
   }).input;
+  if (
+    value.phase.kind === "continue-rework" &&
+    (normalized.phase.kind !== "implement" ||
+      normalized.phase.execution.bounds?.maxIterations !== 1)
+  )
+    throw new CommentFeedbackFault("invalid-input");
   return {
     occurrence: normalized.occurrence,
     plugin: normalized.plugin,
@@ -220,9 +232,9 @@ function selection(
     success: normalized.success,
     failure: normalized.failure,
     phase:
-      value.phase.kind === "feedback-prepare"
-        ? value.phase
-        : { kind: "phase-reentry" as const, phase: normalized.phase },
+      value.phase.kind === "phase-reentry"
+        ? { kind: "phase-reentry" as const, phase: normalized.phase }
+        : value.phase,
     authority: { ...value.authority },
     ...(value.timeoutMs === undefined ? {} : { timeoutMs: value.timeoutMs }),
   } satisfies DevSquadAdoCommentFeedbackSelection;
@@ -280,11 +292,16 @@ export function commentFeedbackInput(
     normalizedSource.receipt.state === "completed"
       ? normalizedSource.input.success
       : normalizedSource.input.failure;
+  const normalizedEvidence = evidence(copied.evidence);
+  const control =
+    normalizedEvidence.length === 1 &&
+    exactFeedbackControl(normalizedEvidence[0]!.body);
   if (
     canonicalWorkItem(normalizedSource.input.workItemId) !== workItemId ||
     normalizedSelection.occurrence === normalizedSource.input.occurrence ||
-    normalizedSelection.expected.phase !== terminalState.phase ||
-    normalizedSelection.expected.status !== terminalState.status
+    (!control &&
+      (normalizedSelection.expected.phase !== terminalState.phase ||
+        normalizedSelection.expected.status !== terminalState.status))
   )
     throw new CommentFeedbackFault("invalid-input");
   if (
@@ -292,7 +309,6 @@ export function commentFeedbackInput(
     normalizedSource.receipt.terminalRevision
   )
     throw new CommentFeedbackFault("invalid-input");
-  const normalizedEvidence = evidence(copied.evidence);
   const evidenceDigest = gateHash([
     "df17.evidence.v1",
     workItemId,
@@ -390,7 +406,7 @@ export function buildCommentFeedbackPhase(
     normalizedDigest,
     selectedOccurrence: selectedPhase.occurrence,
   };
-  return { selectedPhase, binding, normalizedDigest };
+  return { selectedPhase, binding, feedback, normalizedDigest };
 }
 
 export function verifyCommentFeedbackSource(

@@ -269,6 +269,21 @@ comment shows it when `comment` is `true`. The tier refreshes after the next
 readiness observation, never changes the readiness `state` and is never
 agent evidence. It does not skip or weaken approval, review or validation.
 
+**Own readiness comment (#120).** The sticky readiness comment is never
+reviewer feedback. The worker records its GitHub node ID with the comment and
+passes it as `--ignored-thread` to every native watch. If a create receipt was
+lost or an older record lacks the node ID, the next handoff settles it with
+GitHub GETs only. The match is on the comment's marker, author and body digest.
+A handoff that references only that comment is not admitted. It starts no
+repair and spends no cycle, and the watch is re-observed on the next pass. In a
+mixed handoff the comment is listed in `hostOwnedThreadIds` and left out of the
+repair plan. Other comments by the same account are handled as before. If later
+writes stop because a write's evidence mismatches, the verified node ID stays
+ignored. A comment deleted on GitHub, or one whose create could not be confirmed
+(`unknown` without a recorded ID), cannot be ignored. If its identity cannot be
+settled, the handoff stays unadmitted, with a diagnostic, until a later pass
+settles it.
+
 When the base branch requires approval of the most recent push, readiness reads
 the latest push to the PR head ref from the head repository's GitHub activity.
 That push must land exactly on the head, and an authorized human other than the
@@ -713,6 +728,21 @@ All existing budget, account, grant, source/configuration, branch/target,
 reservation, ownership and per-effect fences still apply. It cannot override
 a supplied lifecycle host's independent policy decision.
 
+A source that also has an
+[automatic bounded-local policy](orchestration-intake.md#automatic-bounded-local-policy)
+rule can additionally opt in with `publicationAuthority: "bounded-local-policy"`
+on the same `runtime.changeRequests` entry. Configuration rejects it unless the
+entry uses `publicationReadiness: "trusted-local-reviewed"`, `draft: true` and
+trusted-local execution, and a `proposalPolicy` rule exists for the same
+source. With it, the current revision-bound `policyDecision` stands in for the
+human proposal approval for **draft** publication only; omission keeps the
+human-approval requirement. A stale policy/template or configuration revision
+still blocks. The readiness record states `authority: "bounded-local-policy"`
+with `approvalDigest` bound to that decision; it is never described as a human
+approval. Exact-head human PR approval remains the only gate before a PR becomes
+ready or is merged, and the explicit `publish-reviewed` command still requires
+a human-approved proposal.
+
 Publication readiness is a separate durable record: `trust: "trusted-local"`,
 `backendAttested: false`, exact request/revision, approval/validation/review
 digests, and the unchanged `needs-human` independent phase policy. It is **not**
@@ -774,6 +804,17 @@ resume the same record. A stranded push that lands after an operator later
 deletes the branch can still recreate it. Missing or
 ambiguous PR evidence and legacy unnamed effect reservations remain blocked;
 ADO behavior is unchanged.
+
+`src/OrchestrationNativePublisher.live.test.ts` is an opt-in live probe of these
+GitHub recovery paths. It is skipped unless `SANDCASTLE_LIVE_GITHUB_REPO`,
+`SANDCASTLE_LIVE_GITHUB_ACCOUNT`, `SANDCASTLE_LIVE_GITHUB_ISSUE` and
+`SANDCASTLE_LIVE_GITHUB_TOKEN` are set. It drives the real publisher, registrar
+and file journal against that repository, simulates a host crash before and
+after the provider stores the branch or PR, then reopens the journal and
+recovers. Each case pushes a throwaway branch and may open a draft PR that
+references the issue; every probe PR is closed unmerged and every probe branch
+deleted, even on failure. Use it only against a repository where throwaway PRs
+are acceptable.
 
 PR registration precedes remote checks, so there is no
 finished-before-PR circular gate. Pending/missing/failed checks, final review or

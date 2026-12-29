@@ -420,6 +420,7 @@ export type {
   DevSquadCommitMetadata,
   DevSquadExecutionBounds,
   DevSquadRepoContext,
+  DevSquadReworkReferences,
   DevSquadSandcastleAgentRole,
   DevSquadSandcastleExecutionRequest,
   DevSquadSandcastleExecutionResult,
@@ -615,7 +616,7 @@ export type {
   DevSquadAdoPhaseResult,
 } from "./DevSquadAdoPhaseTypes.js";
 
-// W077 / ADR-0029: comments are provenance only; slice 16 remains the executor.
+// W077 / ADR-0029: comments are provenance, not execution or control authority.
 export {
   runDevSquadAdoCommentFeedback,
   recoverDevSquadAdoCommentFeedback,
@@ -628,7 +629,9 @@ export type {
   RunDevSquadAdoCommentFeedbackRequest,
   DevSquadAdoCommentFeedbackNormalizationRequest,
   DevSquadAdoCommentFeedbackRouteAuthorizationRequest,
+  DevSquadAdoFeedbackControlEvidenceRequest,
   DevSquadAdoCommentFeedbackBinding,
+  DevSquadAdoFeedbackReworkSourceRequest,
   DevSquadAdoCommentFeedbackDependencies,
   DevSquadAdoCommentFeedbackRecoveryRequest,
   DevSquadAdoCommentFeedbackRecoveryDependencies,
@@ -642,7 +645,19 @@ export {
   type DevSquadAdoLedgerRouteState,
   type DevSquadAdoFeedbackRouteInput,
   type DevSquadAdoFeedbackRouteDecision,
+  type DevSquadAdoFeedbackControl,
 } from "./DevSquadAdoFeedbackRouting.js";
+
+// Issue 16: read-only bridge from existing ADO helpers; never publishes or grants authority.
+export {
+  observeAdoFeedbackForDevSquad,
+  mapAdoFeedbackLoopToDevSquadEvidence,
+  prepareAdoPullRequestPublication,
+  parseAdoPullRequestPublication,
+  type ObserveAdoFeedbackForDevSquadOptions,
+  type DevSquadAdoFeedbackEvidenceProvenance,
+  type PreparedAdoPullRequestPublication,
+} from "./DevSquadAdoHelperBridge.js";
 
 // Slice 18: human decisions authorize bounded local control records, never provider actions.
 export { runDevSquadAdoHumanControl } from "./DevSquadAdoHumanControl.js";

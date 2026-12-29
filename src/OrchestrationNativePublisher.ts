@@ -83,6 +83,11 @@ const http: NativePublisherTransport["http"] = async (request) => {
   });
   return { status: response.status, body: await response.json() };
 };
+/** The unmodified default Git and HTTP transports, for wrappers that must still reach the real provider. */
+export const defaultNativePublisherTransport: Pick<
+  NativePublisherTransport,
+  "git" | "http"
+> = Object.freeze({ git, http });
 const sha = z.string().regex(/^[a-f0-9]{40}([a-f0-9]{24})?$/);
 const number = z.number().int().positive();
 const githubPr = z.object({

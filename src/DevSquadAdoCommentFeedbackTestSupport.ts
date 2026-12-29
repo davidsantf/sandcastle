@@ -16,16 +16,17 @@ export async function makeCommentFeedbackFixture(
   sourceKind: "prepare" | "implement" = "prepare",
   options?: {
     readonly sourceSuccessPhase?: string;
+    readonly sourceSuccessStatus?: string;
     readonly sourceFailurePhase?: string;
   },
 ) {
   const phase = await makePhaseFixture(sourceKind);
   const sourceInput = {
     ...phase.input,
-    success:
-      options?.sourceSuccessPhase === undefined
-        ? phase.input.success
-        : { ...phase.input.success, phase: options.sourceSuccessPhase },
+    success: {
+      phase: options?.sourceSuccessPhase ?? phase.input.success.phase,
+      status: options?.sourceSuccessStatus ?? phase.input.success.status,
+    },
     failure:
       options?.sourceFailurePhase === undefined
         ? phase.input.failure

@@ -5,6 +5,9 @@ import {
   snapshotDevSquadSandcastleRunConfig,
 } from "./DevSquadAdoPhaseRunner.js";
 import { runDevSquadAdoPhaseStep } from "./DevSquadAdoPhaseStep.js";
+import { runDevSquadAdoHumanControl } from "./DevSquadAdoHumanControl.js";
+import { gateHash } from "./DevSquadAdoDesignApprovalHistory.js";
+import { inspectDesignGateRecord } from "./DevSquadAdoDesignApprovalValidation.js";
 import { PhaseLifecycle } from "./DevSquadAdoPhaseLifecycle.js";
 import {
   buildCommentFeedbackPhase,
@@ -17,10 +20,18 @@ import {
 import {
   PhaseFault,
   phaseCopy,
+  phaseFields,
+  phaseInput,
   phaseText,
+  retainedReworkReferences,
 } from "./DevSquadAdoPhaseProtocol.js";
 import {
+  exactFeedbackControl,
+  feedbackControlStatusAllowed,
+  isFeedbackRoutePhase,
+  parseFeedbackPhaseCommand,
   routeDevSquadAdoFeedbackPhase,
+  validFeedbackRouteContext,
   type DevSquadAdoFeedbackRouteInput,
   type DevSquadAdoRoutePhase,
 } from "./DevSquadAdoFeedbackRouting.js";
@@ -30,11 +41,27 @@ import type {
   DevSquadAdoCommentFeedbackRecoveryRequest,
   DevSquadAdoCommentFeedbackResult,
   DevSquadAdoCommentFeedbackRouteAuthorizationRequest,
+  DevSquadAdoFeedbackControlEvidenceRequest,
+  DevSquadAdoFeedbackReworkSourceRequest,
   RunDevSquadAdoCommentFeedbackRequest,
 } from "./DevSquadAdoCommentFeedbackTypes.js";
-import type { DevSquadAdoPhaseDependencies } from "./DevSquadAdoPhaseTypes.js";
+import type {
+  DevSquadAdoPhaseDependencies,
+  DevSquadAdoPhaseInput,
+} from "./DevSquadAdoPhaseTypes.js";
 
 export type * from "./DevSquadAdoCommentFeedbackTypes.js";
+
+const routeEffects: Readonly<
+  Record<DevSquadAdoRoutePhase, DevSquadAdoPhaseInput["phase"]["kind"]>
+> = {
+  design: "prepare",
+  spec: "prepare",
+  plan: "prepare",
+  implement: "implement",
+  review: "prepare",
+  finalize: "prepare",
+};
 
 function failure(error: unknown): DevSquadAdoCommentFeedbackResult["reason"] {
   if (error instanceof CommentFeedbackFault) return error.reason;
@@ -151,16 +178,120 @@ function defaultRouteContext(
   };
 }
 
-function isRoutePhase(value: string): value is DevSquadAdoRoutePhase {
-  return ["design", "spec", "plan", "implement", "review", "finalize"].includes(
-    value,
-  );
+function isRouteStatus(value: string): boolean {
+  return [
+    "ready",
+    "failed",
+    "paused",
+    "blocked",
+    "unknown",
+    "pending-approval",
+  ].includes(value);
 }
 
-function isRouteStatus(
-  value: string,
-): value is "ready" | "failed" | "paused" | "blocked" | "unknown" {
-  return ["ready", "failed", "paused", "blocked", "unknown"].includes(value);
+async function verifyReworkContext(
+  input: ReturnType<typeof commentFeedbackInput>,
+  selected: Extract<typeof input.selection.phase, { kind: "continue-rework" }>,
+  phase: DevSquadAdoPhaseDependencies,
+  verify: DevSquadAdoCommentFeedbackDependencies["verifyReworkSource"],
+  life: PhaseLifecycle,
+) {
+  if (!verify) throw new CommentFeedbackFault("rework-context-unverified");
+  const { workItemId } = input;
+  const { expected } = input.selection;
+  const response = phaseFields(
+    await life.call(() => phase.ledger.readRecord(workItemId)),
+    ["ok", "value"],
+  );
+  const record =
+    response.ok === true
+      ? inspectDesignGateRecord(response.value, workItemId)
+      : null;
+  const references = record && retainedReworkReferences(record);
+  const { execution, approval } = selected.phase;
+  if (
+    !record ||
+    !references ||
+    record.revision !== expected.revision ||
+    record.phase !== expected.phase ||
+    record.status !== expected.status ||
+    references.branch !== execution.branch.sourceBranch ||
+    (record.worktreePath !== null &&
+      record.worktreePath !== execution.repo.worktreePath)
+  )
+    throw new CommentFeedbackFault("rework-context-unverified");
+
+  const request: DevSquadAdoFeedbackReworkSourceRequest = {
+    workItemId,
+    expected,
+    references,
+    target: approval.target,
+    targetBranch: execution.branch.targetBranch,
+    evidence: input.normalization.evidence,
+    evidenceDigest: input.evidenceDigest,
+    challenge: randomBytes(32).toString("base64url"),
+  };
+  const proof = phaseCopy(
+    await life.call((signal) => verify(phaseCopy(request), signal)),
+  );
+  if (
+    proof?.kind !== "verified" ||
+    !exactKeys(proof, ["kind", "request", "context", "immutableEvidenceId"]) ||
+    !commentFeedbackEqual(proof.request, request) ||
+    !phaseText(proof.immutableEvidenceId)
+  )
+    throw new CommentFeedbackFault("rework-context-unverified");
+
+  const { context, immutableEvidenceId } = proof;
+  if (
+    !context ||
+    !["github", "azure-devops"].includes(context.provider) ||
+    !validFeedbackRouteContext(context) ||
+    context.workItemId !== workItemId ||
+    context.sessionId !== references.sessionId ||
+    context.pullRequestNumber === null ||
+    (context.kind === "pull-request"
+      ? context.sourceBranch !== references.branch ||
+        context.targetBranch !== execution.branch.targetBranch ||
+        !exactKeys(context, [
+          "kind",
+          "provider",
+          "repository",
+          "pullRequestNumber",
+          "sourceBranch",
+          "targetBranch",
+          "sessionId",
+          "sourceId",
+          "workItemId",
+        ])
+      : context.branch !== references.branch ||
+        !exactKeys(context, [
+          "kind",
+          "provider",
+          "organization",
+          "project",
+          "workItemId",
+          "sourceId",
+          "branch",
+          "sessionId",
+          "pullRequestNumber",
+        ]))
+  )
+    throw new CommentFeedbackFault("rework-context-unverified");
+
+  return {
+    source: { context, immutableEvidenceId },
+    binding: {
+      ...references,
+      sourceEvidenceDigest: gateHash([
+        "df17.rework-source.v1",
+        immutableEvidenceId,
+        Object.entries(context).sort(([a], [b]) =>
+          a < b ? -1 : a > b ? 1 : 0,
+        ),
+      ]),
+    },
+  };
 }
 
 /**
@@ -181,6 +312,8 @@ export async function runDevSquadAdoCommentFeedback(
     const normalize = dependencies.normalizeFeedback;
     const authorize = dependencies.authorizeRoute;
     const selectRoute = dependencies.selectRoute;
+    const verifyReworkSource = dependencies.verifyReworkSource;
+    const controls = dependencies.controls && { ...dependencies.controls };
     const phase = capturePhaseDependencies(dependencies.phase);
     const utcNow = dependencies.utcNow ?? phase.utcNow ?? Date.now;
     const monotonicNow =
@@ -261,14 +394,53 @@ export async function runDevSquadAdoCommentFeedback(
     );
     binding = prepared.binding;
 
+    const comments = input.normalization.evidence;
+    const controlComment = comments.find(
+      (entry) => exactFeedbackControl(entry.body) !== undefined,
+    );
+    if (controlComment && comments.length !== 1)
+      return {
+        state: "blocked",
+        reason: "clarification-required",
+        binding,
+        phase: null,
+      };
+    const rawControl =
+      controlComment && exactFeedbackControl(controlComment.body);
+    const pendingDesign =
+      input.selection.expected.status === "pending-approval";
+    const phaseRoutingSupported =
+      isFeedbackRoutePhase(input.selection.expected.phase) &&
+      isRouteStatus(input.selection.expected.status);
+    const reworkSelection =
+      !rawControl && input.selection.phase.kind === "continue-rework"
+        ? input.selection.phase
+        : undefined;
+    const hasPhaseCommand =
+      parseFeedbackPhaseCommand(normalized.content) !== null ||
+      comments.some((entry) => parseFeedbackPhaseCommand(entry.body) !== null);
+    if (!phaseRoutingSupported && (reworkSelection || hasPhaseCommand))
+      return {
+        state: "blocked",
+        reason: "clarification-required",
+        binding,
+        phase: null,
+      };
+
+    const rework = reworkSelection
+      ? await verifyReworkContext(
+          input,
+          reworkSelection,
+          phase,
+          verifyReworkSource,
+          lifecycle,
+        )
+      : undefined;
     let selectedPhase = prepared.selectedPhase;
-    if (
-      isRoutePhase(input.selection.expected.phase) &&
-      isRouteStatus(input.selection.expected.status)
-    ) {
+    if (rawControl || phaseRoutingSupported) {
       const routeInput: DevSquadAdoFeedbackRouteInput = {
-        text: normalized.content,
-        context: defaultRouteContext(input),
+        text: controlComment?.body ?? normalized.content,
+        context: rework?.source.context ?? defaultRouteContext(input),
         ledger: {
           phase: input.selection.expected.phase,
           status: input.selection.expected.status,
@@ -302,15 +474,133 @@ export async function runDevSquadAdoCommentFeedback(
           binding,
           phase: null,
         };
-      if (routeDecision.state === "routed" && routeDecision.route !== null)
-        selectedPhase = phaseCopy({
-          ...prepared.selectedPhase,
-          success: {
-            ...prepared.selectedPhase.success,
-            phase: routeDecision.route.phase,
+      if (routeDecision.state === "routed" && routeDecision.reason !== "routed")
+        throw new CommentFeedbackFault("route-denied");
+      if (
+        rework &&
+        (routeDecision.state !== "routed" ||
+          routeDecision.route?.phase !== "implement" ||
+          routeDecision.route.authority !== "phase-only" ||
+          !commentFeedbackEqual(
+            routeDecision.route.context,
+            rework.source.context,
+          ))
+      )
+        throw new CommentFeedbackFault("rework-context-unverified");
+      if (routeDecision.control !== undefined) {
+        if (
+          routeDecision.state !== "routed" ||
+          routeDecision.route !== null ||
+          !controlComment ||
+          routeDecision.control !== rawControl ||
+          !feedbackControlStatusAllowed(
+            routeDecision.control,
+            input.selection.expected.status,
+          ) ||
+          !controls
+        )
+          throw new CommentFeedbackFault("route-denied");
+        const evidenceRequest: DevSquadAdoFeedbackControlEvidenceRequest = {
+          workItemId: input.workItemId,
+          action: routeDecision.control,
+          comment: controlComment,
+          source: input.source,
+        };
+        const verified = phaseCopy(
+          await lifecycle.call((signal) =>
+            controls.resolveDecision(phaseCopy(evidenceRequest), signal),
+          ),
+        );
+        if (
+          verified?.kind !== "verified" ||
+          !commentFeedbackEqual(verified.request, evidenceRequest)
+        )
+          throw new CommentFeedbackFault("route-denied");
+        const { provider, containerId, eventId } = controlComment;
+        const control = await runDevSquadAdoHumanControl(
+          {
+            workItemId: input.workItemId,
+            action: {
+              kind: evidenceRequest.action,
+              occurrence: gateHash([
+                "devsquad.feedback-control.v1",
+                input.workItemId,
+                provider,
+                containerId,
+                eventId,
+              ]),
+              expected: input.selection.expected,
+              resulting: {
+                phase: input.selection.expected.phase,
+                status:
+                  evidenceRequest.action === "pause" ? "paused" : "cancelled",
+              },
+              authority: input.selection.authority,
+              decision: verified.decision,
+            },
+            timeoutMs: Math.max(1, Math.floor(lifecycle.check())),
+            signal: lifecycle.controller.signal,
           },
-        });
+          { ...controls, ledger: phase.ledger, utcNow, monotonicNow },
+        );
+        return {
+          state: control.state === "blocked" ? "blocked" : "control",
+          reason:
+            control.state === "blocked" ? "route-denied" : "control-delegated",
+          binding,
+          phase: null,
+          control,
+        };
+      }
+      if (routeDecision.state === "routed") {
+        const route = routeDecision.route;
+        if (
+          !route ||
+          !isFeedbackRoutePhase(route.phase) ||
+          route.authority !== "phase-only" ||
+          (route.mode !== "slash" && route.mode !== "freeform") ||
+          !route.context ||
+          !validFeedbackRouteContext(route.context)
+        )
+          throw new CommentFeedbackFault("route-denied");
+        const exactReentry = input.selection.phase.kind === "phase-reentry";
+        if (
+          selectedPhase.phase.kind !== routeEffects[route.phase] ||
+          (exactReentry && selectedPhase.success.phase !== route.phase)
+        )
+          return {
+            state: "blocked",
+            reason: "clarification-required",
+            binding,
+            phase: null,
+          };
+        if (!exactReentry)
+          selectedPhase = phaseInput({
+            ...selectedPhase,
+            success: { ...selectedPhase.success, phase: route.phase },
+          }).input;
+      } else if (
+        routeDecision.state !== "ignored" ||
+        routeDecision.reason !== "not-a-command" ||
+        routeDecision.route !== null
+      ) {
+        throw new CommentFeedbackFault("route-denied");
+      } else if (hasPhaseCommand) {
+        return {
+          state: "blocked",
+          reason: "clarification-required",
+          binding,
+          phase: null,
+        };
+      }
     }
+    if (rawControl || pendingDesign || exactFeedbackControl(normalized.content))
+      throw new CommentFeedbackFault("route-denied");
+    if (rework)
+      selectedPhase = phaseInput({
+        ...selectedPhase,
+        feedback: { ...prepared.feedback, rework: rework.binding },
+      }).input;
 
     const routeRequest: DevSquadAdoCommentFeedbackRouteAuthorizationRequest = {
       workItemId: input.workItemId,
@@ -321,6 +611,7 @@ export async function runDevSquadAdoCommentFeedback(
       normalizedDigest: prepared.normalizedDigest,
       normalizedContent: normalized.content,
       selectedPhase,
+      ...(rework ? { reworkSource: rework.source } : {}),
       challenge: randomBytes(32).toString("base64url"),
       ownerId: input.selection.authority.ownerId,
       fencingValue: input.selection.authority.fencingValue,
@@ -455,6 +746,7 @@ export async function runDevSquadAdoCommentFeedback(
           ? undefined
           : {
               execute: value.execution.execute,
+              resume: value.execution.resume,
               runValidationCommand: value.execution.runValidationCommand,
             },
       ...(value.sandcastle === undefined

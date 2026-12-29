@@ -351,7 +351,10 @@ publication is never replayed automatically. An explicit per-source revisioned
 `publicationReadiness: "trusted-local-reviewed"` policy permits the stock host to
 register a PR after fresh human approval, actual validation and separate clean
 review, then hold for independent proof and remote checks. It is disabled by
-default and never represents backend attestation or `finished`.
+default and never represents backend attestation or `finished`. A further opt-in,
+`publicationAuthority: "bounded-local-policy"`, lets a current bounded-local
+policy decision stand in for that human approval for **draft** PRs only;
+exact-head human PR approval is still required before readiness or merge.
 The standalone CLI still lacks
 independent execution/critic proof and completion integrations; having a publisher
 does not bypass them or gain push permission from plan approval.
@@ -856,23 +859,30 @@ boolean or query filter:
 | `state`             | `one-of`             | Match any allowed opaque state.                                       |
 | `team`              | `one-of`             | Match any allowed **host-resolved** team membership.                  |
 | `assignment`        | `one-of`             | Alias of `team` for assignment-based admission criteria.              |
+| `assigned-to`       | `one-of`             | Match any listed host-normalized `System.AssignedTo` identity.        |
+| `assigned-to`       | `unassigned`         | Match only a known unassigned (`null`) assignee; takes no operands.   |
 | `tags`              | `all`, `any`, `none` | Require all, any, or none of the configured tags.                     |
 | `area`, `iteration` | `exact`, `subtree`   | Equal segment paths, or a complete segment prefix including its root. |
 
-- AND every configured predicate, including separate tag predicates. State/assignment
-  set members are OR alternatives. At most seven predicate slots: one each of
-  state, team, area, iteration, tags-all, tags-any, tags-none. Unknown operators
-  and duplicate slots fail configuration before injected effects.
-- Empty `filters` is unrestricted. Configured state/assignment/tag sets must be
+- AND every configured predicate, including separate tag predicates. State, team
+  and `assigned-to` set members are OR alternatives. At most eight predicate slots:
+  one each of state, team (`assignment` shares it), assigned-to, area, iteration,
+  tags-all, tags-any, tags-none. Unknown operators and duplicate slots fail
+  configuration before injected effects.
+- Empty `filters` is unrestricted. Configured state/team/assigned-to/tag sets must be
   nonempty and duplicate-free; no silent deduplication or truncation.
 - Values compare exactly and case-sensitively: no trimming, case folding, Unicode
   normalization, synonyms, separator splitting or `assignedTo` team inference.
+  `assigned-to` is opt-in, reads only the `assignedTo` fact and never `teams`;
+  `team`/`assignment` never read `assignedTo`.
   Only work-item IDs retain the ledger's canonicalization rules.
 - Paths are host-normalized segment arrays, not textual prefixes. `[]` is root;
   root subtree matches every known path, exact root only root. `['A']` includes
   itself and `['A', 'B']` as a subtree, but not the sibling `['AB']`.
-- Facts use optional `state`, `teams`, `tags`, `area`, `iteration` fields with
-  `{ kind: "known", value }` or `{ kind: "missing" }`. Omission means missing.
+- Facts use optional `state`, `teams`, `assignedTo`, `tags`, `area`, `iteration`
+  fields with `{ kind: "known", value }` or `{ kind: "missing" }`. Omission means
+  missing. `assignedTo` is an opaque host-normalized identity string, or known
+  `null` for an unassigned item.
   Known empty tags satisfy `none`, but not nonempty `all`/`any`; known empty teams
   fail a configured team predicate. Empty paths are known roots, not missing.
 - Unconfigured fact getters and unrelated properties are not read. Required
@@ -2575,11 +2585,14 @@ claim-free discovery admission is **historical provenance only**. Its revision,
 phase/status, owner/fence metadata, and cleanup result are not a current capability
 or product approval. The gate never acquires, renews, transfers, or releases claims.
 
-The host separately supplies: current ledger capability; exact same-state mutation
+The host separately supplies: current ledger capability; exact mutation
 authorization; immutable design verification; independent publication verification;
 immutable event-time human permission; and, when requested, current target proof.
 A publisher locator/success echo is not a receipt. Existing control-plane comment
 results do not supply these guarantees. Trusted adapters must not hide retries.
+Verified publication atomically sets workflow state to `design` / `pending-approval`.
+Exact approval or requested changes restores the prior state while that gate still
+owns the pending state; it never replaces an active pause or cancellation.
 
 The published envelope shows `G`, `D`, proposal/manifest/target commitments, exact
 artifact versions, and both commands. Submit exactly one of these as the **entire
@@ -2738,7 +2751,7 @@ finalization/adjudication, or a live ADO adapter.
 `runDevSquadAdoCommentFeedback()` consumes one verified terminal phase receipt
 and bounded host-observed comment/review evidence, then delegates one explicitly
 selected new occurrence to `runDevSquadAdoPhase()`. It never contacts a provider,
-parses comments as authorization, chooses phase vocabulary, resolves comments, or
+parses comments as authorization, resolves comments, or
 advances a lifecycle automatically.
 
 ```ts
@@ -2767,9 +2780,41 @@ text, reactions, watcher notifications, and normalizer output are evidence only.
 The selected phase still requires all slice-16 policy, claim/fence/lease,
 design/target, execution, validation, and terminal receipt checks.
 
+The built-in phase selector (or a host override) runs for supported workflow
+phases and statuses. An exact phase command in the original or normalized
+feedback outside those states returns `blocked` / `clarification-required`,
+without asking for a route grant. Legacy non-command re-entry is unchanged.
+
+With the optional `controls` dependency, an exact `/devsquad pause` or
+`/devsquad cancel` comment on the work item or its associated PR can route to
+human control without invoking a phase. The host resolves the immutable comment
+author and verifies the event's work-item/target association; the human-control
+verifier and policy must independently accept the exact fenced action. Mixed
+evidence or normalization alone cannot create a control command. Check the
+nested `control` result for recorded, blocked, or pending outcomes.
+
 Read-only feedback recovery shares one deadline across source and selected
 receipt verification. An expired selected recovery reports `blocked` /
 `deadline`, even if its delegated timer expires just before the outer timer.
+
+For implementation rework on an existing PR, select `continue-rework` with an
+implementation phase bounded to one iteration. The host's `verifyReworkSource`
+must attest that the feedback belongs to the work item or its associated PR
+and return the exact source context. Core reads the branch, session, and opaque
+PR reference from the selected ledger revision; route and phase grants bind
+those references. Rework uses an explicit host `execution.resume` seam or a
+resumable Sandcastle profile on the current checkout. The default profile
+verifies that the sandbox sees the same worktree and branch and does not
+capture a replacement session. Rework never falls back to a fresh execution
+seam. A missing or stale context blocks, and an effect that reports a
+different branch or session cannot be recorded as completed. Retain the exact
+authorized `selectedPhase` for read-only feedback recovery.
+
+A routed `implement` command requires a host-selected implementation effect.
+The `design`, `spec`, `plan`, `review`, and `finalize` routes use content-only
+preparation; `finalize` does not update the work item or pull request. An
+explicit `phase-reentry` must already select the matching phase and effect.
+Incompatible selections require clarification before route authorization.
 
 ### Comment feedback runbook
 
@@ -2781,6 +2826,24 @@ receipt verification. An expired selected recovery reports `blocked` /
 | Selected phase is pending/uncertain                               | Recover read-only with the exact host-retained selected input; do not rotate the occurrence or retry automatically. |
 | Exact selected occurrence is terminal                             | Rehydrate the trusted slice-16 terminal receipt; recovery never repeats normalization or execution.                 |
 | Comment should be resolved, PR finalized, or effect adjudicated   | Defer to slice 18. Live provider transport remains slice 19.                                                        |
+
+### Bridging the existing ADO helpers
+
+The existing ADO helpers can feed this path without gaining phase authority:
+
+- `observeAdoFeedbackForDevSquad()` runs `runAdoFeedbackLoop()` against a
+  read-only facade (CI status and review feedback only). It rejects comment and
+  work-item update options.
+- `mapAdoFeedbackLoopToDevSquadEvidence()` turns actionable review comments from
+  the last observation into `review-feedback` evidence with host-supplied
+  provider, `observedAt`, first ordinal and retained immutable evidence ids. It
+  fails closed for comments without a stable id. CI-only actions map to no
+  evidence.
+- `prepareAdoPullRequestPublication()` validates `publishAdoPullRequest()`
+  options into canonical content and a SHA-256 digest for a host-selected
+  `prepare` phase. `parseAdoPullRequestPublication()` rehydrates exact content.
+  Neither creates a pull request; calling `publishAdoPullRequest()` remains a
+  separate host decision outside the phase runner.
 
 Raw comments and normalized artifacts stay in host-owned storage. The ledger
 contains only fixed provenance commitments through the existing phase intent.

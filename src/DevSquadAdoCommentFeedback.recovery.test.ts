@@ -4,6 +4,11 @@ import {
   runDevSquadAdoCommentFeedback,
 } from "./DevSquadAdoCommentFeedback.js";
 import {
+  buildCommentFeedbackPhase,
+  commentFeedbackInput,
+} from "./DevSquadAdoCommentFeedbackProtocol.js";
+import { runDevSquadAdoPhase } from "./DevSquadAdoPhaseRunner.js";
+import {
   feedbackOccurrence,
   makeCommentFeedbackFixture,
 } from "./DevSquadAdoCommentFeedbackTestSupport.js";
@@ -80,6 +85,59 @@ describe("DevSquad ADO comment feedback recovery and concurrency", () => {
     expect(recovered).toEqual(run);
     expect(f.normalizeFeedback).toHaveBeenCalledOnce();
     expect(f.authorizeRoute).toHaveBeenCalledOnce();
+  });
+
+  it("recovers a historical preparation recorded under an implement route without dispatch", async () => {
+    const f = await fixture();
+    const input = commentFeedbackInput(f.request);
+    const { selectedPhase } = buildCommentFeedbackPhase(
+      input.workItemId,
+      input.source,
+      input.selection,
+      input.evidenceDigest,
+      "/devsquad implement",
+      "host-normalizer",
+      "normalized-feedback-evidence",
+    );
+    const legacy = {
+      ...selectedPhase,
+      success: { phase: "implement", status: "ready" },
+    };
+    const recorded = await runDevSquadAdoPhase(
+      { ...legacy, authority: f.request.selection.authority },
+      f.dependencies.phase,
+    );
+    expect(recorded).toMatchObject({ state: "completed", reason: "recorded" });
+    expect(f.prepare).toHaveBeenCalledOnce();
+    f.prepare.mockClear();
+    f.authorizePhase.mockClear();
+    const before = await f.ledger.readRecord(137);
+
+    expect(
+      await recoverDevSquadAdoCommentFeedback(
+        {
+          workItemId: input.workItemId,
+          source: input.source,
+          selectedPhase: legacy,
+        },
+        {
+          phase: {
+            ledger: f.ledger,
+            verifyTerminalReceipt: f.verifyTerminalReceipt,
+            utcNow: f.dependencies.utcNow,
+          },
+        },
+      ),
+    ).toMatchObject({
+      phase: {
+        state: "completed",
+        reason: "recorded",
+        intent: recorded.intent,
+      },
+    });
+    expect(f.prepare).not.toHaveBeenCalled();
+    expect(f.authorizePhase).not.toHaveBeenCalled();
+    expect(await f.ledger.readRecord(137)).toEqual(before);
   });
 
   it("records and recovers a settled feedback preparation failure", async () => {

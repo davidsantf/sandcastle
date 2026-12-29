@@ -122,7 +122,9 @@ Absent optional diagnostics are omitted, not stored as non-JSON values.
 
 `status()` exposes idle/running/paused/stopping/stopped/blocked lifecycle,
 immutable-focus copies, pass count, redacted proposed/running/blocked/ready
-operation evidence, and aggregate completed/unsettled counts. Adapters' exception
+operation evidence, and aggregate completed/unsettled counts. A service restarted
+while paused reports `paused`, and resuming while an admitted pass is still
+draining reports `running` until that pass settles. Adapters' exception
 strings, prompts, credentials, command output, and operation payloads are not
 included. Only exact IDs' digests are exposed. A UI may poll this local projection
 for safe notifications; no remote notification transport is installed.

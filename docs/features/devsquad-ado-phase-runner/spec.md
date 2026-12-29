@@ -54,3 +54,9 @@ finalization, pause/resume/cancel/status/audit UX and uncertain-effect adjudicat
 Slice 19 owns live host-side ADO MCP adapters. No such behavior is implemented here.
 Single-call cooperative cancellation and read-only recovery are substrate safety,
 not those future product control-plane workflows.
+
+Existing ADO helper composition (issue #16 criterion 3) is a read-only bridge in
+`src/DevSquadAdoHelperBridge.ts`: `runAdoFeedbackLoop` observations become
+untrusted comment-feedback evidence, and `publishAdoPullRequest` options become
+content-only `prepare` phase input. The runner still never publishes; a gated
+publish effect would require amending this spec and ADR-0028.

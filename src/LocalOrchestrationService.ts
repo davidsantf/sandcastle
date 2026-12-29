@@ -524,6 +524,10 @@ function startOwned<C extends LocalOrchestrationConfiguration>(
         throw new Error("persisted-focus-exceeds-trusted-configuration");
       paused = persisted.paused;
       focus = restored;
+      if (paused) {
+        state = "paused";
+        diagnostic = "service-paused";
+      }
     }
     writeControl();
   } catch (error) {
@@ -570,7 +574,7 @@ function startOwned<C extends LocalOrchestrationConfiguration>(
       if (stopping) throw new Error("service-stopping");
       paused = false;
       writeControl();
-      state = "idle";
+      state = active ? "running" : "idle";
       diagnostic = "service-resumed";
     },
     updateFocus(next) {
