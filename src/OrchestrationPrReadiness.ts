@@ -361,6 +361,75 @@ export function codeOwnersPatternMatcher(
   return (path) => compiled.test(path);
 }
 
+/**
+ * Translates one ADO policy path filter to a matcher, or null for syntax this
+ * host does not evaluate. ADO documents absolute paths, `*` wildcards and `;`
+ * lists but not exact semantics, so this deliberately over-matches: `*` crosses
+ * `/`, case is ignored, a pattern without a leading slash matches at any depth
+ * and every pattern covers its descendants. Over-matching only makes a policy
+ * apply. Exclusions (`!`) have undocumented ordering and are not evaluated.
+ */
+export function adoPathFilterMatcher(
+  pattern: string,
+): ((path: string) => boolean) | null {
+  const text = pattern.trim();
+  if (!text || /[!\[\]\\?]/.test(text)) return null;
+  const anchored = text.startsWith("/");
+  const body = text.replace(/^\/+/, "").replace(/\/+$/, "").toLowerCase();
+  const regex = escapeRegex(body).replaceAll("*", ".*");
+  const compiled = new RegExp(
+    `^/${anchored ? "" : "(?:.*/)?"}${regex}${body ? "(?:/.*)?" : ".*"}$`,
+  );
+  return (path) =>
+    compiled.test((path.startsWith("/") ? path : `/${path}`).toLowerCase());
+}
+
+const adoChangesSchema = z.object({
+  changeEntries: z.array(
+    z.object({
+      item: z.object({ path: z.string().min(1) }),
+      originalPath: z.string().min(1).optional(),
+      sourceServerItem: z.string().min(1).optional(),
+    }),
+  ),
+  nextSkip: z.number().optional(),
+  nextTop: z.number().optional(),
+});
+const adoChangesPageSize = 2_000;
+const adoEvaluationSchema = z.object({
+  configuration: z.object({
+    id: z.number().int(),
+    revision: z.number().int().optional(),
+  }),
+  status: z.string(),
+});
+
+/** Changed paths (renames under both names), or null if incomplete. */
+function adoChangedPaths(value: unknown): string[] | null {
+  const changes = adoChangesSchema.safeParse(value);
+  if (
+    !changes.success ||
+    changes.data.changeEntries.length >= adoChangesPageSize ||
+    (changes.data.nextSkip ?? 0) !== 0 ||
+    (changes.data.nextTop ?? 0) !== 0
+  )
+    return null;
+  return changes.data.changeEntries.flatMap((entry) =>
+    [entry.item.path, entry.originalPath, entry.sourceServerItem].filter(
+      (path): path is string => path !== undefined,
+    ),
+  );
+}
+
+/** Non-empty ADO path filters of a policy, split on `;`. */
+function adoPolicyPathFilters(settings: Record<string, unknown>) {
+  const patterns = settings.filenamePatterns;
+  if (patterns === undefined) return [];
+  const list = z.array(z.string()).safeParse(patterns);
+  if (!list.success) return null;
+  return list.data.flatMap((entry) => entry.split(";")).filter((p) => p.trim());
+}
+
 const codeOwnersErrorsSchema = z.object({ errors: z.array(z.unknown()) });
 const prFileSchema = z.object({
   filename: z.string().min(1),
@@ -473,6 +542,7 @@ const adoIterationSchema = z.object({
 });
 const adoPolicySchema = z.object({
   id: z.number().int(),
+  revision: z.number().int().optional(),
   isEnabled: z.boolean(),
   isBlocking: z.boolean(),
   type: z.object({ id: z.string() }),
@@ -495,6 +565,9 @@ export function classifyAdoPrHumanApproval(input: {
   policies: unknown;
   headRevision: string;
   authorization: Readonly<Record<string, PrReviewerAuthorization>>;
+  /** Latest-iteration changes; read only when a policy has path filters. */
+  changes?: unknown;
+  evaluations?: unknown;
 }): ReturnType<typeof classifyPrHumanApproval> {
   const unknown = (reason: string, requiredCount = 1) => ({
     state: "unknown" as const,
@@ -552,16 +625,42 @@ export function classifyAdoPrHumanApproval(input: {
     (p) => p.type.id === adoRequiredReviewersPolicyType,
   )) {
     const ids = z.array(adoId).safeParse(policy.settings.requiredReviewerIds);
-    const patterns = policy.settings.filenamePatterns;
-    if (
-      !ids.success ||
-      (patterns !== undefined &&
-        (!Array.isArray(patterns) || patterns.length > 0))
-    )
+    const filters = adoPolicyPathFilters(policy.settings);
+    const matchers = filters?.map(adoPathFilterMatcher);
+    if (!ids.success || !matchers || matchers.some((m) => !m))
       return unknown(
         "ADO required-reviewer policy not evaluable",
         requiredCount,
       );
+    if (matchers.length) {
+      const paths = adoChangedPaths(input.changes);
+      if (!paths)
+        return unknown(
+          "ADO changed paths unavailable or truncated",
+          requiredCount,
+        );
+      const applies = paths.some((path) => matchers.some((m) => m!(path)));
+      if (!applies) {
+        // Not applicable only when ADO agrees; the evaluation alone never decides.
+        const evaluations = z
+          .array(adoEvaluationSchema)
+          .safeParse(input.evaluations);
+        const matches = evaluations.success
+          ? evaluations.data.filter((e) => e.configuration.id === policy.id)
+          : [];
+        if (
+          matches.length !== 1 ||
+          matches[0]!.status !== "notApplicable" ||
+          (policy.revision !== undefined &&
+            matches[0]!.configuration.revision !== policy.revision)
+        )
+          return unknown(
+            "ADO path-filtered policy applicability unconfirmed",
+            requiredCount,
+          );
+        continue;
+      }
+    }
     requiredIds.push(...ids.data.map((id) => id.toLowerCase()));
   }
   const creator = pr.data.createdBy.id.toLowerCase();
@@ -1409,7 +1508,12 @@ async function readAdoOnce(
     pr = null;
   }
   // The classifier judges exactly the PR, policies and iteration the hub read.
-  const seen: { pr?: unknown; policies?: unknown; iterations?: unknown } = {};
+  const seen: {
+    pr?: unknown;
+    policies?: unknown;
+    iterations?: unknown;
+    evaluations?: unknown;
+  } = {};
   const checks = pr
     ? await createAdoOrchestrationHub(async (url, hubSignal) => {
         const value = await transport(url, hubSignal);
@@ -1418,6 +1522,8 @@ async function readAdoOnce(
           seen.policies = value;
         else if (url.startsWith(`${prUrl}/iterations?`))
           seen.iterations = value;
+        else if (url.startsWith(`${base}/_apis/policy/evaluations?`))
+          seen.evaluations = value;
         return value;
       })(project, signal, {
         sourceBranch: pr.headRef,
@@ -1433,6 +1539,31 @@ async function readAdoOnce(
   const policies = z
     .object({ value: z.array(z.unknown()) })
     .safeParse(seen.policies);
+  const evaluations = z
+    .object({ value: z.array(z.unknown()) })
+    .safeParse(seen.evaluations);
+  // Changed paths are read only when a required-reviewer policy has path filters.
+  const pathFiltered = (policies.data?.value ?? []).some((value) => {
+    const policy = adoPolicySchema.safeParse(value);
+    return (
+      policy.success &&
+      policy.data.isEnabled &&
+      policy.data.isBlocking &&
+      policy.data.type.id === adoRequiredReviewersPolicyType &&
+      adoPolicyPathFilters(policy.data.settings)?.length !== 0
+    );
+  });
+  let changes: unknown = null;
+  if (pr && pathFiltered && typeof latestIteration?.id === "number") {
+    try {
+      changes = await transport(
+        `${prUrl}/iterations/${latestIteration.id}/changes?$compareTo=0&$top=${adoChangesPageSize}&api-version=7.1`,
+        signal,
+      );
+    } catch {
+      changes = null;
+    }
+  }
   const reviewers = z
     .object({ reviewers: z.array(z.object({ id: z.string() }).passthrough()) })
     .safeParse(seen.pr);
@@ -1450,6 +1581,8 @@ async function readAdoOnce(
         policies: policies.success ? policies.data.value : undefined,
         headRevision: pr.headRevision,
         authorization,
+        changes,
+        evaluations: evaluations.success ? evaluations.data.value : undefined,
       })
     : {
         state: "unknown" as const,
@@ -1469,6 +1602,8 @@ async function readAdoOnce(
     hubPr: seen.pr ?? null,
     policies: seen.policies ?? null,
     iterations: seen.iterations ?? null,
+    evaluations: seen.evaluations ?? null,
+    changes,
   });
   return { pr, checks, humanApproval, fingerprint, consistent };
 }
