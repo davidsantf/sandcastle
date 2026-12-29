@@ -1,10 +1,11 @@
 import { randomBytes } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import {
-  defaultDevSquadSandcastleExecutionSeam,
   runDevSquadSandcastleExecution,
+  selectDevSquadExecutionSeam,
   validateDevSquadSandcastleExecutionRequest,
 } from "./DevSquadSandcastleExecutionAdapter.js";
+import type { DevSquadSandcastleExecutionSeam } from "./DevSquadSandcastleExecutionAdapter.js";
 import {
   gateHash,
   isDesignPendingApproval,
@@ -27,6 +28,7 @@ import {
   phaseInput,
   phaseOperation,
   phaseText,
+  retainedReworkReferences,
   type PhaseHistory,
 } from "./DevSquadAdoPhaseProtocol.js";
 import type {
@@ -229,25 +231,41 @@ export async function runDevSquadAdoPhase(
     const verifyDesign = dependencies.verifyDesignAuthorization;
     const verifyTarget = dependencies.verifyCurrentTarget;
     const prepare = dependencies.prepare;
-    const execute =
-      dependencies.execution?.execute ?? defaultDevSquadSandcastleExecutionSeam;
-    const validate = dependencies.execution?.runValidationCommand;
+    const executionOptions = { ...dependencies.execution };
+    const validate = executionOptions.runValidationCommand;
     const sandcastle = dependencies.sandcastle;
+    const rework = input.feedback?.rework;
+    const references = rework && {
+      branch: rework.branch,
+      sessionId: rework.sessionId,
+      pullRequest: rework.pullRequest,
+    };
+    const executionRequest =
+      input.phase.kind === "implement"
+        ? {
+            ...input.phase.execution,
+            ...(sandcastle ? { sandcastle } : {}),
+            ...(references ? { rework: references } : {}),
+          }
+        : undefined;
+    const execute =
+      executionRequest &&
+      selectDevSquadExecutionSeam(executionRequest, executionOptions);
     if (
       typeof authorize !== "function" ||
       (input.phase.kind === "prepare" && typeof prepare !== "function")
     )
       throw new PhaseFault("invalid-input");
-    if (input.phase.kind === "implement") {
+    if (executionRequest) {
+      if (rework && !execute) throw new PhaseFault("resume-unavailable");
       if (
         !verifyDesign ||
         !verifyTarget ||
         !validate ||
         !validateDevSquadSandcastleExecutionRequest(
-          { ...input.phase.execution, ...(sandcastle ? { sandcastle } : {}) },
-          { execute, runValidationCommand: validate },
-        ).ok ||
-        (!dependencies.execution?.execute && !sandcastle)
+          executionRequest,
+          executionOptions,
+        ).ok
       )
         throw new PhaseFault("invalid-input");
     }
@@ -256,7 +274,9 @@ export async function runDevSquadAdoPhase(
         ? snapshotDevSquadSandcastleRunConfig(sandcastle)
         : undefined;
     const executionIdentity =
-      input.phase.kind === "implement" && capturedSandcastle
+      input.phase.kind === "implement" &&
+      capturedSandcastle &&
+      !(rework && executionOptions.resume)
         ? {
             mode: "sandcastle" as const,
             agent: capturedSandcastle.agent.name,
@@ -308,7 +328,8 @@ export async function runDevSquadAdoPhase(
     if (
       current.revision !== input.expected.revision ||
       current.phase !== input.expected.phase ||
-      current.status !== input.expected.status
+      current.status !== input.expected.status ||
+      (references && !phaseEqual(retainedReworkReferences(current), references))
     )
       throw new PhaseFault("state-conflict");
     assertAuthority(current);
@@ -586,119 +607,112 @@ export async function runDevSquadAdoPhase(
       const seamRequest = () => ({
         ...phaseCopy(selected.execution),
         ...(capturedSandcastle ? { sandcastle: capturedSandcastle } : {}),
+        ...(references ? { rework: phaseCopy(references) } : {}),
         signal: lifecycle.controller.signal,
       });
       let executionEntered = false;
       let commandIndex = 0;
       let adapterFault: PhaseFault | undefined;
-      const adapter = await runDevSquadSandcastleExecution(
-        {
-          ...phaseCopy(selected.execution),
-          ...(capturedSandcastle ? { sandcastle: capturedSandcastle } : {}),
-          signal: lifecycle.controller.signal,
-        },
-        {
-          execute: async (seam) => {
-            try {
-              if (executionEntered) throw new PhaseFault("attempt-consumed");
-              executionEntered = true;
-              await dispatchGuard();
-              const raw = phaseFields(
+      const dispatch: DevSquadSandcastleExecutionSeam = async (seam) => {
+        try {
+          if (executionEntered) throw new PhaseFault("attempt-consumed");
+          executionEntered = true;
+          await dispatchGuard();
+          const raw = phaseFields(
+            await lifecycle.call(() =>
+              execute!({
+                request: seamRequest(),
+                prompt: seam.prompt,
+              }),
+            ),
+            references
+              ? ["branch", "commits", "sessionId"]
+              : ["branch", "commits"],
+          );
+          const commits = raw.commits ?? [];
+          if (!Array.isArray(commits) || commits.length > 256)
+            throw new PhaseFault("dependency-failed");
+          const projected = Array.from({ length: commits.length }, (_, i) => {
+            const d = Object.getOwnPropertyDescriptor(commits, String(i));
+            if (!d || !("value" in d))
+              throw new PhaseFault("dependency-failed");
+            return phaseFields(d.value, ["sha"]);
+          });
+          const output = phaseCopy({
+            branch: raw.branch,
+            commits: projected,
+          });
+          if (
+            output.branch !== selected.execution.branch.sourceBranch ||
+            (references && raw.sessionId !== references.sessionId) ||
+            output.commits.some(
+              (commit) =>
+                typeof commit.sha !== "string" ||
+                !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit.sha),
+            )
+          )
+            throw new PhaseFault("dependency-failed");
+          return {
+            branch: selected.execution.branch.sourceBranch,
+            ...(references ? { sessionId: references.sessionId } : {}),
+            commits: output.commits.map((commit) => ({
+              sha: String(commit.sha),
+            })),
+          };
+        } catch (error) {
+          adapterFault =
+            error instanceof PhaseFault
+              ? error
+              : new PhaseFault("dependency-failed");
+          throw adapterFault;
+        }
+      };
+      const adapter = await runDevSquadSandcastleExecution(seamRequest(), {
+        ...(references ? { resume: dispatch } : { execute: dispatch }),
+        runValidationCommand: async (seam) => {
+          try {
+            if (adapterFault) throw adapterFault;
+            const original =
+              selected.execution.validationCommands[commandIndex++];
+            if (!original || !phaseEqual(seam.command, original))
+              throw new PhaseFault("dependency-failed");
+            await dispatchGuard();
+            const result = phaseCopy(
+              phaseFields(
                 await lifecycle.call(() =>
-                  execute({
+                  validate!({
+                    command: phaseCopy(original),
                     request: seamRequest(),
-                    prompt: seam.prompt,
+                    execution: phaseCopy(seam.execution),
                   }),
                 ),
-                ["branch", "commits"],
-              );
-              // Do not accept or copy logs/session metadata into core evidence.
-              const commits = raw.commits ?? [];
-              if (!Array.isArray(commits) || commits.length > 256)
-                throw new PhaseFault("dependency-failed");
-              const projected = Array.from(
-                { length: commits.length },
-                (_, i) => {
-                  const d = Object.getOwnPropertyDescriptor(commits, String(i));
-                  if (!d || !("value" in d))
-                    throw new PhaseFault("dependency-failed");
-                  return phaseFields(d.value, ["sha"]);
-                },
-              );
-              const output = phaseCopy({
-                branch: raw.branch,
-                commits: projected,
-              });
-              if (
-                output.branch !== selected.execution.branch.sourceBranch ||
-                output.commits.some(
-                  (commit) =>
-                    typeof commit.sha !== "string" ||
-                    !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit.sha),
-                )
-              )
-                throw new PhaseFault("dependency-failed");
-              return {
-                branch: selected.execution.branch.sourceBranch,
-                commits: output.commits.map((commit) => ({
-                  sha: String(commit.sha),
-                })),
-              };
-            } catch (error) {
-              adapterFault =
-                error instanceof PhaseFault
-                  ? error
-                  : new PhaseFault("dependency-failed");
-              throw adapterFault;
-            }
-          },
-          runValidationCommand: async (seam) => {
-            try {
-              if (adapterFault) throw adapterFault;
-              const original =
-                selected.execution.validationCommands[commandIndex++];
-              if (!original || !phaseEqual(seam.command, original))
-                throw new PhaseFault("dependency-failed");
-              await dispatchGuard();
-              const result = phaseCopy(
-                phaseFields(
-                  await lifecycle.call(() =>
-                    validate!({
-                      command: phaseCopy(original),
-                      request: seamRequest(),
-                      execution: phaseCopy(seam.execution),
-                    }),
-                  ),
-                  ["exitCode", "status"],
-                ),
-              );
-              if (
-                typeof result.exitCode !== "number" ||
-                !Number.isSafeInteger(result.exitCode) ||
-                result.exitCode < 0 ||
-                result.exitCode > 255 ||
-                (result.status !== undefined &&
-                  result.status !== "passed" &&
-                  result.status !== "failed") ||
-                (result.status === "passed" && result.exitCode !== 0)
-              )
-                throw new PhaseFault("dependency-failed");
-              return {
-                exitCode: result.exitCode,
-                ...(result.status === undefined
-                  ? {}
-                  : { status: result.status }),
-              };
-            } catch (error) {
-              adapterFault =
-                error instanceof PhaseFault
-                  ? error
-                  : new PhaseFault("dependency-failed");
-              throw adapterFault;
-            }
-          },
+                ["exitCode", "status"],
+              ),
+            );
+            if (
+              typeof result.exitCode !== "number" ||
+              !Number.isSafeInteger(result.exitCode) ||
+              result.exitCode < 0 ||
+              result.exitCode > 255 ||
+              (result.status !== undefined &&
+                result.status !== "passed" &&
+                result.status !== "failed") ||
+              (result.status === "passed" && result.exitCode !== 0)
+            )
+              throw new PhaseFault("dependency-failed");
+            return {
+              exitCode: result.exitCode,
+              ...(result.status === undefined ? {} : { status: result.status }),
+            };
+          } catch (error) {
+            adapterFault =
+              error instanceof PhaseFault
+                ? error
+                : new PhaseFault("dependency-failed");
+            throw adapterFault;
+          }
         },
-      );
+      });
       if (adapterFault) throw adapterFault;
       lifecycle.check();
       if (

@@ -10,16 +10,19 @@ import type {
   DevSquadAdoPhaseResult,
   DevSquadAdoPhaseTerminalReceiptVerifier,
 } from "./DevSquadAdoPhaseTypes.js";
+import type { DevSquadReworkReferences } from "./DevSquadSandcastleExecutionAdapter.js";
 import type {
   DevSquadAdoFeedbackControl,
   DevSquadAdoFeedbackRouteDecision,
   DevSquadAdoFeedbackRouteInput,
+  DevSquadAdoFeedbackSourceContext,
 } from "./DevSquadAdoFeedbackRouting.js";
 import type {
   DevSquadAdoHumanControlDependencies,
   DevSquadAdoHumanControlResult,
   DevSquadAdoHumanDecision,
 } from "./DevSquadAdoHumanControlTypes.js";
+import type { DevSquadAdoDesignTarget } from "./DevSquadAdoDesignApprovalTarget.js";
 
 export interface DevSquadAdoCommentFeedbackEvidence {
   readonly kind: "comment" | "review-feedback";
@@ -51,6 +54,13 @@ export type DevSquadAdoCommentFeedbackSelectionPhase =
   | {
       readonly kind: "phase-reentry";
       readonly phase: DevSquadAdoPhaseInput["phase"];
+    }
+  | {
+      readonly kind: "continue-rework";
+      readonly phase: Extract<
+        DevSquadAdoPhaseInput["phase"],
+        { kind: "implement" }
+      >;
     };
 
 export interface DevSquadAdoCommentFeedbackSelection {
@@ -94,6 +104,10 @@ export interface DevSquadAdoCommentFeedbackRouteAuthorizationRequest {
   readonly normalizedDigest: string;
   readonly normalizedContent: string;
   readonly selectedPhase: DevSquadAdoPhaseInput;
+  readonly reworkSource?: {
+    readonly context: DevSquadAdoFeedbackSourceContext;
+    readonly immutableEvidenceId: string;
+  };
   readonly challenge: string;
   /** Nonsecret identity only. The capability goes only to slice 16. */
   readonly ownerId: string;
@@ -114,6 +128,17 @@ export interface DevSquadAdoFeedbackControlEvidenceRequest {
   readonly action: DevSquadAdoFeedbackControl;
   readonly comment: DevSquadAdoCommentFeedbackEvidence;
   readonly source: DevSquadAdoCommentFeedbackSource;
+}
+
+export interface DevSquadAdoFeedbackReworkSourceRequest {
+  readonly workItemId: string;
+  readonly expected: DevSquadAdoCommentFeedbackSelection["expected"];
+  readonly references: DevSquadReworkReferences;
+  readonly target: DevSquadAdoDesignTarget;
+  readonly targetBranch: string;
+  readonly evidence: readonly DevSquadAdoCommentFeedbackEvidence[];
+  readonly evidenceDigest: string;
+  readonly challenge: string;
 }
 
 export interface DevSquadAdoCommentFeedbackDependencies {
@@ -149,6 +174,19 @@ export interface DevSquadAdoCommentFeedbackDependencies {
     request: DevSquadAdoFeedbackRouteInput,
     signal: AbortSignal,
   ) => Promise<DevSquadAdoFeedbackRouteDecision>;
+  /** Verify every evidence item's association with this work item and retained PR. */
+  readonly verifyReworkSource?: (
+    request: DevSquadAdoFeedbackReworkSourceRequest,
+    signal: AbortSignal,
+  ) => Promise<
+    | {
+        readonly kind: "verified";
+        readonly request: DevSquadAdoFeedbackReworkSourceRequest;
+        readonly context: DevSquadAdoFeedbackSourceContext;
+        readonly immutableEvidenceId: string;
+      }
+    | { readonly kind: "denied" }
+  >;
   readonly controls?: Pick<
     DevSquadAdoHumanControlDependencies,
     "verifyHumanDecision" | "authorizeControl" | "verifyRetainedControl"
@@ -197,6 +235,7 @@ export interface DevSquadAdoCommentFeedbackResult {
     | "source-unverified"
     | "normalization-rejected"
     | "clarification-required"
+    | "rework-context-unverified"
     | "route-denied"
     | "control-delegated"
     | "dependency-failed"
