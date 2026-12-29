@@ -269,6 +269,21 @@ comment shows it when `comment` is `true`. The tier refreshes after the next
 readiness observation, never changes the readiness `state` and is never
 agent evidence. It does not skip or weaken approval, review or validation.
 
+**Own readiness comment (#120).** The sticky readiness comment is never
+reviewer feedback. The worker records its GitHub node ID with the comment and
+passes it as `--ignored-thread` to every native watch. If a create receipt was
+lost or an older record lacks the node ID, the next handoff settles it with
+GitHub GETs only. The match is on the comment's marker, author and body digest.
+A handoff that references only that comment is not admitted. It starts no
+repair and spends no cycle, and the watch is re-observed on the next pass. In a
+mixed handoff the comment is listed in `hostOwnedThreadIds` and left out of the
+repair plan. Other comments by the same account are handled as before. If later
+writes stop because a write's evidence mismatches, the verified node ID stays
+ignored. A comment deleted on GitHub, or one whose create could not be confirmed
+(`unknown` without a recorded ID), cannot be ignored. If its identity cannot be
+settled, the handoff stays unadmitted, with a diagnostic, until a later pass
+settles it.
+
 When the base branch requires approval of the most recent push, readiness reads
 the latest push to the PR head ref from the head repository's GitHub activity.
 That push must land exactly on the head, and an authorized human other than the

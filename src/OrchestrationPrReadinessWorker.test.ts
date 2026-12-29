@@ -9,7 +9,9 @@ import {
   prReadinessKey,
   prReadinessRetainedSchema,
   produceFailBeforeFixReadinessEvidence,
+  readHostReadinessCommentIds,
   runNativePrReadinessStep,
+  settleHostReadinessCommentIds,
   writePrReadinessEvidence,
 } from "./OrchestrationPrReadinessWorker.js";
 import { prRiskKey } from "./OrchestrationPrRiskLane.js";
@@ -61,7 +63,12 @@ const fixture = () => {
     reviews: [
       { id: 10, state: "APPROVED", commit_id: head, user: human },
     ] as unknown[],
-    comments: [] as { id: number; body: string; user: { login: string } }[],
+    comments: [] as {
+      id: number;
+      node_id?: string;
+      body: string;
+      user: { login: string };
+    }[],
     failWrite: false,
     rateLimited: false,
   };
@@ -82,6 +89,7 @@ const fixture = () => {
         if (method === "POST") {
           row = {
             id: 100 + world.comments.length,
+            node_id: `IC_node${100 + world.comments.length}`,
             body: text,
             user: { login: account.account },
           };
@@ -126,6 +134,12 @@ const fixture = () => {
       if (endpoint.endsWith("/issues/7")) return { labels: [] };
       if (endpoint.includes("/reviews?")) return world.reviews;
       if (endpoint.includes("/issues/7/comments?")) return world.comments;
+      const single = /issues\/comments\/(\d+)$/.exec(endpoint);
+      if (single) {
+        const row = world.comments.find((c) => c.id === Number(single[1]));
+        if (!row) throw new Error("GitHub workflow GET failed (404)");
+        return row;
+      }
       if (endpoint.includes("/collaborators/maintainer/permission"))
         return { role_name: "maintain", user: human };
       throw new Error(`unexpected ${method} ${endpoint}`);
@@ -294,6 +308,120 @@ describe("native PR readiness step", () => {
       state: "unknown",
       localValidation: { state: "unknown" },
     });
+  });
+
+  it("records the comment's node ID durably for the host-owned ignore list (#120)", async () => {
+    const ids = (f: ReturnType<typeof fixture>) =>
+      readHostReadinessCommentIds(f.store, "ws", "p1", 7);
+    const f = fixture();
+    await f.step();
+    expect(f.retained().comment).toMatchObject({
+      state: "posted",
+      id: 100,
+      nodeId: "IC_node100",
+    });
+    expect(ids(f)).toEqual(["IC_node100"]);
+    // An in-place edit keeps the same identity, including while reserved.
+    f.world.failWrite = true;
+    f.world.head = pushed;
+    expect(await f.step()).toMatchObject({ comment: "retry" });
+    expect(f.retained().comment).toMatchObject({
+      state: "reserved",
+      operation: "update",
+      nodeId: "IC_node100",
+    });
+    expect(ids(f)).toEqual(["IC_node100"]);
+    // An edit whose response evidence mismatches stops writes, but the
+    // verified sticky stays host-owned so its edit is never admitted.
+    f.world.failWrite = false;
+    f.world.comments[0]!.user = { login: "someone-else" };
+    expect(await f.step()).toMatchObject({ comment: "unknown" });
+    expect(f.retained().comment).toMatchObject({
+      state: "unknown",
+      nodeId: "IC_node100",
+    });
+    expect(ids(f)).toEqual(["IC_node100"]);
+    // A comment deleted on GitHub is no longer host-owned.
+    const d = fixture();
+    await d.step();
+    d.world.comments = [];
+    d.world.head = pushed;
+    expect(await d.step()).toMatchObject({ comment: "unknown" });
+    expect(ids(d)).toEqual([]);
+
+    // A lost create receipt is settled by marker, then its node ID is known.
+    const g = fixture();
+    g.world.failWrite = true;
+    await g.step();
+    expect(ids(g)).toEqual([]);
+    g.world.failWrite = false;
+    expect(
+      await settleHostReadinessCommentIds({
+        store: g.store,
+        namespace: "ws",
+        proposalId: "p1",
+        repository: "org/repo",
+        pullRequest: 7,
+        api: g.api,
+        account,
+        signal: new AbortController().signal,
+      }),
+    ).toEqual(["IC_node100"]);
+    expect(g.calls.filter((c) => c.method !== "GET")).toHaveLength(1);
+
+    // A legacy record is backfilled only from its own verified comment.
+    const legacyFixture = async () => {
+      const h = fixture();
+      await h.step();
+      const legacy = h.retained();
+      const { nodeId: _dropped, ...withoutNode } = legacy.comment as {
+        nodeId?: string;
+      };
+      const key = prReadinessKey("ws", "p1", 7);
+      h.store.compareAndSwap(key, h.store.read(key).version, {
+        ...legacy,
+        comment: withoutNode,
+      });
+      expect(ids(h)).toEqual([]);
+      return h;
+    };
+    const settle = (
+      h: ReturnType<typeof fixture>,
+      api: GithubWorkflowTransport = h.api,
+    ) =>
+      settleHostReadinessCommentIds({
+        store: h.store,
+        namespace: "ws",
+        proposalId: "p1",
+        repository: "org/repo",
+        pullRequest: 7,
+        api,
+        account,
+        signal: new AbortController().signal,
+      });
+    const h = await legacyFixture();
+    // A transient read failure leaves it unsettled, so a handoff is held.
+    await expect(
+      settle(h, async () => {
+        throw new Error("network down");
+      }),
+    ).rejects.toThrow("not yet settled");
+    expect(h.retained().comment).toMatchObject({ state: "posted", id: 100 });
+    expect(await settle(h)).toEqual(["IC_node100"]);
+    expect(h.calls.filter((c) => c.method !== "GET")).toHaveLength(1);
+    // The readiness step backfills it too, never from another author.
+    const i = await legacyFixture();
+    i.world.comments[0]!.user = { login: "someone-else" };
+    expect(await i.step()).toMatchObject({ comment: "unknown" });
+    expect(await settle(i)).toEqual([]);
+    const j = await legacyFixture();
+    expect(await j.step()).toMatchObject({ comment: "current" });
+    expect(ids(j)).toEqual(["IC_node100"]);
+    // A deleted comment is final and cannot hold a handoff.
+    const k = await legacyFixture();
+    k.world.comments = [];
+    expect(await settle(k)).toEqual([]);
+    expect(k.retained().comment).toMatchObject({ state: "unknown" });
   });
 
   it("resolves an uncertain create only by exactly one marked comment, never reposting", async () => {
