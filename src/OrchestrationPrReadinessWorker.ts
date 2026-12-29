@@ -15,6 +15,8 @@ import {
   type PrReadinessRecord,
 } from "./OrchestrationPrReadiness.js";
 import {
+  classifyFailBeforeFixTask,
+  notAssessedFailBeforeFixProof,
   runFailBeforeFixProof,
   unknownFailBeforeFixProof,
   type FailBeforeFixProof,
@@ -93,6 +95,11 @@ export async function produceFailBeforeFixReadinessEvidence(options: {
   repositoryRoot: string;
   targetRevision: string | undefined;
   headRevision: string;
+  /**
+   * Labels from the human-approved proposal snapshot. Only read when the
+   * policy declares `kindLabels`; otherwise every opted-in PR is a bug fix.
+   */
+  labels?: readonly string[];
   /** Throws when the PR head is no longer `headRevision`. */
   assertHead(): Promise<unknown>;
   /**
@@ -118,8 +125,18 @@ export async function produceFailBeforeFixReadinessEvidence(options: {
     );
   const target = find(options.policy.targetChecks);
   const protectedChecks = find(options.policy.protectedChecks ?? []);
+  const task = options.policy.kindLabels
+    ? classifyFailBeforeFixTask(options.labels, options.policy.kindLabels)
+    : ({ kind: "bug-fix" } as const);
   let proof: FailBeforeFixProof;
-  if ([...target, ...protectedChecks].some((check) => !check))
+  if (task.kind === "unclassified")
+    proof = unknownFailBeforeFixProof({ headRevision, reason: task.reason });
+  else if (task.kind === "feature")
+    proof = notAssessedFailBeforeFixProof({
+      headRevision,
+      reason: `feature task (label ${task.label})`.slice(0, 500),
+    });
+  else if ([...target, ...protectedChecks].some((check) => !check))
     proof = unknownFailBeforeFixProof({
       headRevision,
       reason: "proof check is not registered for the project",
@@ -145,6 +162,7 @@ export async function produceFailBeforeFixReadinessEvidence(options: {
         repositoryRoot: options.repositoryRoot,
         targetRevision,
         headRevision,
+        kind: task.kind,
         proofTestFiles: { suffixes: options.policy.testFileSuffixes },
         targetChecks: target.map((check) => check!),
         protectedChecks: protectedChecks.map((check) => check!),

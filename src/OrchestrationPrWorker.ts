@@ -871,6 +871,7 @@ export async function runWorkspacePrWorker(
                 .object({ base: z.object({ sha: z.string() }).optional() })
                 .parse(raw).base?.sha,
               headRevision: head.sha,
+              labels: proposal.source.labels,
               signal,
               assertHead: async () => {
                 if ((await current()).head.sha !== head.sha)

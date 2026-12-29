@@ -628,4 +628,75 @@ describe("native PR readiness step", () => {
     ).rejects.toThrow();
     expect(store.read(evidenceKey(moved)).value).toBeNull();
   });
+
+  it("classifies by approved labels only when kind labels are declared", async () => {
+    const policy = {
+      testFileSuffixes: [".test.ts"],
+      targetChecks: ["unit"],
+      kindLabels: {
+        bugFix: ["bug"],
+        feature: ["enhancement"],
+        documentation: ["docs"],
+        refactor: ["refactor"],
+      },
+    };
+    const revision = (n: number) => n.toString(16).padStart(40, "0");
+    const store = memoryStore();
+    const run = vi.fn(async (options: { headRevision: string }) =>
+      proof(options.headRevision, "proved"),
+    );
+    const outcomes: unknown[] = [];
+    for (const [i, labels] of [
+      ["enhancement"],
+      [],
+      ["bug", "docs"],
+      undefined,
+    ].entries()) {
+      expect(
+        await produce(store, {
+          policy,
+          labels,
+          run,
+          headRevision: revision(i),
+        }),
+      ).toBe("recorded");
+      outcomes.push(store.read(evidenceKey(revision(i))).value);
+    }
+    expect(run).not.toHaveBeenCalled();
+    expect(outcomes).toEqual([
+      expect.objectContaining({
+        outcome: "not-assessed",
+        line: "Fail-before-fix: not-assessed (feature task (label enhancement))",
+      }),
+      expect.objectContaining({
+        outcome: "unknown",
+        line: "Fail-before-fix: unknown (task kind unclassified)",
+      }),
+      expect.objectContaining({
+        outcome: "unknown",
+        line: "Fail-before-fix: unknown (conflicting task kind labels)",
+      }),
+      expect.objectContaining({ outcome: "unknown" }),
+    ]);
+    for (const [i, [labels, kind]] of [
+      [["bug"], "bug-fix"],
+      [["docs"], "documentation"],
+      [["refactor"], "refactor"],
+    ].entries()) {
+      await produce(store, {
+        policy,
+        labels: labels as string[],
+        run,
+        headRevision: revision(10 + i),
+      });
+      expect(run.mock.calls[i]![0]).toMatchObject({ kind });
+    }
+    const legacy = "d".repeat(40);
+    await produce(store, {
+      labels: ["enhancement"],
+      run,
+      headRevision: legacy,
+    });
+    expect(run.mock.calls[3]![0]).toMatchObject({ kind: "bug-fix" });
+  });
 });

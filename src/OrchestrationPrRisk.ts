@@ -33,6 +33,10 @@ const testPath =
   /(?:^|\/)(?:tests?|specs?|__tests__)(?:\/|$)|(?:[._-](?:test|spec)\.[^/]+|(?:^|\/)test_[^/]+)$/i;
 const documentation =
   /(?:^|\/)(?:readme|changelog|license)(?:\.txt)?$|\.(?:md|mdx|rst|adoc)$/i;
+/** Shared with #90 task-kind checks so test/doc paths have one definition. */
+export const isRiskTestPath = (path: string) => testPath.test(path);
+export const isRiskDocumentationPath = (path: string) =>
+  documentation.test(path);
 const count = (value: string): RiskNumstatRow["added"] => {
   if (value === "-") return value;
   if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))
