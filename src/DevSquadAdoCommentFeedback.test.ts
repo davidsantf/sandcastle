@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runDevSquadAdoCommentFeedback } from "./DevSquadAdoCommentFeedback.js";
+import type { DevSquadAdoCommentFeedbackDependencies } from "./DevSquadAdoCommentFeedbackTypes.js";
 import { makeCommentFeedbackFixture } from "./DevSquadAdoCommentFeedbackTestSupport.js";
 
 const clean: Array<() => Promise<void>> = [];
@@ -23,6 +24,143 @@ async function routedFixture() {
 }
 
 describe("DevSquad ADO comment feedback routing", () => {
+  it.each([
+    ["pause", "work-item-137", "paused"],
+    ["cancel", "pr-42", "cancelled"],
+  ] as const)(
+    "routes verified %s comments from %s to a replay-safe control",
+    async (action, containerId, status) => {
+      const f = await routedFixture();
+      const expiresAt = new Date(f.phaseNow().getTime() + 4000).toISOString();
+      const decision = {
+        actorId: "verified-author",
+        decisionId: "immutable-comment-v1",
+        evidenceDigest: Buffer.alloc(32, 29).toString("base64url"),
+      };
+      type Controls = NonNullable<
+        DevSquadAdoCommentFeedbackDependencies["controls"]
+      >;
+      const controls: Controls = {
+        resolveDecision: vi.fn<Controls["resolveDecision"]>(
+          async (request) => ({
+            kind: "verified",
+            request,
+            decision,
+          }),
+        ),
+        verifyHumanDecision: vi.fn<
+          NonNullable<Controls["verifyHumanDecision"]>
+        >(async (request) => ({
+          kind: "verified",
+          request,
+          verifierId: "author-verifier",
+          immutableEvidenceId: "comment-v1",
+          expiresAt,
+        })),
+        authorizeControl: vi.fn<NonNullable<Controls["authorizeControl"]>>(
+          async (request) => ({
+            kind: "granted",
+            request,
+            expiresAt,
+          }),
+        ),
+        verifyRetainedControl: async (request) => ({
+          kind: "verified",
+          request,
+          verifierId: "retained-verifier",
+          immutableEvidenceId: "control-v1",
+          expiresAt,
+        }),
+      };
+      const comment = {
+        ...f.evidence[0]!,
+        provider: "azure-devops",
+        containerId,
+        body: `/devsquad ${action}`,
+      };
+      const expected = f.request.selection.expected;
+      const pending = { phase: "design", status: "pending-approval" };
+      expect(
+        await f.ledger.checkpoint({
+          workItemId: 137,
+          operationId: "host-confirmed-design-publication",
+          authority: f.request.selection.authority,
+          expected,
+          patch: pending,
+        }),
+      ).toMatchObject({ ok: true });
+      const request = {
+        ...f.request,
+        evidence: [comment],
+        selection: {
+          ...f.request.selection,
+          expected: { ...pending, revision: expected.revision + 1 },
+        },
+      };
+
+      expect(
+        await runDevSquadAdoCommentFeedback(request, {
+          ...f.dependencies,
+          controls: {
+            ...controls,
+            resolveDecision: async (input) => ({
+              kind: "verified",
+              request: {
+                ...input,
+                comment: { ...input.comment, containerId: "wrong-target" },
+              },
+              decision,
+            }),
+          },
+        }),
+      ).toMatchObject({
+        state: "blocked",
+        reason: "route-denied",
+        phase: null,
+      });
+      expect(controls.authorizeControl).not.toHaveBeenCalled();
+
+      expect(
+        await runDevSquadAdoCommentFeedback(request, {
+          ...f.dependencies,
+          controls: {
+            ...controls,
+            verifyHumanDecision: async () => ({ kind: "denied" }),
+          },
+        }),
+      ).toMatchObject({
+        state: "blocked",
+        control: { reason: "human-unverified" },
+      });
+      expect(controls.authorizeControl).not.toHaveBeenCalled();
+
+      const dependencies = { ...f.dependencies, controls };
+      expect(
+        await runDevSquadAdoCommentFeedback(request, dependencies),
+      ).toMatchObject({
+        state: "control",
+        phase: null,
+        control: { state: "recorded", snapshot: { phase: "design", status } },
+      });
+      expect(controls.resolveDecision).toHaveBeenCalledWith(
+        { workItemId: "137", source: request.source, action, comment },
+        expect.any(AbortSignal),
+      );
+      expect(
+        await runDevSquadAdoCommentFeedback(request, dependencies),
+      ).toMatchObject({
+        state: "control",
+        control: { state: "recorded", snapshot: { phase: "design", status } },
+      });
+      expect(controls.authorizeControl).toHaveBeenCalledOnce();
+      expect(f.authorizeRoute).not.toHaveBeenCalled();
+      expect(await f.ledger.readRecord(137)).toMatchObject({
+        ok: true,
+        value: { revision: request.selection.expected.revision + 1, status },
+      });
+    },
+  );
+
   it("uses the default router for PR comments and updates routed success phase", async () => {
     const f = await routedFixture();
     f.normalizeFeedback.mockImplementationOnce(

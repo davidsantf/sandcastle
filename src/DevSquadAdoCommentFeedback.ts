@@ -5,6 +5,8 @@ import {
   snapshotDevSquadSandcastleRunConfig,
 } from "./DevSquadAdoPhaseRunner.js";
 import { runDevSquadAdoPhaseStep } from "./DevSquadAdoPhaseStep.js";
+import { runDevSquadAdoHumanControl } from "./DevSquadAdoHumanControl.js";
+import { gateHash } from "./DevSquadAdoDesignApprovalHistory.js";
 import { PhaseLifecycle } from "./DevSquadAdoPhaseLifecycle.js";
 import {
   buildCommentFeedbackPhase,
@@ -20,6 +22,7 @@ import {
   phaseText,
 } from "./DevSquadAdoPhaseProtocol.js";
 import {
+  exactFeedbackControl,
   routeDevSquadAdoFeedbackPhase,
   type DevSquadAdoFeedbackRouteInput,
   type DevSquadAdoRoutePhase,
@@ -30,6 +33,7 @@ import type {
   DevSquadAdoCommentFeedbackRecoveryRequest,
   DevSquadAdoCommentFeedbackResult,
   DevSquadAdoCommentFeedbackRouteAuthorizationRequest,
+  DevSquadAdoFeedbackControlEvidenceRequest,
   RunDevSquadAdoCommentFeedbackRequest,
 } from "./DevSquadAdoCommentFeedbackTypes.js";
 import type { DevSquadAdoPhaseDependencies } from "./DevSquadAdoPhaseTypes.js";
@@ -159,8 +163,15 @@ function isRoutePhase(value: string): value is DevSquadAdoRoutePhase {
 
 function isRouteStatus(
   value: string,
-): value is "ready" | "failed" | "paused" | "blocked" | "unknown" {
-  return ["ready", "failed", "paused", "blocked", "unknown"].includes(value);
+): value is DevSquadAdoFeedbackRouteInput["ledger"]["status"] {
+  return [
+    "ready",
+    "failed",
+    "paused",
+    "blocked",
+    "unknown",
+    "pending-approval",
+  ].includes(value);
 }
 
 /**
@@ -181,6 +192,7 @@ export async function runDevSquadAdoCommentFeedback(
     const normalize = dependencies.normalizeFeedback;
     const authorize = dependencies.authorizeRoute;
     const selectRoute = dependencies.selectRoute;
+    const controls = dependencies.controls && { ...dependencies.controls };
     const phase = capturePhaseDependencies(dependencies.phase);
     const utcNow = dependencies.utcNow ?? phase.utcNow ?? Date.now;
     const monotonicNow =
@@ -261,13 +273,31 @@ export async function runDevSquadAdoCommentFeedback(
     );
     binding = prepared.binding;
 
+    const comments = input.normalization.evidence;
+    const controlComment = comments.find(
+      (entry) => exactFeedbackControl(entry.body) !== undefined,
+    );
+    if (
+      controlComment &&
+      (comments.length !== 1 || controlComment.kind !== "comment")
+    )
+      return {
+        state: "blocked",
+        reason: "clarification-required",
+        binding,
+        phase: null,
+      };
+    const rawControl =
+      controlComment && exactFeedbackControl(controlComment.body);
+    const pendingDesign =
+      input.selection.expected.status === "pending-approval";
     let selectedPhase = prepared.selectedPhase;
     if (
       isRoutePhase(input.selection.expected.phase) &&
       isRouteStatus(input.selection.expected.status)
     ) {
       const routeInput: DevSquadAdoFeedbackRouteInput = {
-        text: normalized.content,
+        text: controlComment?.body ?? normalized.content,
         context: defaultRouteContext(input),
         ledger: {
           phase: input.selection.expected.phase,
@@ -302,6 +332,67 @@ export async function runDevSquadAdoCommentFeedback(
           binding,
           phase: null,
         };
+      if (routeDecision.control !== undefined) {
+        if (
+          routeDecision.state !== "routed" ||
+          routeDecision.route !== null ||
+          !controlComment ||
+          routeDecision.control !== rawControl ||
+          !controls
+        )
+          throw new CommentFeedbackFault("route-denied");
+        const evidenceRequest: DevSquadAdoFeedbackControlEvidenceRequest = {
+          workItemId: input.workItemId,
+          action: routeDecision.control,
+          comment: controlComment,
+          source: input.source,
+        };
+        const verified = phaseCopy(
+          await lifecycle.call((signal) =>
+            controls.resolveDecision(phaseCopy(evidenceRequest), signal),
+          ),
+        );
+        if (
+          verified?.kind !== "verified" ||
+          !commentFeedbackEqual(verified.request, evidenceRequest)
+        )
+          throw new CommentFeedbackFault("route-denied");
+        const { provider, containerId, eventId } = controlComment;
+        const control = await runDevSquadAdoHumanControl(
+          {
+            workItemId: input.workItemId,
+            action: {
+              kind: evidenceRequest.action,
+              occurrence: gateHash([
+                "devsquad.feedback-control.v1",
+                input.workItemId,
+                provider,
+                containerId,
+                eventId,
+              ]),
+              expected: input.selection.expected,
+              resulting: {
+                phase: input.selection.expected.phase,
+                status:
+                  evidenceRequest.action === "pause" ? "paused" : "cancelled",
+              },
+              authority: input.selection.authority,
+              decision: verified.decision,
+            },
+            timeoutMs: Math.max(1, Math.floor(lifecycle.check())),
+            signal: lifecycle.controller.signal,
+          },
+          { ...controls, ledger: phase.ledger, utcNow, monotonicNow },
+        );
+        return {
+          state: control.state === "blocked" ? "blocked" : "control",
+          reason:
+            control.state === "blocked" ? "route-denied" : "control-delegated",
+          binding,
+          phase: null,
+          control,
+        };
+      }
       if (routeDecision.state === "routed" && routeDecision.route !== null)
         selectedPhase = phaseCopy({
           ...prepared.selectedPhase,
@@ -311,6 +402,8 @@ export async function runDevSquadAdoCommentFeedback(
           },
         });
     }
+    if (rawControl || pendingDesign || exactFeedbackControl(normalized.content))
+      throw new CommentFeedbackFault("route-denied");
 
     const routeRequest: DevSquadAdoCommentFeedbackRouteAuthorizationRequest = {
       workItemId: input.workItemId,

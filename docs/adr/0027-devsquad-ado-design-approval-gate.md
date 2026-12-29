@@ -75,7 +75,7 @@ Propose a host-invoked offline gate using only public ledger reads and phase/sta
 - Require independently current claim capability and exact host mutation authorization.
 - Acquire, renew, transfer, and release no claims.
 - Preserve the current phase/status in every gate checkpoint.
-- Define no phase runner, lifecycle vocabulary, execution authority, or PR-finalization authority.
+- A confirmed publication checkpoint sets `design` / `pending-approval` under an exact host grant. Resolving the owning gate restores the prior state only while the workflow remains pending approval. This defines no phase runner, execution authority, or PR-finalization authority.
 
 ### Durable protocol
 

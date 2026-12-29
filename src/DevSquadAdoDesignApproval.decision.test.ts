@@ -30,6 +30,8 @@ it("W052 persists explicit human approval after publication, never executes", as
     ok: true,
     value: {
       revision: 5,
+      phase: "host-review",
+      status: "waiting",
       checkpoints: [{ revision: 3 }, { revision: 4 }, { revision: 5 }],
     },
   });
@@ -52,7 +54,39 @@ it("W052 first change request occupies the same durable slot", async () => {
     durableState: "changes-requested",
     verificationStatus: "verified",
   });
+  expect(await f.ledger.readRecord(137)).toMatchObject({
+    ok: true,
+    value: { phase: "host-review", status: "waiting" },
+  });
 });
+it.each(["paused", "cancelled"])(
+  "keeps an intervening %s workflow on design resolution",
+  async (status) => {
+    const f = await fixture();
+    const d = decisionAdapters(f);
+    expect(
+      await start(f.request, { ...d, readDecisionPage: undefined } as any),
+    ).toMatchObject({
+      durableState: "publication-confirmed",
+    });
+    expect(
+      await f.ledger.checkpoint({
+        workItemId: 137,
+        operationId: `host-${status}`,
+        authority: f.request.authority!,
+        expected: { revision: 4, phase: "design", status: "pending-approval" },
+        patch: { phase: "design", status },
+      }),
+    ).toMatchObject({ ok: true });
+    expect(await reconcile(f.request, d as any)).toMatchObject({
+      durableState: "approved",
+    });
+    expect(await f.ledger.readRecord(137)).toMatchObject({
+      ok: true,
+      value: { phase: "design", status, revision: 6 },
+    });
+  },
+);
 it.each([
   "lgtm",
   "/devsquad cancel",

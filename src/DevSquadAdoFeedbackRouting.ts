@@ -9,6 +9,7 @@ export type DevSquadAdoRoutePhase =
   | "finalize";
 
 export type DevSquadAdoRouteAuthority = "phase-only";
+export type DevSquadAdoFeedbackControl = "pause" | "cancel";
 
 export type DevSquadAdoFeedbackSourceContext =
   | {
@@ -36,7 +37,13 @@ export type DevSquadAdoFeedbackSourceContext =
 
 export interface DevSquadAdoLedgerRouteState {
   readonly phase: DevSquadAdoRoutePhase;
-  readonly status: "ready" | "failed" | "paused" | "blocked" | "unknown";
+  readonly status:
+    | "ready"
+    | "failed"
+    | "paused"
+    | "blocked"
+    | "unknown"
+    | "pending-approval";
 }
 
 export interface DevSquadAdoFeedbackRouteInput {
@@ -68,6 +75,7 @@ export interface DevSquadAdoFeedbackRouteDecision {
     readonly authority: DevSquadAdoRouteAuthority;
     readonly context: DevSquadAdoFeedbackSourceContext;
   } | null;
+  readonly control?: DevSquadAdoFeedbackControl;
 }
 
 const transitionTable: Readonly<
@@ -115,6 +123,13 @@ function parseSlash(text: string): DevSquadAdoRoutePhase | null {
   const command = text.trim().toLowerCase();
   if (!command.startsWith("/devsquad")) return null;
   return slashVocabulary[command] ?? null;
+}
+
+export function exactFeedbackControl(
+  text: string,
+): DevSquadAdoFeedbackControl | undefined {
+  if (text === "/devsquad pause") return "pause";
+  if (text === "/devsquad cancel") return "cancel";
 }
 
 function parseFreeform(text: string): DevSquadAdoRoutePhase | null {
@@ -178,6 +193,12 @@ export function routeDevSquadAdoFeedbackPhase(
     return { state: "blocked", reason: "route-denied", route: null };
   if (input.routeAuthorization === "stale")
     return { state: "blocked", reason: "route-stale", route: null };
+  const control = exactFeedbackControl(input.text);
+  if (control !== undefined) {
+    if (input.ledger.status === "paused" && control === "pause")
+      return { state: "blocked", reason: "status-illegal", route: null };
+    return { state: "routed", reason: "routed", route: null, control };
+  }
   if (input.ledger.status !== "ready")
     return { state: "blocked", reason: "status-illegal", route: null };
 

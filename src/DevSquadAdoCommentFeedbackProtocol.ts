@@ -1,4 +1,5 @@
 import { gateHash } from "./DevSquadAdoDesignApprovalHistory.js";
+import { exactFeedbackControl } from "./DevSquadAdoFeedbackRouting.js";
 import {
   canonicalWorkItem,
   isB32,
@@ -283,11 +284,17 @@ export function commentFeedbackInput(
     normalizedSource.receipt.state === "completed"
       ? normalizedSource.input.success
       : normalizedSource.input.failure;
+  const normalizedEvidence = evidence(copied.evidence);
+  const control =
+    normalizedEvidence.length === 1 &&
+    normalizedEvidence[0]?.kind === "comment" &&
+    exactFeedbackControl(normalizedEvidence[0].body);
   if (
     canonicalWorkItem(normalizedSource.input.workItemId) !== workItemId ||
     normalizedSelection.occurrence === normalizedSource.input.occurrence ||
-    normalizedSelection.expected.phase !== terminalState.phase ||
-    normalizedSelection.expected.status !== terminalState.status
+    (!control &&
+      (normalizedSelection.expected.phase !== terminalState.phase ||
+        normalizedSelection.expected.status !== terminalState.status))
   )
     throw new CommentFeedbackFault("invalid-input");
   if (
@@ -295,7 +302,6 @@ export function commentFeedbackInput(
     normalizedSource.receipt.terminalRevision
   )
     throw new CommentFeedbackFault("invalid-input");
-  const normalizedEvidence = evidence(copied.evidence);
   const evidenceDigest = gateHash([
     "df17.evidence.v1",
     workItemId,

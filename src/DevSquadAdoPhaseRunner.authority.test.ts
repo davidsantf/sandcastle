@@ -92,6 +92,34 @@ describe("DevSquad ADO phase runner authority", () => {
     );
   });
 
+  it.each(["pending-approval", "paused", "cancelled"])(
+    "does not dispatch an approved implementation while workflow is %s",
+    async (status) => {
+      const f = await fixture();
+      const expected = f.request.expected;
+      const patch = { phase: "design", status };
+      expect(
+        await f.ledger.checkpoint({
+          workItemId: 137,
+          operationId: `host-${status}`,
+          authority: f.request.authority,
+          expected,
+          patch,
+        }),
+      ).toMatchObject({ ok: true });
+      expect(
+        await runDevSquadAdoPhase(
+          {
+            ...f.request,
+            expected: { ...patch, revision: expected.revision + 1 },
+          },
+          f.dependencies,
+        ),
+      ).toMatchObject({ state: "blocked", reason: "design-unverified" });
+      expect(f.execute).not.toHaveBeenCalled();
+    },
+  );
+
   it("blocks missing, mismatched, and stale current-target proof", async () => {
     for (const mode of ["missing", "mismatch", "stale"] as const) {
       const f = await fixture();

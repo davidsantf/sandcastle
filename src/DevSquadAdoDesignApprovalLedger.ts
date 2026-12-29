@@ -85,6 +85,11 @@ export function freshGateAcknowledgement(
       return null;
     // W056: compare retained fields in place; do not construct a third full record.
     if (after.checkpoints.length !== before.checkpoints.length + 1) return null;
+    if (
+      after.phase !== original.patch.phase ||
+      after.status !== original.patch.status
+    )
+      return null;
     lifecycle?.visitHistory(
       before.checkpoints.length +
         before.agent.history.length +
@@ -93,7 +98,13 @@ export function freshGateAcknowledgement(
     for (const key of Object.keys(before) as Array<
       keyof DevSquadAdoWorkflowRecord
     >) {
-      if (key === "revision" || key === "updatedAt" || key === "checkpoints")
+      if (
+        key === "revision" ||
+        key === "updatedAt" ||
+        key === "checkpoints" ||
+        key === "phase" ||
+        key === "status"
+      )
         continue;
       if (JSON.stringify(after[key]) !== JSON.stringify(before[key]))
         return null;
