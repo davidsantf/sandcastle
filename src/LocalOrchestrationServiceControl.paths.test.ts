@@ -169,7 +169,7 @@ describe.skipIf(process.platform !== "win32")(
         options: { directory: string; workspaceId: string },
       ) => {
         const descriptorLength = path.join(
-          options.directory,
+          path.resolve(options.directory),
           descriptorName(options.workspaceId),
         ).length;
         expect(descriptorLength).toBeGreaterThanOrEqual(260);
@@ -185,7 +185,7 @@ describe.skipIf(process.platform !== "win32")(
           );
           expect(error.message).toMatch(/^control-path-too-long: /);
           expect(error.message).toContain(
-            `would be ${descriptorLength} characters (control directory ${options.directory.length})`,
+            `would be ${descriptorLength} characters (control directory ${path.resolve(options.directory).length})`,
           );
           expect(error.message).toContain("260-character limit");
           expect(error.message).toContain(
@@ -246,6 +246,16 @@ describe.skipIf(process.platform !== "win32")(
         createControlDirectory(directory);
         const before = acl(directory);
         await refusedForLength(handle, { directory, workspaceId });
+        // A drive-less spelling is shorter as written but not as addressed.
+        const driveLess = directory.slice(
+          path.parse(directory).root.length - 1,
+        );
+        expect(driveLess.startsWith("\\")).toBe(true);
+        expect(path.resolve(driveLess)).toBe(directory);
+        expect(
+          path.join(driveLess, descriptorName(workspaceId)).length,
+        ).toBeLessThan(260);
+        await refusedForLength(handle, { directory: driveLess, workspaceId });
         expect(readdirSync(directory)).toEqual([]);
         expect(acl(directory)).toBe(before);
       }, 30_000);

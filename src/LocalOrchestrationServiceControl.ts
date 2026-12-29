@@ -113,9 +113,11 @@ function controlFile(directory: string, workspaceId: string): string {
     throw new Error("control-directory-must-be-absolute-and-machine-local");
   const name = `${orchestrationServiceDigest(workspaceId)}.control.json`;
   const filename = path.join(directory, name);
-  if (process.platform === "win32" && filename.length >= windowsMaxPath)
+  // Measure what Windows will address: a drive-less root gains its drive.
+  const resolved = path.join(path.resolve(directory), name);
+  if (process.platform === "win32" && resolved.length >= windowsMaxPath)
     throw new Error(
-      `control-path-too-long: the control descriptor path would be ${filename.length} characters (control directory ${directory.length}), but Windows control paths must stay under the ${windowsMaxPath}-character limit (MAX_PATH); choose a shorter control directory of at most ${windowsMaxPath - 2 - name.length} characters. Nothing was created and no ACLs were changed.`,
+      `control-path-too-long: the control descriptor path would be ${resolved.length} characters (control directory ${path.resolve(directory).length}), but Windows control paths must stay under the ${windowsMaxPath}-character limit (MAX_PATH); choose a shorter control directory of at most ${windowsMaxPath - 2 - name.length} characters. Nothing was created and no ACLs were changed.`,
     );
   createControlDirectory(directory);
   if (
