@@ -248,6 +248,27 @@ check. Any change between the two reads makes it `stale`. The worker returns
 `state: "ready"` with the readiness record; otherwise it keeps the native outcome
 and attaches the record.
 
+**Risk-evidence lane (#91).** On GitHub follow-ups with `readiness` configured,
+the workspace tick runs a separate risk-evidence lane beside the PR worker unless
+`readiness.risk` is `false`. ADO follow-ups reject `risk: true`. The lane is the
+only writer of risk records. Each run has its own 60-second budget and repeats
+every 30 seconds while the worker runs. A run reads the PR head and base with
+GET, fetches missing commits locally without writing `FETCH_HEAD` or running
+auto-gc, classifies them with `readGitPrRisk` and re-reads the PR. It records
+one write-once tier per PR, head and base. It never writes to GitHub. A moved
+head, unfetchable commit, failed run, or a Git read that is unbound to the exact
+head and base or fails (for example a timeout or local Git override) records
+nothing and only adds a tick diagnostic; the next run retries it. The worker,
+native observer, credential setup and readiness never
+await the lane. After the worker settles, no new run starts and an in-flight run
+is aborted after a 5-second grace, so the lane cannot hold the tick for a full
+run budget. Readiness reads
+the record locally and attaches it as `risk` only when it matches the exact
+observed head and PR base. It renders one `Risk tier` line, so the sticky
+comment shows it when `comment` is `true`. The tier refreshes after the next
+readiness observation, never changes the readiness `state` and is never
+agent evidence. It does not skip or weaken approval, review or validation.
+
 When the base branch requires approval of the most recent push, readiness reads
 the latest push to the PR head ref from the head repository's GitHub activity.
 That push must land exactly on the head, and an authorized human other than the
@@ -763,8 +784,9 @@ Host integrations can call `readGitPrRisk(repositoryRoot, targetRevision,
 headRevision, signal)` with exact revisions to collect an **informational risk
 tier** and reason. The result includes the verified head, pinned target and
 merge base when available, or a conservative high tier when the inventory
-cannot be verified. The stock native flow does not call the API or post risk
-comments. Integrations should collect and record risk separately from mandatory
+cannot be verified. Native GitHub readiness records this tier automatically
+(see the risk-evidence lane under exact-head readiness); integrations should
+likewise collect and record risk separately from mandatory
 readiness, validation and PR observation. Sandcastle reads Git numstat using
 the installed host's policy and merge-base attributes, not rules or attributes
 from the candidate checkout. Sensitive paths (including substring matches),

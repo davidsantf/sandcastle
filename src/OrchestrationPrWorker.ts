@@ -1100,6 +1100,18 @@ export async function runWorkspacePrWorker(
             account: authentication,
             headRevision: head.sha,
             reviewerModelBinding,
+            ...(readinessPolicy.risk !== false
+              ? (() => {
+                  const base = z
+                    .object({
+                      base: z.object({ sha: z.string() }).optional(),
+                    })
+                    .safeParse(raw);
+                  return base.success && base.data.base
+                    ? { riskTargetRevision: base.data.base.sha }
+                    : {};
+                })()
+              : {}),
             comment: readinessPolicy.comment,
             signal,
             validate: (revision) =>

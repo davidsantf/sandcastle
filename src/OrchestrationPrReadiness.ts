@@ -93,11 +93,26 @@ export const prReadinessRecordSchema = z
       evaluatedScope: z.number().int().nonnegative(),
     }),
     agentEvidence: z.array(prReadinessAgentEvidenceSchema).max(20),
+    // #91 informational risk tier; never read by any readiness decision.
+    risk: z
+      .strictObject({
+        tier: z.enum(["low", "medium", "high"]),
+        reason: line,
+        headRevision: sha,
+        targetRevision: sha,
+        mergeBase: sha.nullable(),
+      })
+      .optional(),
     // Fixed authority markers: readiness never approves, merges or closes.
     approvalSubstitute: z.literal(false),
     mergeAuthorized: z.literal(false),
   })
   .superRefine((value, context) => {
+    if (value.risk && value.risk.headRevision !== value.headRevision)
+      context.addIssue({
+        code: "custom",
+        message: "Risk evidence is not bound to the observed head",
+      });
     const contradictory =
       value.state === "ready" &&
       (value.headRevision === null ||
@@ -1029,6 +1044,11 @@ export function renderPrReadinessLines(record: PrReadinessRecord): string[] {
     ...record.agentEvidence.map(
       (item) => `${item.line} (evidence, not approval)`,
     ),
+    ...(record.risk
+      ? [
+          `Risk tier: ${record.risk.tier} (${record.risk.reason}; base \`${record.risk.targetRevision}\`; evidence only, never approval)`,
+        ]
+      : []),
     ...record.reasons.map((reason) => `Reason: ${reason}`),
   ];
   return lines.map(sanitize);

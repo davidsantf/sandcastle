@@ -12,6 +12,7 @@ import {
   runNativePrReadinessStep,
   writePrReadinessEvidence,
 } from "./OrchestrationPrReadinessWorker.js";
+import { prRiskKey } from "./OrchestrationPrRiskLane.js";
 
 const head = "a".repeat(40);
 const pushed = "c".repeat(40);
@@ -135,7 +136,7 @@ const fixture = () => {
   const step = (
     extra: Pick<
       Partial<Parameters<typeof runNativePrReadinessStep>[0]>,
-      "comment" | "headRevision" | "reviewerModelBinding"
+      "comment" | "headRevision" | "reviewerModelBinding" | "riskTargetRevision"
     > = {},
   ) =>
     runNativePrReadinessStep({
@@ -147,6 +148,9 @@ const fixture = () => {
       account,
       headRevision: extra.headRevision ?? world.head,
       reviewerModelBinding: extra.reviewerModelBinding,
+      ...(extra.riskTargetRevision
+        ? { riskTargetRevision: extra.riskTargetRevision }
+        : {}),
       validate,
       comment: extra.comment ?? true,
       signal: new AbortController().signal,
@@ -159,6 +163,44 @@ const fixture = () => {
 };
 
 describe("native PR readiness step", () => {
+  it("shows a retained exact-head risk tier as information without changing state", async () => {
+    const f = fixture();
+    const base = "b".repeat(40);
+    f.store.compareAndSwap(prRiskKey("ws", "p1", 7, head, base), 0, {
+      schemaVersion: 1,
+      pullRequest: 7,
+      tier: "high",
+      reason: "Sensitive path changed",
+      headRevision: head,
+      targetRevision: base,
+      mergeBase: base,
+      changedFileCount: 1,
+    });
+    const result = await f.step({ riskTargetRevision: base });
+    expect(result).toMatchObject({
+      readiness: {
+        state: "ready",
+        agentEvidence: [],
+        risk: { tier: "high", headRevision: head, targetRevision: base },
+      },
+      comment: "posted",
+    });
+    expect(f.world.comments[0]!.body).toContain(
+      "Risk tier: high (Sensitive path changed",
+    );
+    expect(f.world.comments[0]!.body).toContain("never approval");
+
+    // Another base, or a head the lane has not classified, shows no tier.
+    const other = fixture();
+    const unbound = await other.step({ riskTargetRevision: "e".repeat(40) });
+    expect(unbound.readiness.risk).toBeUndefined();
+    expect(unbound.readiness.state).toBe(result.readiness.state);
+    f.world.head = pushed;
+    const moved = await f.step({ riskTargetRevision: base });
+    expect(moved.readiness.risk).toBeUndefined();
+    expect(f.world.comments[0]!.body).not.toContain("Risk tier");
+  });
+
   it("reaches ready on an authorized human approval and posts one evidence comment", async () => {
     const f = fixture();
     const result = await f.step();

@@ -45,6 +45,10 @@ import {
   type NativePrObserver,
 } from "./OrchestrationPrWorker.js";
 import {
+  runWorkspacePrRiskLane,
+  type PrRiskLaneOptions,
+} from "./OrchestrationPrRiskLane.js";
+import {
   probeCopilotModelAvailability,
   unknownModelAvailability,
   type CopilotModelAvailabilityStatus,
@@ -399,6 +403,8 @@ export function createWorkspaceNativeTick(
       branch: string,
       signal: AbortSignal,
     ) => Promise<void>;
+    /** Trusted seam for the #91 risk-evidence lane; `false` disables it. */
+    prRiskLane?: false | Omit<PrRiskLaneOptions, "done" | "github">;
   } = {},
 ) {
   return async (context: WorkspaceNativeTickContext) => {
@@ -474,16 +480,37 @@ export function createWorkspaceNativeTick(
         ),
       );
       if (followup) {
-        const result = await runWorkspacePrWorker(
-          context,
-          followup.proposalId,
-          {
-            github: options.githubWorkflowTransport,
-            invoke: options.invoke,
-            observe: options.prObserver,
-            push: options.prPush,
-          },
-        );
+        const worker = runWorkspacePrWorker(context, followup.proposalId, {
+          github: options.githubWorkflowTransport,
+          invoke: options.invoke,
+          observe: options.prObserver,
+          push: options.prPush,
+        });
+        const pullRequest = followup.tasks.find(
+          (task) => task.pullRequest,
+        )?.pullRequest;
+        // Evidence-only lane beside the worker; the worker never awaits it.
+        const lane =
+          options.prRiskLane === false || !pullRequest
+            ? Promise.resolve([] as string[])
+            : runWorkspacePrRiskLane(
+                context,
+                followup.proposalId,
+                pullRequest,
+                {
+                  done: worker,
+                  github: options.githubWorkflowTransport,
+                  ...options.prRiskLane,
+                },
+              ).catch(() => [
+                `PR #${pullRequest}: risk evidence lane failed; no risk recorded`,
+              ]);
+        let result: Awaited<typeof worker>;
+        try {
+          result = await worker;
+        } finally {
+          diagnostics.push(...(await lane));
+        }
         return {
           status:
             result.state === "blocked"

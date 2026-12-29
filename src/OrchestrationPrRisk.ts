@@ -124,6 +124,9 @@ export function classifyPrRisk(
 }
 
 const riskRevisionPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+/** Reason for a failed (possibly transient) Git read, as opposed to a rule. */
+export const gitRiskUnavailableReason =
+  "Git numstat unavailable, malformed, or over local bounds";
 
 /** Read exact committed trees with the installed policy; no remote writes or gate decisions. */
 export async function readGitPrRisk(
@@ -294,10 +297,7 @@ export async function readGitPrRisk(
     };
   } catch (error) {
     signal.throwIfAborted();
-    if (error instanceof Error)
-      return unknown(
-        "Git numstat unavailable, malformed, or over local bounds",
-      );
+    if (error instanceof Error) return unknown(gitRiskUnavailableReason);
     throw error;
   }
 }
