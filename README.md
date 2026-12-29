@@ -2789,6 +2789,24 @@ receipt verification. An expired selected recovery reports `blocked` /
 | Exact selected occurrence is terminal                             | Rehydrate the trusted slice-16 terminal receipt; recovery never repeats normalization or execution.                 |
 | Comment should be resolved, PR finalized, or effect adjudicated   | Defer to slice 18. Live provider transport remains slice 19.                                                        |
 
+### Bridging the existing ADO helpers
+
+The existing ADO helpers can feed this path without gaining phase authority:
+
+- `observeAdoFeedbackForDevSquad()` runs `runAdoFeedbackLoop()` against a
+  read-only facade (CI status and review feedback only). It rejects comment and
+  work-item update options.
+- `mapAdoFeedbackLoopToDevSquadEvidence()` turns actionable review comments from
+  the last observation into `review-feedback` evidence with host-supplied
+  provider, `observedAt`, first ordinal and retained immutable evidence ids. It
+  fails closed for comments without a stable id. CI-only actions map to no
+  evidence.
+- `prepareAdoPullRequestPublication()` validates `publishAdoPullRequest()`
+  options into canonical content and a SHA-256 digest for a host-selected
+  `prepare` phase. `parseAdoPullRequestPublication()` rehydrates exact content.
+  Neither creates a pull request; calling `publishAdoPullRequest()` remains a
+  separate host decision outside the phase runner.
+
 Raw comments and normalized artifacts stay in host-owned storage. The ledger
 contains only fixed provenance commitments through the existing phase intent.
 Executable examples and threat cases are in

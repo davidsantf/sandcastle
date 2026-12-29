@@ -644,6 +644,17 @@ export {
   type DevSquadAdoFeedbackRouteDecision,
 } from "./DevSquadAdoFeedbackRouting.js";
 
+// Issue 16: read-only bridge from existing ADO helpers; never publishes or grants authority.
+export {
+  observeAdoFeedbackForDevSquad,
+  mapAdoFeedbackLoopToDevSquadEvidence,
+  prepareAdoPullRequestPublication,
+  parseAdoPullRequestPublication,
+  type ObserveAdoFeedbackForDevSquadOptions,
+  type DevSquadAdoFeedbackEvidenceProvenance,
+  type PreparedAdoPullRequestPublication,
+} from "./DevSquadAdoHelperBridge.js";
+
 // Slice 18: human decisions authorize bounded local control records, never provider actions.
 export { runDevSquadAdoHumanControl } from "./DevSquadAdoHumanControl.js";
 export type {
