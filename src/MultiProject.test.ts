@@ -8,7 +8,11 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { MultiProjectJournal } from "./MultiProjectJournal.js";
+import {
+  INTERRUPTED_INVOCATION_REASON,
+  MultiProjectJournal,
+  RECOVERED_RESERVATION_REASON,
+} from "./MultiProjectJournal.js";
 import {
   runMultiProjectOrchestrationPass,
   type MultiProjectHost,
@@ -1465,4 +1469,159 @@ describe("bounded host lifecycle", () => {
     expect(again.dispatched).toBe(0);
     expect(again.eventCount).toBe(result.eventCount);
   });
+});
+
+describe("issue 157: restart re-arm of interrupted change-request registration", () => {
+  type Mode =
+    | "crash-rearmed"
+    | "cancel-not-rearmed"
+    | "hook-false"
+    | "hook-throws"
+    | "no-hook"
+    | "other-reason"
+    | "no-source-item"
+    | "not-verify";
+  it.each([
+    "crash-rearmed",
+    "cancel-not-rearmed",
+    "hook-false",
+    "hook-throws",
+    "no-hook",
+    "other-reason",
+    "no-source-item",
+    "not-verify",
+  ] as const)(
+    "re-arms only a crash-recovered verify registration: %s",
+    async (mode: Mode) => {
+      const source = catalog();
+      const base = source.tasks[2]!;
+      const c = {
+        ...source,
+        tasks: [
+          mode === "no-source-item"
+            ? base
+            : {
+                ...base,
+                sourceItem: {
+                  provider: "github" as const,
+                  id: "1",
+                  url: "https://github.com/demo/docs/issues/1",
+                  cause: {
+                    recordKey: `native-proposal:${"c".repeat(64)}`,
+                    recordVersion: 1,
+                    recordDigest: "d".repeat(64),
+                  },
+                },
+              },
+        ],
+      };
+      const file = path.join(temp(), "rearm.sqlite");
+      let journal = open(file);
+      const controller = new AbortController();
+      let crashed: OrchestrationTaskState | undefined;
+      // Interrupt the reserved step; a crash leaves this exact running row on disk.
+      const interrupt = () => {
+        crashed = journal.states(c.id)[0]!;
+        controller.abort();
+        return new Promise<never>(() => {});
+      };
+      const execute = vi.fn<MultiProjectHost["execute"]>(async (request) =>
+        mode === "not-verify"
+          ? interrupt()
+          : host().execute(request, controller.signal),
+      );
+      let interrupted = false;
+      const registerChangeRequest = vi.fn<
+        NonNullable<MultiProjectHost["registerChangeRequest"]>
+      >(async () => {
+        if (interrupted)
+          return {
+            state: "registered",
+            pullRequest: 5,
+            revision: sha,
+            evidence: "fixture registration",
+          };
+        interrupted = true;
+        if (mode === "other-reason")
+          return { state: "unknown", evidence: "Publisher refused" };
+        return interrupt();
+      });
+      const validate = vi.fn<MultiProjectHost["validate"]>(async (request) => {
+        if (mode === "no-source-item" && !interrupted) {
+          interrupted = true;
+          return interrupt();
+        }
+        return host().validate(request, controller.signal);
+      });
+      const resumableRegistration = vi.fn<
+        NonNullable<MultiProjectHost["resumableRegistration"]>
+      >(async () => {
+        if (mode === "hook-throws") throw new Error("Readback unavailable");
+        return mode !== "hook-false";
+      });
+      const subject = host({
+        execute,
+        validate,
+        registerChangeRequest,
+        observeSourceItem: async () => ({ labels: [], evidence: "observed" }),
+        ...(mode === "no-hook" ? {} : { resumableRegistration }),
+      });
+      await runMultiProjectOrchestrationPass({
+        catalog: c,
+        journal,
+        host: subject,
+        signal: controller.signal,
+      });
+      const after = journal.states(c.id)[0]!;
+      expect(after.status).toBe("unknown");
+      if (mode === "cancel-not-rearmed")
+        expect(after.reason).toBe(INTERRUPTED_INVOCATION_REASON);
+      else if (mode !== "other-reason") {
+        expect(crashed?.status).toBe("running");
+        const lease = journal.claim(30_000);
+        journal.checkpoint(c.id, lease, after, crashed!, "crash", "crash");
+        journal.release(lease);
+      }
+      const executed = execute.mock.calls.length;
+      const registrations = registerChangeRequest.mock.calls.length;
+      for (let reopen = 0; reopen < 3; reopen++) {
+        journals.splice(journals.indexOf(journal), 1);
+        journal.close();
+        journal = open(file);
+        await runMultiProjectOrchestrationPass({
+          catalog: c,
+          journal,
+          host: subject,
+        });
+      }
+      const final = journal.states(c.id)[0]!;
+      const rearmed = journal
+        .events(c.id)
+        .filter((event) => event.kind === "change-request-rearmed");
+      if (mode === "crash-rearmed") {
+        const before = new Set(
+          execute.mock.calls.slice(0, executed).map(([r]) => r.stage),
+        );
+        // Registration re-runs no worker; only the lifecycle after it advances.
+        expect(
+          execute.mock.calls
+            .slice(executed)
+            .filter(([r]) => before.has(r.stage)),
+        ).toEqual([]);
+        expect(final).toMatchObject({ pullRequest: 5 });
+        expect(rearmed).toHaveLength(1);
+        expect(resumableRegistration).toHaveBeenCalledOnce();
+        expect(registerChangeRequest).toHaveBeenCalledTimes(registrations + 1);
+        return;
+      }
+      expect(execute).toHaveBeenCalledTimes(executed);
+      expect(final.status).toBe("unknown");
+      expect(final.pullRequest).toBeUndefined();
+      expect(rearmed).toHaveLength(0);
+      expect(registerChangeRequest).toHaveBeenCalledTimes(registrations);
+      if (["hook-false", "hook-throws"].includes(mode))
+        expect(final.reason).toBe(RECOVERED_RESERVATION_REASON);
+      else expect(resumableRegistration).not.toHaveBeenCalled();
+    },
+  );
 });

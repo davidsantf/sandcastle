@@ -140,6 +140,16 @@ export interface CoworkOrchestrationFactoryOptions {
       intent: string,
       signal: AbortSignal,
     ): Promise<CoworkChangeRequestReceipt | undefined>;
+    /**
+     * Read-only: true only when a branch-push-fenced publication can resume
+     * without overwrite, i.e. no PR exists and the remote branch is at the
+     * approved revision. PR adoption after the PR-create fence is `reconcile`'s.
+     */
+    resumable?(
+      request: OrchestrationWorkerRequest,
+      intent: string,
+      signal: AbortSignal,
+    ): Promise<boolean>;
   };
   /** Configure executed measured gates here; a missing capability fails closed for generated work. */
   readonly validateTask?: (
@@ -201,6 +211,76 @@ const registrationSchema = z.strictObject({
     .optional(),
 });
 
+const registrationBinding = (
+  runId: string,
+  request: OrchestrationWorkerRequest,
+  policy: unknown,
+) => {
+  const task = request.task;
+  return {
+    intent: coworkDigest({
+      task: taskKey(task),
+      source: task.sourceItem,
+      branch: task.branch,
+      revision: request.revision,
+      baseRevision: request.baseRevision,
+      artifacts: request.artifacts,
+      ...(policy === undefined ? {} : { policy }),
+    }),
+    key: `change-request:${coworkDigest({ runId, task: taskKey(task), source: task.sourceItem })}`,
+  };
+};
+
+// After the PR-create fence only reconcile may finish publication, never a
+// second create; before it, the publisher's read-only probe decides.
+const probeResumable = async (
+  publisher: CoworkOrchestrationFactoryOptions["changeRequests"],
+  request: OrchestrationWorkerRequest,
+  intent: string,
+  prCreate: boolean,
+  signal: AbortSignal,
+) =>
+  prCreate
+    ? !!(await publisher.reconcile!(request, intent, signal))
+    : await publisher.resumable!(request, intent, signal);
+
+/**
+ * Read-only: true only when the retained registration for this exact request
+ * crossed a named fence and the remote can still resume it. Never dispatches
+ * effects or invokes workers; a missing capability answers false.
+ */
+export function createOrchestrationChangeRequestResumability(
+  context: OrchestrationHostRunContext,
+  publisher: CoworkOrchestrationFactoryOptions["changeRequests"],
+  policy?: unknown,
+): (
+  request: OrchestrationWorkerRequest,
+  signal: AbortSignal,
+) => Promise<boolean> {
+  return async (request, signal) => {
+    if (!publisher.reconcile || !publisher.resumable) return false;
+    const { intent, key } = registrationBinding(context.runId, request, policy);
+    const record = registrationSchema.safeParse(
+      context.journal.readHostRecord(key).value,
+    );
+    if (
+      !record.success ||
+      record.data.intent !== intent ||
+      (record.data.state !== "reserved" && record.data.state !== "unknown") ||
+      !(record.data.branchPushAuthorized || record.data.prCreateAuthorized)
+    )
+      return false;
+    signal.throwIfAborted();
+    return probeResumable(
+      publisher,
+      request,
+      intent,
+      !!record.data.prCreateAuthorized,
+      signal,
+    );
+  };
+}
+
 /** Shared, lease-fenced publication protocol; creation includes branch publication. */
 export function createOrchestrationChangeRequestRegistrar(
   context: OrchestrationHostRunContext,
@@ -210,17 +290,7 @@ export function createOrchestrationChangeRequestRegistrar(
   const { journal, runId } = context;
   const lease = Object.freeze({ ...context.lease });
   return async (request, signal) => {
-    const task = request.task;
-    const intent = coworkDigest({
-      task: taskKey(task),
-      source: task.sourceItem,
-      branch: task.branch,
-      revision: request.revision,
-      baseRevision: request.baseRevision,
-      artifacts: request.artifacts,
-      ...(policy === undefined ? {} : { policy }),
-    });
-    const key = `change-request:${coworkDigest({ runId, task: taskKey(task), source: task.sourceItem })}`;
+    const { intent, key } = registrationBinding(runId, request, policy);
     const prior = journal.readHostRecord(key);
     const completion = (receipt: CoworkChangeRequestReceipt) => ({
       intent,
@@ -231,6 +301,41 @@ export function createOrchestrationChangeRequestRegistrar(
       receipt.intent === intent &&
       receipt.revision === request.revision &&
       registrationSchema.safeParse(completion(receipt)).success;
+    // Issue 157: an interrupted publication whose named fence was crossed stays
+    // pending only when the remote can still resume it without overwrite. After
+    // the PR-create fence only reconcile may finish it, never a second create.
+    // An aborted pass cannot probe, so it stays unknown.
+    const hold = async (
+      branchPush: boolean,
+      prCreate: boolean,
+      evidence: string,
+    ): ReturnType<NonNullable<MultiProjectHost["registerChangeRequest"]>> => {
+      if (
+        (branchPush || prCreate) &&
+        publisher.reconcile &&
+        publisher.resumable &&
+        !signal.aborted
+      ) {
+        let resumable = false;
+        try {
+          resumable = await probeResumable(
+            publisher,
+            request,
+            intent,
+            prCreate,
+            signal,
+          );
+        } catch {
+          resumable = false;
+        }
+        if (resumable)
+          return {
+            state: "resumable",
+            evidence: `Interrupted publication is resumable through its retained fences on a later pass. ${evidence}`,
+          };
+      }
+      return { state: "unknown", evidence };
+    };
     const dispatch = async (
       startVersion: number,
       branchPushResume: boolean,
@@ -295,10 +400,11 @@ export function createOrchestrationChangeRequestRegistrar(
           },
         );
       } catch {
-        return {
-          state: "unknown",
-          evidence: "Change request transport outcome is unresolved",
-        };
+        return hold(
+          branchPushAuthorized,
+          prCreateAuthorized,
+          "Change request transport outcome is unresolved",
+        );
       }
       if (
         outcome.state !== "completed" ||
@@ -314,13 +420,13 @@ export function createOrchestrationChangeRequestRegistrar(
           unsettled("unknown"),
           { kind: "change-request-unknown" },
         );
-        return {
-          state: "unknown",
-          evidence:
-            outcome.state !== "completed" && outcome.evidence
-              ? outcome.evidence
-              : "Change request creation lacks independent current attestation",
-        };
+        return hold(
+          branchPushAuthorized,
+          prCreateAuthorized,
+          outcome.state !== "completed" && outcome.evidence
+            ? outcome.evidence
+            : "Change request creation lacks independent current attestation",
+        );
       }
       if (
         !journal.compareAndSwapHostRecord(

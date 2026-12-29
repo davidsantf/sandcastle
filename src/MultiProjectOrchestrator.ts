@@ -23,6 +23,8 @@ import {
 } from "./MultiProjectProtocol.js";
 import {
   MultiProjectJournal,
+  INTERRUPTED_INVOCATION_REASON,
+  RECOVERED_RESERVATION_REASON,
   type OrchestrationLease,
 } from "./MultiProjectJournal.js";
 
@@ -89,7 +91,17 @@ export interface MultiProjectHost {
         evidence: string;
       }
     | { state: "blocked" | "unknown"; evidence: string }
+    /** Non-terminal: retained fences can resume publication; retry on a later pass. */
+    | { state: "resumable"; evidence: string }
   >;
+  /**
+   * Read-only: whether a crash- or abort-interrupted registration can resume
+   * through its retained fences. Never invokes workers or dispatches effects.
+   */
+  resumableRegistration?(
+    request: OrchestrationWorkerRequest,
+    signal: AbortSignal,
+  ): Promise<boolean>;
   afterTask?(
     project: OrchestrationProject,
     task: OrchestrationTask,
@@ -578,6 +590,14 @@ export async function runMultiProjectOrchestrationPass(options: {
                 request,
                 signal,
               );
+              if (registration.state === "resumable") {
+                update(
+                  state,
+                  { status: "pending", reason: registration.evidence },
+                  "change-request-resumable",
+                );
+                return;
+              }
               if (registration.state !== "registered") {
                 stop(
                   state,
@@ -1039,7 +1059,7 @@ export async function runMultiProjectOrchestrationPass(options: {
         .states(catalog.id)
         .find((s) => s.key === state.key)!;
       if (current.status === "running")
-        stop(current, "invocation interrupted; external outcome unknown", true);
+        stop(current, INTERRUPTED_INVOCATION_REASON, true);
     }
   };
 
@@ -1159,9 +1179,55 @@ export async function runMultiProjectOrchestrationPass(options: {
       );
     }
     journal.recover(catalog.id, lease);
+    // Issue 157: only an exact recover()-marked verify task without a PR whose
+    // retained registration the host proves resumable returns to pending;
+    // a missing or failing read-only hook leaves it unknown.
+    const rearmInterruptedRegistration = async (
+      original: OrchestrationTaskState,
+    ): Promise<boolean> => {
+      if (
+        !host.resumableRegistration ||
+        original.status !== "unknown" ||
+        original.stage !== "verify" ||
+        original.reason !== RECOVERED_RESERVATION_REASON ||
+        original.pullRequest
+      )
+        return false;
+      const task = catalog.tasks.find((task) => taskKey(task) === original.key);
+      if (!task?.sourceItem || task.pullRequest) return false;
+      let resumable = false;
+      try {
+        resumable =
+          (await bounded(
+            (signal) =>
+              host.resumableRegistration!(makeRequest(task, original), signal),
+            catalog.invocationTimeoutMs,
+            controller.signal,
+          )) === true;
+      } catch {
+        resumable = false;
+      }
+      if (!resumable) return false;
+      update(
+        original,
+        {
+          status: "pending",
+          reason:
+            "Interrupted publication re-armed: retained registration is resumable through its fences",
+        },
+        "change-request-rearmed",
+      );
+      return true;
+    };
     const resumeRecordedPhases = async () => {
-      if (!host.resumePhase && !host.resumeInterruptedPhase) return;
+      if (
+        !host.resumePhase &&
+        !host.resumeInterruptedPhase &&
+        !host.resumableRegistration
+      )
+        return;
       for (const original of journal.states(catalog.id)) {
+        if (await rearmInterruptedRegistration(original)) continue;
         const resume =
           original.status === "needs-input"
             ? host.resumePhase

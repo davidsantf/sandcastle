@@ -15,7 +15,11 @@ import {
   updateWorkspaceConfiguration,
 } from "./OrchestrationWorkspace.js";
 import { createWorkspaceNativeTick } from "./OrchestrationWorkspaceHost.js";
-import type { WorkspaceNativeLifecycleHost } from "./OrchestrationNativePublication.js";
+import type {
+  NativePublicationTarget,
+  WorkspaceNativeLifecycleHost,
+} from "./OrchestrationNativePublication.js";
+import type { WorkspaceConfiguration } from "./OrchestrationWorkspaceContract.js";
 import {
   createWorkspaceNativeDispatcher,
   readNativeDispatchBinding,
@@ -4190,6 +4194,251 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       expect(vi.mocked(run)).toHaveBeenCalledTimes(2);
     },
   );
+  // Issue 157: the tick path resumes interrupted publication through the same
+  // named fences and GitHub reconcile as reviewed publication (#141).
+  function fakeGithubRemote(repositoryRoot: string) {
+    const remote = {
+      head: undefined as string | undefined,
+      prs: [] as Record<string, unknown>[],
+      pushes: 0,
+      posts: 0,
+      fault: undefined as "after-push" | "after-pr" | undefined,
+      // Runs once, right after the faulted push lands, to model concurrent drift.
+      onFault: undefined as (() => void) | undefined,
+      // Fails Git preflight before any effect, so a resumed create cannot finish.
+      outage: false,
+      account: "",
+    };
+    const repo = { full_name: "fixture/api" };
+    const transport: Partial<nativePublisher.NativePublisherTransport> = {
+      githubEnvironment: async () => ({
+        ...process.env,
+        GH_TOKEN: "fixture-token",
+      }),
+      git: async ({ args }) => {
+        if (args.includes("--get-url")) {
+          if (remote.outage) throw new Error("Injected Git outage");
+          return "https://github.com/fixture/api.git";
+        }
+        if (args.includes("rev-parse"))
+          return git(repositoryRoot, "rev-parse", "--verify", args.at(-1)!);
+        if (args.includes("push")) {
+          remote.pushes++;
+          remote.head = args.at(-1)!.split(":")[0];
+          if (remote.fault === "after-push") {
+            remote.fault = undefined;
+            remote.onFault?.();
+            throw new Error("Injected interruption after branch push");
+          }
+        }
+        return "";
+      },
+      http: async ({ url, method, body }) => {
+        if (method === "POST") {
+          const created = body as Record<string, string | boolean>;
+          remote.posts++;
+          const number = 100 + remote.prs.length;
+          remote.prs.push({
+            number,
+            html_url: `https://github.com/fixture/api/pull/${number}`,
+            state: "open",
+            merged: false,
+            draft: created.draft,
+            title: created.title,
+            body: created.body,
+            user: { login: remote.account },
+            head: { ref: created.head, sha: remote.head, repo },
+            base: { ref: created.base, repo },
+          });
+          if (remote.fault === "after-pr") {
+            remote.fault = undefined;
+            throw new Error("Injected interruption after PR create");
+          }
+          return { status: 201, body: remote.prs.at(-1) };
+        }
+        if (url.includes("/git/ref/heads/"))
+          return remote.head
+            ? {
+                status: 200,
+                body: {
+                  ref: `refs/heads/${decodeURIComponent(url.split("/git/ref/heads/")[1]!)}`,
+                  object: { sha: remote.head },
+                },
+              }
+            : { status: 404, body: {} };
+        if (url.includes("/pulls?")) return { status: 200, body: remote.prs };
+        const pull = /\/pulls\/(\d+)$/.exec(url);
+        if (pull)
+          return {
+            status: 200,
+            body: remote.prs.find((pr) => pr.number === Number(pull[1])),
+          };
+        if (url.includes("/timeline?"))
+          return {
+            status: 200,
+            body: remote.prs.map((pr) => ({
+              event: "cross-referenced",
+              source: {
+                issue: {
+                  html_url: pr.html_url,
+                  pull_request: { html_url: pr.html_url },
+                },
+              },
+            })),
+          };
+        return { status: 200, body: {} };
+      },
+    };
+    return {
+      remote,
+      publisher: (
+        configuration: WorkspaceConfiguration,
+        target: NativePublicationTarget,
+      ) => {
+        const auth = target.source.authentication;
+        remote.account = auth?.kind === "github-cli" ? auth.account : "";
+        return nativePublisher.createNativeChangeRequestPublisher({
+          configuration,
+          target,
+          transport,
+        });
+      },
+    };
+  }
+  async function githubPublicationScenario() {
+    const f = await publicationFixture("github");
+    const { remote, publisher } = fakeGithubRemote(f.repositoryRoot);
+    const lifecycleHost = {
+      ...f.lifecycleHost,
+      publisher: vi.fn((target: NativePublicationTarget) =>
+        publisher(f.configuration, target),
+      ),
+    };
+    // Each pass builds a fresh tick that reopens the run journal from disk.
+    const pass = async () =>
+      (await f.pass(f.configuration, lifecycleHost)).result!.lifecycles[0]!
+        .tasks[0]!;
+    await pass();
+    const invoked = vi.mocked(run).mock.calls.length;
+    const head = git(f.repositoryRoot, "rev-parse", f.requests[0]!.task.branch);
+    const created = () =>
+      remote.prs.filter((pr) => pr.number !== 7 && pr.number !== undefined)
+        .length;
+    return { f, remote, pass, invoked, head, created };
+  }
+  it.each(["after-push", "after-pr"] as const)(
+    "recovers a GitHub publication interrupted %s to exactly one PR without a worker or second push",
+    async (fault) => {
+      const { f, remote, pass, invoked, head, created } =
+        await githubPublicationScenario();
+      remote.fault = fault;
+      await pass();
+      const recovered = await pass();
+      expect(recovered).toMatchObject({ status: "pending", pullRequest: 100 });
+      for (let i = 0; i < 2; i++)
+        expect(await pass()).toMatchObject({ pullRequest: 100 });
+      expect(remote).toMatchObject({ pushes: 1, posts: 1, head });
+      expect(created()).toBe(1);
+      expect(f.calls).toContain("remote-checks");
+      expect(vi.mocked(run).mock.calls.length).toBe(invoked);
+    },
+    120_000,
+  );
+  it("keeps a resumable publication pending across restarts until it recovers to one PR", async () => {
+    const { remote, pass, invoked, head, created } =
+      await githubPublicationScenario();
+    remote.fault = "after-push";
+    remote.onFault = () => {
+      remote.outage = true;
+    };
+    for (let i = 0; i < 2; i++) {
+      const held = await pass();
+      expect(held).toMatchObject({ status: "pending", stage: "verify" });
+      expect(held.pullRequest).toBeUndefined();
+      expect(held.reason).toContain("resumable");
+    }
+    expect(remote).toMatchObject({ pushes: 1, posts: 0, head });
+    remote.outage = false;
+    expect(await pass()).toMatchObject({ status: "pending", pullRequest: 100 });
+    expect(await pass()).toMatchObject({ pullRequest: 100 });
+    expect(remote).toMatchObject({ pushes: 1, posts: 1, head });
+    expect(created()).toBe(1);
+    expect(vi.mocked(run).mock.calls.length).toBe(invoked);
+  }, 120_000);
+  it.each(["moved-head", "unmarked-pr"] as const)(
+    "never treats an interrupted GitHub publication with a %s as resumable",
+    async (drift) => {
+      const { remote, pass, invoked, head } = await githubPublicationScenario();
+      remote.fault = "after-push";
+      remote.onFault = () => {
+        if (drift === "moved-head") remote.head = "f".repeat(40);
+        else
+          remote.prs.push({
+            number: 7,
+            html_url: "https://github.com/fixture/api/pull/7",
+            state: "open",
+            merged: false,
+            draft: true,
+            title: "Someone else's PR",
+            body: "No sandcastle marker",
+            user: { login: remote.account },
+            head: {
+              ref: "unused",
+              sha: head,
+              repo: { full_name: "fixture/api" },
+            },
+            base: { ref: "main", repo: { full_name: "fixture/api" } },
+          });
+      };
+      for (let i = 0; i < 3; i++) {
+        const held = await pass();
+        expect(held.status).toBe("unknown");
+        expect(held.reason).not.toContain("resumable");
+        expect(held.pullRequest).toBeUndefined();
+      }
+      expect(remote).toMatchObject({ pushes: 1, posts: 0 });
+      expect(remote.prs).toHaveLength(drift === "unmarked-pr" ? 1 : 0);
+      expect(vi.mocked(run).mock.calls.length).toBe(invoked);
+    },
+    120_000,
+  );
+  it("never re-creates a PR after the PR-create fence when no attested PR exists", async () => {
+    const { remote, pass, invoked } = await githubPublicationScenario();
+    remote.fault = "after-pr";
+    remote.prs.length = 0;
+    const post = remote.prs.push.bind(remote.prs);
+    remote.prs.push = () => remote.prs.length; // The POST was lost before commit.
+    for (let i = 0; i < 3; i++) {
+      const held = await pass();
+      expect(held.status).toBe("unknown");
+      expect(held.reason).not.toContain("resumable");
+    }
+    remote.prs.push = post;
+    expect(remote).toMatchObject({ pushes: 1, posts: 1 });
+    expect(remote.prs).toHaveLength(0);
+    expect(vi.mocked(run).mock.calls.length).toBe(invoked);
+  }, 120_000);
+  it("holds an interrupted ADO publication because ADO has no reconcile", async () => {
+    const f = await publicationFixture("ado");
+    await f.pass(f.configuration, f.lifecycleHost);
+    f.publisher.create.mockImplementationOnce((async (
+      _request: OrchestrationWorkerRequest,
+      _intent: string,
+      _signal: AbortSignal,
+      beforeEffect: (effect?: string) => Promise<void>,
+    ) => {
+      await beforeEffect("branch-push");
+      throw new Error("Injected interruption after branch push");
+    }) as never);
+    for (let i = 0; i < 4; i++) {
+      const held = await f.pass(f.configuration, f.lifecycleHost);
+      if (i > 0)
+        expect(held.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+          status: "unknown",
+        });
+    }
+    expect(f.publisher.create).toHaveBeenCalledTimes(1);
+  }, 120_000);
   it("revalidates and independently assesses a scoped review repair before publishing its new revision", async () => {
     const f = await publicationFixture("github", undefined, true);
     const first = await f.pass(f.configuration, f.lifecycleHost);
