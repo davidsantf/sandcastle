@@ -775,6 +775,15 @@ export class MultiProjectJournal {
       }));
   }
 
+  checkpointState(run: string, operation: string, kind: string) {
+    const row = this.db
+      .prepare("SELECT body FROM events WHERE run=? AND operation=? AND kind=?")
+      .get(run, operation, kind);
+    return row
+      ? parseOrchestrationTaskState(JSON.parse(String(row.body)))
+      : null;
+  }
+
   /** Host-only reconciliation, never called from worker output or scheduler. */
   reconcile(
     run: string,

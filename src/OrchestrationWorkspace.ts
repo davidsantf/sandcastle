@@ -340,6 +340,21 @@ export class OrchestrationWorkspaceStore implements WorkspaceStore {
       .all(after)
       .map(eventMetadata);
   }
+  readConfigurationRevision(revision: number): WorkspaceConfiguration | null {
+    const row = this.db
+      .prepare(
+        "SELECT value,digest FROM workspace_events WHERE key=? AND version=?",
+      )
+      .get(workspaceConfigurationKey, revision);
+    if (!row) return null;
+    const value: unknown = JSON.parse(String(row.value));
+    if (digest(value) !== row.digest)
+      throw new Error("Retained workspace configuration is inconsistent");
+    const configuration = parseWorkspaceConfiguration(value);
+    if (configuration.revision !== revision)
+      throw new Error("Retained workspace configuration revision mismatch");
+    return configuration;
+  }
   withGuard(guard: WorkspaceStoreGuard): WorkspaceStore {
     return this.guarded([guard]);
   }

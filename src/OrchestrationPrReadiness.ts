@@ -562,13 +562,17 @@ async function readOnce(
   const base = `/repos/${project.hub.repository}`;
   const number = project.hub.pullRequest;
   let pr: PrReadinessInput["pr"] = null;
+  let headRepository: string | undefined;
   try {
     const raw = obj(await transport(`${base}/pulls/${number}`, signal));
+    const head = obj(raw.head);
+    const repo = z.object({ full_name: z.string() }).safeParse(head.repo);
+    headRepository = repo.data?.full_name;
     pr = {
       state: z.string().parse(raw.state),
       merged: raw.merged === true,
-      headRevision: z.string().parse(obj(raw.head).sha),
-      headRef: z.string().parse(obj(raw.head).ref),
+      headRevision: z.string().parse(head.sha),
+      headRef: z.string().parse(head.ref),
       baseRef: z.string().parse(obj(raw.base).ref),
       authorId: z.number().int().positive().parse(obj(raw.user).id),
     };
@@ -579,7 +583,27 @@ async function readOnce(
     ? { sourceBranch: pr.headRef, targetBranch: pr.baseRef }
     : undefined;
   const checks = pr
-    ? await createGitHubOrchestrationHub(transport)(project, signal, binding)
+    ? await createGitHubOrchestrationHub(async (url, signal) => {
+        const expectedRepository = headRepository;
+        if (url === `${base}/pulls/${number}`) headRepository = undefined;
+        const value = await transport(url, signal);
+        if (url === `${base}/pulls/${number}`) {
+          const raw = object.safeParse(value).data;
+          const head = object.safeParse(raw?.head).data;
+          const repository = object.safeParse(head?.repo).data;
+          const target = object.safeParse(raw?.base).data;
+          if (
+            raw?.state === "open" &&
+            raw.merged === false &&
+            head?.sha === pr?.headRevision &&
+            head?.ref === pr?.headRef &&
+            repository?.full_name === expectedRepository &&
+            target?.ref === pr?.baseRef
+          )
+            headRepository = expectedRepository;
+        }
+        return value;
+      })(project, signal, binding)
     : null;
   let reviews: unknown = null;
   if (pr)
@@ -644,7 +668,7 @@ async function readOnce(
     configuredCount,
     authorization,
   });
-  return { pr, checks, humanApproval, fingerprint };
+  return { pr, headRepository, checks, humanApproval, fingerprint };
 }
 
 /**
@@ -652,12 +676,20 @@ async function readOnce(
  * reports `stale` when anything (push, closure, dismissal, check result or a
  * late review) changed between reads. Makes no merge, approval or close call.
  */
+export interface PrReadinessEvidenceBinding {
+  headRef: string;
+  baseRef: string;
+  headRepository: string;
+}
+
 export async function observeGitHubPrReadiness(options: {
   transport: OrchestrationHubTransport;
   project: OrchestrationProject;
   signal: AbortSignal;
   localValidation: unknown;
   agentEvidence?: readonly unknown[];
+  reviewerModelBinding?: false | PrReadinessEvidenceBinding;
+  onReviewerModelBinding?: () => void;
   expectations?: PrReadinessExpectations;
 }): Promise<PrReadinessRecord> {
   const { project } = options;
@@ -684,6 +716,17 @@ export async function observeGitHubPrReadiness(options: {
     });
   const first = await readOnce(options.transport, project, options.signal);
   const second = await readOnce(options.transport, project, options.signal);
+  const modelBinding = options.reviewerModelBinding;
+  const matches = ({ pr, headRepository }: typeof first) =>
+    modelBinding &&
+    pr?.state === "open" &&
+    !pr.merged &&
+    pr.headRevision === options.expectations?.headRevision &&
+    pr.headRef === modelBinding.headRef &&
+    pr.baseRef === modelBinding.baseRef &&
+    headRepository === modelBinding.headRepository;
+  const modelBound = matches(first) && matches(second);
+  if (modelBound) options.onReviewerModelBinding?.();
   return evaluatePrReadiness({
     repository: project.hub.repository,
     pullRequest: project.hub.pullRequest,
@@ -691,7 +734,14 @@ export async function observeGitHubPrReadiness(options: {
     checks: second.checks,
     humanApproval: second.humanApproval,
     localValidation: options.localValidation,
-    agentEvidence: options.agentEvidence,
+    agentEvidence:
+      modelBinding === undefined || modelBound
+        ? options.agentEvidence
+        : options.agentEvidence?.filter(
+            (item) =>
+              prReadinessAgentEvidenceSchema.safeParse(item).data?.kind !==
+              "reviewer-model-family",
+          ),
     expectations: options.expectations,
     observationDigest: second.pr ? second.fingerprint : null,
     observationChanged: first.fingerprint !== second.fingerprint,

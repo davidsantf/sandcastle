@@ -10,6 +10,7 @@ import {
   prReadinessRecordSchema,
   renderPrReadinessLines,
   type PrReadinessAgentEvidence,
+  type PrReadinessEvidenceBinding,
   type PrReadinessRecord,
 } from "./OrchestrationPrReadiness.js";
 
@@ -66,7 +67,7 @@ export function writePrReadinessEvidence(
     throw new Error("Readiness evidence write conflict");
 }
 
-/** Reads only the current head's slots; malformed items stay visible as unknown. */
+/** Reads only the current head's slots. Model telemetry is optional. */
 export function readPrReadinessEvidence(
   store: Pick<OrchestrationIntakeStore, "read">,
   namespace: string,
@@ -74,9 +75,33 @@ export function readPrReadinessEvidence(
   headRevision: string,
 ): unknown[] {
   return kinds.flatMap((kind) => {
-    const value = store.read(
-      prReadinessEvidenceKey(namespace, proposalId, headRevision, kind),
-    ).value;
+    const read = () =>
+      store.read(
+        prReadinessEvidenceKey(namespace, proposalId, headRevision, kind),
+      ).value;
+    if (kind === "reviewer-model-family") {
+      try {
+        const value = read();
+        if (value === null) return [];
+        const item = prReadinessAgentEvidenceSchema.safeParse(value);
+        if (
+          item.success &&
+          item.data.kind === kind &&
+          item.data.revision === headRevision &&
+          ["same-family", "different-family", "unknown"].includes(
+            item.data.outcome,
+          )
+        )
+          return [item.data];
+      } catch {
+        // An optional slot cannot make the readiness observation fail.
+      }
+      process.emitWarning(
+        "Optional native reviewer model readiness slot is unavailable or invalid",
+      );
+      return [];
+    }
+    const value = read();
     return value === null ? [] : [value];
   });
 }
@@ -125,6 +150,7 @@ export function renderPrReadinessComment(
   record: PrReadinessRecord,
   marker: string,
   previousHead: string | null,
+  showUnknownReviewerModel = false,
 ) {
   return [
     "## Exact-head readiness",
@@ -134,6 +160,11 @@ export function renderPrReadinessComment(
         ]
       : []),
     ...renderPrReadinessLines(record).map((line) => `- ${line}`),
+    ...(showUnknownReviewerModel
+      ? [
+          "- Reviewer/implementer model family: unknown (evidence, not approval)",
+        ]
+      : []),
     "",
     "Evidence only. Human approval is the only merge gate. No approval, merge or close was performed.",
     "",
@@ -150,6 +181,11 @@ export interface NativePrReadinessStepOptions {
   account: GithubAccountAuthentication;
   /** Host-read PR head before validation; readiness re-reads and binds it. */
   headRevision: string;
+  reviewerModelBinding?:
+    | false
+    | (PrReadinessEvidenceBinding & {
+        showUnknown?: boolean;
+      });
   /** Host-registered exact-head local validation; a throw is never success. */
   validate(headRevision: string): Promise<unknown>;
   comment: boolean;
@@ -198,6 +234,7 @@ export async function runNativePrReadinessStep(
     // Present but undecodable: the evaluator reports unknown, never passed.
     localValidation = { invalid: true };
   }
+  let modelBound = false;
   const readiness = await observeGitHubPrReadiness({
     transport: githubReadinessTransport(api, account),
     project,
@@ -210,6 +247,10 @@ export async function runNativePrReadinessStep(
       options.headRevision,
     ),
     expectations: { headRevision: options.headRevision },
+    reviewerModelBinding: options.reviewerModelBinding,
+    onReviewerModelBinding: () => {
+      modelBound = true;
+    },
   });
   const previousHead =
     retained?.headRevision && retained.headRevision !== readiness.headRevision
@@ -228,9 +269,23 @@ export async function runNativePrReadinessStep(
     persist(next, `native-pr-readiness-${readiness.state}`);
   if (!options.comment) return { readiness, comment: "disabled" };
 
+  const showUnknownReviewerModel =
+    modelBound &&
+    !!options.reviewerModelBinding &&
+    options.reviewerModelBinding.showUnknown === true &&
+    readiness.state !== "stale" &&
+    !readiness.agentEvidence.some(
+      (item) => item.kind === "reviewer-model-family",
+    );
+
   const endpoint = `repos/${repository}/issues`;
   const marker = `<!-- sandcastle-pr-readiness:${digest([options.namespace, options.proposalId, pullRequest])} -->`;
-  const body = renderPrReadinessComment(readiness, marker, previousHead);
+  const body = renderPrReadinessComment(
+    readiness,
+    marker,
+    previousHead,
+    showUnknownReviewerModel,
+  );
   if (body.length > 62000 || unsafe.test(body))
     throw new Error("Readiness comment exceeds safe publication boundaries");
   const bodyDigest = digest(body);

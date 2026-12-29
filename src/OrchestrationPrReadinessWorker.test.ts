@@ -3,6 +3,7 @@ import type { OrchestrationProject } from "./MultiProjectProtocol.js";
 import type { GithubWorkflowTransport } from "./OrchestrationGithubWorkflow.js";
 import { reviewerModelFamilyReadinessEvidence } from "./OrchestrationPrReadiness.js";
 import {
+  prReadinessEvidenceKey,
   prReadinessKey,
   prReadinessRetainedSchema,
   runNativePrReadinessStep,
@@ -50,6 +51,8 @@ const memoryStore = () => {
 const fixture = () => {
   const world = {
     head,
+    baseRef: "main",
+    finalBaseRef: undefined as string | undefined,
     state: "open",
     reviews: [
       { id: 10, state: "APPROVED", commit_id: head, user: human },
@@ -97,8 +100,17 @@ const fixture = () => {
         return {
           state: world.state,
           merged: false,
-          head: { sha: world.head, ref: "work/one" },
-          base: { ref: "main" },
+          head: {
+            sha: world.head,
+            ref: "work/one",
+            repo: { full_name: "org/repo" },
+          },
+          base: {
+            ref:
+              calls.filter((call) => call.endpoint === endpoint).length === 4
+                ? (world.finalBaseRef ?? world.baseRef)
+                : world.baseRef,
+          },
           user: author,
         };
       if (endpoint.includes("/protection"))
@@ -117,7 +129,12 @@ const fixture = () => {
   );
   const store = memoryStore();
   const validate = vi.fn(async (revision: string) => validation(revision));
-  const step = (extra: { comment?: boolean; headRevision?: string } = {}) =>
+  const step = (
+    extra: Pick<
+      Partial<Parameters<typeof runNativePrReadinessStep>[0]>,
+      "comment" | "headRevision" | "reviewerModelBinding"
+    > = {},
+  ) =>
     runNativePrReadinessStep({
       store,
       namespace: "ws",
@@ -126,6 +143,7 @@ const fixture = () => {
       api,
       account,
       headRevision: extra.headRevision ?? world.head,
+      reviewerModelBinding: extra.reviewerModelBinding,
       validate,
       comment: extra.comment ?? true,
       signal: new AbortController().signal,
@@ -330,5 +348,133 @@ describe("native PR readiness step", () => {
         }),
       ),
     ).toThrow("Different readiness evidence");
+  });
+
+  it.each([true, false])(
+    "shows unconfirmed telemetry without retaining it or changing readiness (human approval: %s)",
+    async (hasApproval) => {
+      const f = fixture();
+      if (!hasApproval) f.world.reviews = [];
+      const baseline = await f.step({ comment: false });
+      const unknown = {
+        reviewerModelBinding: {
+          headRef: "work/one",
+          baseRef: "main",
+          headRepository: "org/repo",
+          showUnknown: true,
+        },
+      };
+      const initial = await f.step(unknown);
+      // Workspace pass history stores the returned result verbatim.
+      expect(initial.readiness).toEqual(baseline.readiness);
+      expect(f.retained().record).toEqual(baseline.readiness);
+      const slot = prReadinessEvidenceKey(
+        "ws",
+        "p1",
+        head,
+        "reviewer-model-family",
+      );
+      expect(f.store.read(slot).version).toBe(0);
+      expect(f.world.comments[0]!.body).toContain(
+        "Reviewer/implementer model family: unknown (evidence, not approval)",
+      );
+      expect((await f.step(unknown)).comment).toBe("current");
+
+      const known = reviewerModelFamilyReadinessEvidence({
+        revision: head,
+        relationship: "same-family",
+        evidenceDigest: "f".repeat(64),
+      });
+      for (let i = 0; i < 2; i++)
+        writePrReadinessEvidence(f.store, "ws", "p1", known);
+      expect(f.store.read(slot).version).toBe(1);
+      const confirmed = await f.step(unknown);
+      expect(confirmed.readiness).toEqual({
+        ...baseline.readiness,
+        agentEvidence: [known],
+      });
+      expect(confirmed.comment).toBe("updated");
+
+      f.world.head = pushed;
+      const changed = await f.step({ ...unknown, headRevision: head });
+      expect(changed.readiness).toMatchObject({
+        state: "stale",
+        headRevision: pushed,
+        agentEvidence: [],
+      });
+      expect(f.world.comments).toHaveLength(1);
+      expect(f.world.comments[0]!.body).not.toContain(
+        "Reviewer/implementer model family:",
+      );
+    },
+  );
+
+  it("ignores a malformed optional model slot without changing readiness", async () => {
+    const f = fixture();
+    const slot = prReadinessEvidenceKey(
+      "ws",
+      "p1",
+      head,
+      "reviewer-model-family",
+    );
+    f.store.compareAndSwap(slot, 0, { invalid: true });
+    expect(await f.step({ comment: false })).toMatchObject({
+      readiness: { state: "ready", agentEvidence: [] },
+    });
+    expect(f.store.read(slot).value).toEqual({ invalid: true });
+  });
+
+  it("removes cached evidence after a same-SHA retarget without changing readiness", async () => {
+    const f = fixture();
+    const reviewerModelBinding = {
+      headRef: "work/one",
+      baseRef: "main",
+      headRepository: "org/repo",
+    };
+    const evidence = reviewerModelFamilyReadinessEvidence({
+      revision: head,
+      relationship: "different-family",
+      evidenceDigest: "f".repeat(64),
+    });
+    writePrReadinessEvidence(f.store, "ws", "p1", evidence);
+    expect(
+      (await f.step({ reviewerModelBinding })).readiness.agentEvidence,
+    ).toEqual([evidence]);
+    f.world.baseRef = "another-target";
+    expect(await f.step({ reviewerModelBinding })).toMatchObject({
+      readiness: { headRevision: head, state: "ready", agentEvidence: [] },
+      comment: "updated",
+    });
+    expect(f.world.comments).toHaveLength(1);
+    expect(f.world.comments[0]!.body).not.toContain(
+      "Reviewer/implementer model family:",
+    );
+  });
+
+  it("omits cached evidence when the final PR read sees a same-SHA retarget", async () => {
+    const f = fixture();
+    writePrReadinessEvidence(
+      f.store,
+      "ws",
+      "p1",
+      reviewerModelFamilyReadinessEvidence({
+        revision: head,
+        relationship: "different-family",
+        evidenceDigest: "f".repeat(64),
+      }),
+    );
+    f.world.finalBaseRef = "another-target";
+    expect(
+      await f.step({
+        reviewerModelBinding: {
+          headRef: "work/one",
+          baseRef: "main",
+          headRepository: "org/repo",
+        },
+      }),
+    ).toMatchObject({ readiness: { state: "stale", agentEvidence: [] } });
+    expect(f.world.comments[0]!.body).not.toContain(
+      "Reviewer/implementer model family:",
+    );
   });
 });

@@ -259,8 +259,14 @@ gate, and the worker makes no approval, merge, auto-merge, ready-for-review or
 close call.
 
 Producers such as fail-before-fix proof and reviewer model-family evidence
-attach through `writePrReadinessEvidence`, one item per head and kind. Evidence
-for any other head is ignored, and evidence can never satisfy the human gate.
+attach through `writePrReadinessEvidence`, one item per head and kind. The
+reviewer/implementer relationship comes from the terminal initial-loop review
+bound to the completed publication and its exact head. Missing or ambiguous
+model telemetry for that review is shown in the optional comment as `unknown`
+without retaining a readiness evidence item. Later heads without matching
+evidence omit the line.
+Model-family evidence is informational and never changes readiness or satisfies
+the human gate.
 
 `workspace pr-followup --database <db> --file <operation.json>` exposes the same
 trusted host primitives for a **stopped/released** service. Do not start a second

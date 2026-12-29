@@ -26,6 +26,10 @@ import {
   prFollowupRecordSchema,
 } from "./OrchestrationPrFollowup.js";
 import { prWorkerKey, runWorkspacePrWorker } from "./OrchestrationPrWorker.js";
+import {
+  prReadinessEvidenceKey,
+  prReadinessKey,
+} from "./OrchestrationPrReadinessWorker.js";
 import * as nativePublisher from "./OrchestrationNativePublisher.js";
 import * as nativeReview from "./OrchestrationNativeReview.js";
 import * as nativeUsage from "./OrchestrationCopilotUsage.js";
@@ -69,6 +73,32 @@ const controlledHelp =
   "--agent --model --plugin-dir --max-ai-credits --max-autopilot-continues --available-tools --allow-tool --deny-tool --disable-builtin-mcps --disable-mcp-server --no-custom-instructions --no-auto-update --no-ask-user --disallow-temp-dir --sync-session";
 let nativeHelp = controlledHelp;
 let failFixtureTargetFetch = false;
+
+function mockModelTelemetry() {
+  vi.spyOn(nativeUsage, "createCopilotUsageCollector").mockImplementation(
+    (request, _model, telemetry) => ({
+      capture: () => {},
+      finish: async () => {
+        const sessionId = randomUUID();
+        const sessionDigest = digest(request);
+        telemetry?.observe({
+          source: "copilot-session-usage",
+          sessionId,
+          sessionDigest,
+          family: request.stage === "fix" ? "gpt" : "claude",
+          models:
+            request.stage === "fix" ? ["gpt-6-luna"] : ["claude-opus-5.5"],
+        });
+        return {
+          state: "complete",
+          sessionId,
+          sessionDigest,
+          totalNanoAiu: 123,
+        };
+      },
+    }),
+  );
+}
 
 function postPrVerdict(
   request: OrchestrationWorkerRequest,
@@ -1185,6 +1215,10 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "worker-conflict",
     "worker-ready",
     "worker-readiness",
+    "worker-readiness-initial",
+    "worker-readiness-initial-no-model",
+    "worker-readiness-initial-unbound-review",
+    "worker-readiness-initial-retargeted",
     "worker-preparation",
     "worker-preparation-admitted",
     "worker-pause",
@@ -1208,15 +1242,45 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
   ] as const)(
     "admits actual published lifecycle feedback without a second cycle or ambiguous replay: %s (injected transport)",
     async (mode) => {
-      const f = await publicationFixture("github", undefined, false, true);
+      const initialReadiness = mode.startsWith("worker-readiness-initial");
+      const missingModel = mode === "worker-readiness-initial-no-model";
+      const unboundReview = mode === "worker-readiness-initial-unbound-review";
+      const retargeted = mode === "worker-readiness-initial-retargeted";
+      const readinessEnabled = initialReadiness || mode === "worker-readiness";
+      const f = await publicationFixture(
+        "github",
+        undefined,
+        initialReadiness,
+        true,
+      );
       const selected = vi
         .spyOn(nativePublisher, "createNativeChangeRequestPublisher")
         .mockReturnValue(f.publisher);
       try {
+        if (readinessEnabled && !missingModel) mockModelTelemetry();
         await f.pass(f.configuration);
         await f.pass(f.configuration);
         const published = await f.pass(f.configuration);
         const lifecycle = published.result!.lifecycles[0]!;
+        if (unboundReview) {
+          const key = nativeReview.nativeReviewKey(
+            f.configuration.id,
+            "assigned/api/1",
+          );
+          const review = nativeReview.readNativeReviewRecord(f.store, key)!;
+          expect(review.state).toBe("clean");
+          expect(
+            f.store.compareAndSwap(
+              key,
+              f.store.read(key).version,
+              { ...review, evidence: "Different retained review digest" },
+              {
+                kind: "fixture-review-drift",
+                at: new Date().toISOString(),
+              },
+            ),
+          ).toBe(true);
+        }
         const config = updateWorkspaceConfiguration(
           f.store,
           f.configuration.revision,
@@ -1236,10 +1300,11 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                     changeRequests: current.runtime.changeRequests!.map(
                       (rule) => ({
                         ...rule,
+                        ...(retargeted ? { targetBranch: "release" } : {}),
                         followup: {
                           pullRequests: [91],
                           reviewComments: "fix" as const,
-                          ...(mode === "worker-readiness"
+                          ...(readinessEnabled
                             ? { readiness: { comment: false } }
                             : {}),
                         },
@@ -1350,8 +1415,8 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                   sha: currentHead,
                   repo: { full_name: "fixture/api" },
                 },
-                base: { ref: "main", sha: target },
-                ...(mode === "worker-readiness"
+                base: { ref: retargeted ? "release" : "main", sha: target },
+                ...(readinessEnabled
                   ? { user: { id: 9, login: "fixture-author", type: "User" } }
                   : {}),
               }
@@ -1531,7 +1596,10 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
               observations++;
               return {
                 schemaVersion: 1,
-                outcome: observations === 1 ? "handed_off" : "waiting",
+                outcome:
+                  observations === 1 && !initialReadiness
+                    ? "handed_off"
+                    : "waiting",
                 feedback: { snapshotToken: null },
                 nativeText:
                   "Injected native handoff, not live inference or remote writes.",
@@ -1699,15 +1767,32 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           expect(outcome).toMatchObject({
             postPublication: { state: "waiting" },
           });
-          if (mode === "worker-readiness") {
-            // Readiness runs only after the repair push, on the exact pushed
-            // head; injected PR evidence lacks policy and human approval.
+          if (readinessEnabled) {
+            const evidenceKey = (revision: string) =>
+              prReadinessEvidenceKey(
+                config.id,
+                lifecycle.proposalId,
+                revision,
+                "reviewer-model-family",
+              );
             expect(outcome).toMatchObject({
               postPublication: {
                 readiness: {
                   headRevision: currentHead,
                   approvalSubstitute: false,
                   mergeAuthorized: false,
+                  agentEvidence:
+                    initialReadiness &&
+                    !unboundReview &&
+                    !missingModel &&
+                    !retargeted
+                      ? [
+                          expect.objectContaining({
+                            revision: head,
+                            outcome: "different-family",
+                          }),
+                        ]
+                      : [],
                 },
                 readinessComment: "disabled",
               },
@@ -1721,6 +1806,23 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                 (call) => (call as unknown[])[1] === "GET",
               ),
             ).toBe(true);
+            if (initialReadiness) {
+              if (missingModel || unboundReview || retargeted) {
+                expect(f.store.read(evidenceKey(head)).version).toBe(0);
+                expect(
+                  f.store.read(
+                    prReadinessKey(config.id, lifecycle.proposalId, 91),
+                  ).value,
+                ).toMatchObject({ record: { agentEvidence: [] } });
+              } else
+                expect(f.store.read(evidenceKey(head))).toMatchObject({
+                  version: 1,
+                  value: { outcome: "different-family" },
+                });
+              expect(pushes).toBe(0);
+              return;
+            }
+            expect(f.store.read(evidenceKey(currentHead)).value).toBeNull();
           } else
             expect(
               (outcome as { postPublication: Record<string, unknown> })
@@ -2780,6 +2882,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
   });
   it.each([
     "publish",
+    "publish-readiness",
     "publish-no-target",
     "drift",
     "review",
@@ -2806,6 +2909,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         undefined,
         true,
       );
+      if (mode === "publish-readiness") mockModelTelemetry();
       const held = await f.pass(f.configuration);
       const lifecycle = held.result!.lifecycles[0]!;
       const state = lifecycle.tasks[0]!;
@@ -2841,6 +2945,15 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                 sourceId: "assigned",
                 targetBranch: "main",
                 draft: true,
+                ...(mode === "publish-readiness"
+                  ? {
+                      followup: {
+                        pullRequests: [91],
+                        reviewComments: "fix" as const,
+                        readiness: { comment: false },
+                      },
+                    }
+                  : {}),
                 ...(mode === "no-opt-in"
                   ? {}
                   : {
@@ -2978,6 +3091,58 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       if (["drift", "review", "source", "no-opt-in", "head"].includes(mode)) {
         await expect(invoke()).rejects.toThrow();
         expect(f.publisher.create).not.toHaveBeenCalled();
+      } else if (mode === "publish-readiness") {
+        await expect(invoke()).resolves.toMatchObject({ state: "registered" });
+        const branch = f.requests[0]!.task.branch;
+        const target = git(f.repositoryRoot, "rev-parse", "main");
+        const tick = createWorkspaceNativeTick({
+          githubWorkflowTransport: async (endpoint, method) => {
+            expect(method).toBe("GET");
+            return endpoint.endsWith("/pulls/91")
+              ? {
+                  state: "open",
+                  merged: false,
+                  draft: true,
+                  mergeable: true,
+                  head: {
+                    ref: branch,
+                    sha: record.revision,
+                    repo: { full_name: "fixture/api" },
+                  },
+                  base: { ref: "main", sha: target },
+                  user: { id: 9, login: "fixture-author", type: "User" },
+                }
+              : { labels: [] };
+          },
+          prObserver: async () => ({
+            schemaVersion: 1,
+            outcome: "waiting",
+            feedback: {},
+            nativeText: "Injected observation; no live PR effects.",
+          }),
+        });
+        let result;
+        await runLocalOrchestrationPass({
+          configuration: config,
+          store: f.store,
+          tick: async (context) => {
+            result = await tick({ ...context, journalPath: f.filename });
+          },
+        });
+        expect(result).toMatchObject({
+          postPublication: {
+            readiness: {
+              headRevision: record.revision,
+              agentEvidence: [
+                expect.objectContaining({
+                  outcome: "same-family",
+                  revision: record.revision,
+                }),
+              ],
+            },
+            readinessComment: "disabled",
+          },
+        });
       } else if (mode === "publish" || mode === "publish-no-target") {
         expect(await invoke()).toMatchObject({
           state: "registered",
