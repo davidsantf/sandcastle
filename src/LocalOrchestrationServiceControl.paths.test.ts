@@ -153,76 +153,134 @@ describe.skipIf(process.platform !== "win32")(
       );
     }, 30_000);
 
-    describe.skipIf(longPathsEnabled())(
-      "long control directories (LongPathsEnabled off; enabled hosts unqualified)",
-      () => {
-        const longDirectory = () => {
-          const directory = path.join(
-            root(),
-            ...Array.from(
-              { length: 6 },
-              (_, index) => `segment-${index}-${"x".repeat(40)}`,
-            ),
-            "controls",
+    describe("long control paths fail closed with a length diagnostic", () => {
+      const descriptorName = (workspaceId: string) =>
+        `${orchestrationServiceDigest(workspaceId)}.control.json`;
+      const sized = (length: number) => {
+        const base = root();
+        const directory = path.join(base, "d".repeat(length - base.length - 1));
+        expect(directory.length).toBe(length);
+        return directory;
+      };
+      const acl = (directory: string) =>
+        execFileSync("icacls", [`\\\\?\\${directory}`], { encoding: "utf8" });
+      const refusedForLength = async (
+        handle: LocalOrchestrationServiceHandle,
+        options: { directory: string; workspaceId: string },
+      ) => {
+        const descriptorLength = path.join(
+          path.resolve(options.directory),
+          descriptorName(options.workspaceId),
+        ).length;
+        expect(descriptorLength).toBeGreaterThanOrEqual(260);
+        for (const attempt of [
+          () => startLocalOrchestrationControlChannel(handle, options),
+          () => sendLocalOrchestrationControl(options, { action: "status" }),
+        ]) {
+          const error: Error = await attempt().then(
+            () => {
+              throw new Error("expected a length refusal");
+            },
+            (reason: Error) => reason,
           );
-          expect(directory.length).toBeGreaterThan(260);
-          return directory;
-        };
+          expect(error.message).toMatch(/^control-path-too-long: /);
+          expect(error.message).toContain(
+            `would be ${descriptorLength} characters (control directory ${path.resolve(options.directory).length})`,
+          );
+          expect(error.message).toContain("260-character limit");
+          expect(error.message).toContain(
+            `choose a shorter control directory of at most ${258 - descriptorName(options.workspaceId).length} characters`,
+          );
+          expect(error.message).not.toMatch(
+            /icacls|grant|inherit|everyone|disable|weaken|relax|turn off/i,
+          );
+        }
+      };
 
-        it("refuses to create a missing long control directory", async () => {
-          const directory = longDirectory();
-          const { handle, workspaceId } = await service();
-          const options = { directory, workspaceId };
-          await expect(
-            startLocalOrchestrationControlChannel(handle, options),
-          ).rejects.toThrow("control-directory-creation-failed");
-          await expect(
-            sendLocalOrchestrationControl(options, { action: "status" }),
-          ).rejects.toThrow("control-directory-creation-failed");
-          expect(existsSync(directory)).toBe(false);
-        }, 30_000);
+      it("refuses a missing long control directory before creating any part of it", async () => {
+        const base = root();
+        const first = path.join(base, `segment-0-${"x".repeat(40)}`);
+        const directory = path.join(
+          first,
+          ...Array.from(
+            { length: 5 },
+            (_, index) => `segment-${index + 1}-${"x".repeat(40)}`,
+          ),
+          "controls",
+        );
+        expect(directory.length).toBeGreaterThan(260);
+        const { handle, workspaceId } = await service();
+        await refusedForLength(handle, { directory, workspaceId });
+        expect(existsSync(first)).toBe(false);
+        expect(readdirSync(base)).toEqual([]);
+      }, 30_000);
 
-        it("refuses an existing owner-only long control directory without writing", async () => {
-          const directory = longDirectory();
-          mkdirSync(directory, { recursive: true });
-          const user = execFileSync("whoami", { encoding: "utf8" }).trim();
-          execFileSync("icacls", [
-            `\\\\?\\${directory}`,
-            "/inheritance:r",
-            "/grant:r",
-            `${user}:(OI)(CI)F`,
-          ]);
-          const { handle, workspaceId } = await service();
-          const options = { directory, workspaceId };
-          await expect(
-            startLocalOrchestrationControlChannel(handle, options),
-          ).rejects.toThrow("control-path-privacy-unverified");
-          await expect(
-            sendLocalOrchestrationControl(options, { action: "status" }),
-          ).rejects.toThrow("control-path-privacy-unverified");
-          expect(readdirSync(directory)).toEqual([]);
-        }, 30_000);
-      },
-    );
+      it("refuses an existing owner-only long control directory without writing or changing its ACL", async () => {
+        const directory = path.join(
+          root(),
+          ...Array.from(
+            { length: 6 },
+            (_, index) => `segment-${index}-${"x".repeat(40)}`,
+          ),
+          "controls",
+        );
+        expect(directory.length).toBeGreaterThan(260);
+        mkdirSync(directory, { recursive: true });
+        const user = execFileSync("whoami", { encoding: "utf8" }).trim();
+        execFileSync("icacls", [
+          `\\\\?\\${directory}`,
+          "/inheritance:r",
+          "/grant:r",
+          `${user}:(OI)(CI)F`,
+        ]);
+        const before = acl(directory);
+        const { handle, workspaceId } = await service();
+        await refusedForLength(handle, { directory, workspaceId });
+        expect(readdirSync(directory)).toEqual([]);
+        expect(acl(directory)).toBe(before);
+      }, 30_000);
+
+      it("refuses a private directory whose descriptor would not fit instead of publishing an unusable descriptor", async () => {
+        const { handle, workspaceId } = await service();
+        const directory = sized(260 - 1 - descriptorName(workspaceId).length);
+        createControlDirectory(directory);
+        const before = acl(directory);
+        await refusedForLength(handle, { directory, workspaceId });
+        // A drive-less spelling is shorter as written but not as addressed.
+        const driveLess = directory.slice(
+          path.parse(directory).root.length - 1,
+        );
+        expect(driveLess.startsWith("\\")).toBe(true);
+        expect(path.resolve(driveLess)).toBe(directory);
+        expect(
+          path.join(driveLess, descriptorName(workspaceId)).length,
+        ).toBeLessThan(260);
+        await refusedForLength(handle, { directory: driveLess, workspaceId });
+        expect(readdirSync(directory)).toEqual([]);
+        expect(acl(directory)).toBe(before);
+      }, 30_000);
+
+      it("still serves the longest directory whose descriptor fits under 260 characters", async () => {
+        const { handle, workspaceId } = await service();
+        const directory = sized(258 - descriptorName(workspaceId).length);
+        const options = { directory, workspaceId };
+        const channel = await startLocalOrchestrationControlChannel(
+          handle,
+          options,
+        );
+        try {
+          expect(path.join(directory, descriptorName(workspaceId)).length).toBe(
+            259,
+          );
+          expect(
+            (await sendLocalOrchestrationControl(options, { action: "status" }))
+              .ownerId,
+          ).toBe(handle.status().ownerId);
+        } finally {
+          await channel.close();
+        }
+        expect(readdirSync(directory)).toEqual([]);
+      }, 30_000);
+    });
   },
 );
-
-function longPathsEnabled(): boolean {
-  if (process.platform !== "win32") return false;
-  try {
-    return /LongPathsEnabled\s+REG_DWORD\s+0x0*1\b/.test(
-      execFileSync(
-        "reg",
-        [
-          "query",
-          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
-          "/v",
-          "LongPathsEnabled",
-        ],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
-      ),
-    );
-  } catch {
-    return false;
-  }
-}

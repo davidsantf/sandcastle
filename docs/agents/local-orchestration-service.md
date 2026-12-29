@@ -195,6 +195,11 @@ allow grants. New Windows control directories and exclusive descriptor files
 are created with an explicit current-user owner and protected, user-only DACL
 using .NET creation-time security descriptors. Existing objects' ownership and
 ACLs are never repaired or changed; verification still rejects unsafe paths.
+On Windows, the descriptor path (control directory plus a 77-character name)
+must stay under the 260-character limit, which allows a control directory of at
+most 181 characters. Longer directories are refused with
+`control-path-too-long` before anything is created; choose a shorter control
+directory.
 This does not change process tokens, privileges, or accounts. Privileged administrators are outside the
 same-machine user isolation boundary. If privacy cannot be verified, select an
 already-private user-owned directory or fix permissions explicitly outside the

@@ -105,9 +105,20 @@ function isMissing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
+// Windows PowerShell 5.1 ACL helpers cannot address paths of MAX_PATH or more.
+const windowsMaxPath = 260;
+
 function controlFile(directory: string, workspaceId: string): string {
   if (!path.isAbsolute(directory) || directory.startsWith("\\\\"))
     throw new Error("control-directory-must-be-absolute-and-machine-local");
+  const name = `${orchestrationServiceDigest(workspaceId)}.control.json`;
+  const filename = path.join(directory, name);
+  // Measure what Windows will address: a drive-less root gains its drive.
+  const resolved = path.join(path.resolve(directory), name);
+  if (process.platform === "win32" && resolved.length >= windowsMaxPath)
+    throw new Error(
+      `control-path-too-long: the control descriptor path would be ${resolved.length} characters (control directory ${path.resolve(directory).length}), but Windows control paths must stay under the ${windowsMaxPath}-character limit (MAX_PATH); choose a shorter control directory of at most ${windowsMaxPath - 2 - name.length} characters. Nothing was created and no ACLs were changed.`,
+    );
   createControlDirectory(directory);
   if (
     realpathSync(directory).toLowerCase() !==
@@ -115,10 +126,7 @@ function controlFile(directory: string, workspaceId: string): string {
   )
     throw new Error("control-directory-must-be-canonical");
   assertPrivate(directory);
-  return path.join(
-    directory,
-    `${orchestrationServiceDigest(workspaceId)}.control.json`,
-  );
+  return filename;
 }
 
 const proof = (secret: string, value: string) =>
