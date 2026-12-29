@@ -87,6 +87,40 @@ it.each(["paused", "cancelled"])(
     });
   },
 );
+it("does not restore stale state after a non-gate checkpoint leaves and re-enters pending approval", async () => {
+  const f = await fixture();
+  const d = decisionAdapters(f);
+  expect(
+    await start(f.request, { ...d, readDecisionPage: undefined } as any),
+  ).toMatchObject({ durableState: "publication-confirmed" });
+  const pending = { phase: "design", status: "pending-approval" };
+  const paused = { phase: "design", status: "paused" };
+  expect(
+    await f.ledger.checkpoint({
+      workItemId: 137,
+      operationId: "host-pause",
+      authority: f.request.authority!,
+      expected: { revision: 4, ...pending },
+      patch: paused,
+    }),
+  ).toMatchObject({ ok: true });
+  expect(
+    await f.ledger.checkpoint({
+      workItemId: 137,
+      operationId: "host-design-intake",
+      authority: f.request.authority!,
+      expected: { revision: 5, ...paused },
+      patch: pending,
+    }),
+  ).toMatchObject({ ok: true });
+  expect(await reconcile(f.request, d as any)).toMatchObject({
+    durableState: "approved",
+  });
+  expect(await f.ledger.readRecord(137)).toMatchObject({
+    ok: true,
+    value: { ...pending, revision: 7 },
+  });
+});
 it.each([
   "lgtm",
   "/devsquad cancel",

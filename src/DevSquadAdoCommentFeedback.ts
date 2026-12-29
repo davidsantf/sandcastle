@@ -23,9 +23,10 @@ import {
 } from "./DevSquadAdoPhaseProtocol.js";
 import {
   exactFeedbackControl,
+  feedbackControlStatusAllowed,
+  isFeedbackRoutePhase,
   routeDevSquadAdoFeedbackPhase,
   type DevSquadAdoFeedbackRouteInput,
-  type DevSquadAdoRoutePhase,
 } from "./DevSquadAdoFeedbackRouting.js";
 import type {
   DevSquadAdoCommentFeedbackDependencies,
@@ -155,15 +156,7 @@ function defaultRouteContext(
   };
 }
 
-function isRoutePhase(value: string): value is DevSquadAdoRoutePhase {
-  return ["design", "spec", "plan", "implement", "review", "finalize"].includes(
-    value,
-  );
-}
-
-function isRouteStatus(
-  value: string,
-): value is DevSquadAdoFeedbackRouteInput["ledger"]["status"] {
+function isRouteStatus(value: string): boolean {
   return [
     "ready",
     "failed",
@@ -293,8 +286,9 @@ export async function runDevSquadAdoCommentFeedback(
       input.selection.expected.status === "pending-approval";
     let selectedPhase = prepared.selectedPhase;
     if (
-      isRoutePhase(input.selection.expected.phase) &&
-      isRouteStatus(input.selection.expected.status)
+      rawControl ||
+      (isFeedbackRoutePhase(input.selection.expected.phase) &&
+        isRouteStatus(input.selection.expected.status))
     ) {
       const routeInput: DevSquadAdoFeedbackRouteInput = {
         text: controlComment?.body ?? normalized.content,
@@ -338,6 +332,10 @@ export async function runDevSquadAdoCommentFeedback(
           routeDecision.route !== null ||
           !controlComment ||
           routeDecision.control !== rawControl ||
+          !feedbackControlStatusAllowed(
+            routeDecision.control,
+            input.selection.expected.status,
+          ) ||
           !controls
         )
           throw new CommentFeedbackFault("route-denied");

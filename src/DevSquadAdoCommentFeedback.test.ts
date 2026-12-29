@@ -25,11 +25,11 @@ async function routedFixture() {
 
 describe("DevSquad ADO comment feedback routing", () => {
   it.each([
-    ["pause", "work-item-137", "paused"],
-    ["cancel", "pr-42", "cancelled"],
+    ["pause", "work-item-137", "paused", "design", "pending-approval"],
+    ["cancel", "pr-42", "cancelled", "host-review", "waiting"],
   ] as const)(
     "routes verified %s comments from %s to a replay-safe control",
-    async (action, containerId, status) => {
+    async (action, containerId, status, phase, previousStatus) => {
       const f = await routedFixture();
       const expiresAt = new Date(f.phaseNow().getTime() + 4000).toISOString();
       const decision = {
@@ -79,14 +79,14 @@ describe("DevSquad ADO comment feedback routing", () => {
         body: `/devsquad ${action}`,
       };
       const expected = f.request.selection.expected;
-      const pending = { phase: "design", status: "pending-approval" };
+      const current = { phase, status: previousStatus };
       expect(
         await f.ledger.checkpoint({
           workItemId: 137,
-          operationId: "host-confirmed-design-publication",
+          operationId: "host-current-review-state",
           authority: f.request.selection.authority,
           expected,
-          patch: pending,
+          patch: current,
         }),
       ).toMatchObject({ ok: true });
       const request = {
@@ -94,7 +94,7 @@ describe("DevSquad ADO comment feedback routing", () => {
         evidence: [comment],
         selection: {
           ...f.request.selection,
-          expected: { ...pending, revision: expected.revision + 1 },
+          expected: { ...current, revision: expected.revision + 1 },
         },
       };
 
@@ -140,7 +140,7 @@ describe("DevSquad ADO comment feedback routing", () => {
       ).toMatchObject({
         state: "control",
         phase: null,
-        control: { state: "recorded", snapshot: { phase: "design", status } },
+        control: { state: "recorded", snapshot: { phase, status } },
       });
       expect(controls.resolveDecision).toHaveBeenCalledWith(
         { workItemId: "137", source: request.source, action, comment },
@@ -150,7 +150,7 @@ describe("DevSquad ADO comment feedback routing", () => {
         await runDevSquadAdoCommentFeedback(request, dependencies),
       ).toMatchObject({
         state: "control",
-        control: { state: "recorded", snapshot: { phase: "design", status } },
+        control: { state: "recorded", snapshot: { phase, status } },
       });
       expect(controls.authorizeControl).toHaveBeenCalledOnce();
       expect(f.authorizeRoute).not.toHaveBeenCalled();

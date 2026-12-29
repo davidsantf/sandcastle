@@ -66,8 +66,11 @@ export function reduceGateHistory(
   let pendingOwner: string | null = null;
   for (const checkpoint of record.checkpoints) {
     const id = checkpoint.operationId;
+    if (!id.startsWith("dg15")) {
+      if (!isDesignPendingApproval(checkpoint.resulting)) pendingOwner = null;
+      continue;
+    }
     const unchanged = sameState(checkpoint.previous, checkpoint.resulting);
-    if (!id.startsWith("dg15")) continue;
     const fields = id.split(".");
     const [namespace, kind, G] = fields;
     const count = kind === "p" ? 6 : 7;

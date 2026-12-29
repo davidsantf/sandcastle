@@ -36,14 +36,8 @@ export type DevSquadAdoFeedbackSourceContext =
     };
 
 export interface DevSquadAdoLedgerRouteState {
-  readonly phase: DevSquadAdoRoutePhase;
-  readonly status:
-    | "ready"
-    | "failed"
-    | "paused"
-    | "blocked"
-    | "unknown"
-    | "pending-approval";
+  readonly phase: string;
+  readonly status: string;
 }
 
 export interface DevSquadAdoFeedbackRouteInput {
@@ -89,6 +83,12 @@ const transitionTable: Readonly<
   finalize: ["review", "finalize"],
 };
 
+export function isFeedbackRoutePhase(
+  value: string,
+): value is DevSquadAdoRoutePhase {
+  return Object.prototype.hasOwnProperty.call(transitionTable, value);
+}
+
 const slashVocabulary: Readonly<Record<string, DevSquadAdoRoutePhase>> = {
   "/devsquad design": "design",
   "/devsquad spec": "spec",
@@ -130,6 +130,15 @@ export function exactFeedbackControl(
 ): DevSquadAdoFeedbackControl | undefined {
   if (text === "/devsquad pause") return "pause";
   if (text === "/devsquad cancel") return "cancel";
+}
+
+export function feedbackControlStatusAllowed(
+  control: DevSquadAdoFeedbackControl,
+  status: string,
+): boolean {
+  return (
+    status !== "cancelled" && (status !== "paused" || control === "cancel")
+  );
 }
 
 function parseFreeform(text: string): DevSquadAdoRoutePhase | null {
@@ -181,8 +190,7 @@ export function routeDevSquadAdoFeedbackPhase(
   if (
     typeof input.text !== "string" ||
     !input.text.trim() ||
-    !validContext(input.context) ||
-    !transitionTable[input.ledger.phase]
+    !validContext(input.context)
   )
     return { state: "blocked", reason: "unsupported-command", route: null };
   if (input.replay === "replay")
@@ -195,10 +203,12 @@ export function routeDevSquadAdoFeedbackPhase(
     return { state: "blocked", reason: "route-stale", route: null };
   const control = exactFeedbackControl(input.text);
   if (control !== undefined) {
-    if (input.ledger.status === "paused" && control === "pause")
+    if (!feedbackControlStatusAllowed(control, input.ledger.status))
       return { state: "blocked", reason: "status-illegal", route: null };
     return { state: "routed", reason: "routed", route: null, control };
   }
+  if (!isFeedbackRoutePhase(input.ledger.phase))
+    return { state: "blocked", reason: "unsupported-command", route: null };
   if (input.ledger.status !== "ready")
     return { state: "blocked", reason: "status-illegal", route: null };
 
