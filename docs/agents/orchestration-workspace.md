@@ -251,7 +251,8 @@ and attaches the record.
 When the base branch requires approval of the most recent push, readiness reads
 the latest push to the PR head ref from the head repository's GitHub activity.
 That push must land exactly on the head, and an authorized human other than the
-pusher must approve the head; the pusher's own approval never counts. Missing,
+pusher must approve the head after that push; the pusher's own approval and an
+earlier approval of the same commit never count. Missing,
 inaccessible or mismatched push activity keeps readiness `unknown`. Repository
 policies readiness does not evaluate, such as code-owner reviews, conversation
 resolution, linear history or unrecognized ruleset types, keep it `unknown` and

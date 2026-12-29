@@ -119,6 +119,7 @@ const reviewSchema = z.object({
   id: z.number().int().positive(),
   state: z.string(),
   commit_id: z.string().nullable().optional(),
+  submitted_at: z.string().nullable().optional(),
   user: z
     .object({
       login: z.string().min(1),
@@ -229,6 +230,7 @@ export type PrLastPushApproval = {
 
 const pushActivitySchema = z.object({
   after: z.string(),
+  timestamp: z.string(),
   activity_type: z.string(),
   actor: z
     .object({ id: z.number().int().positive(), type: z.string() })
@@ -246,7 +248,11 @@ const reviewablePushes = new Set(["push", "force_push", "branch_creation"]);
 export function classifyPrLastPushApproval(input: {
   activity: unknown;
   headRevision: string;
-  approvals: readonly { id: number; commitId: string }[];
+  approvals: readonly {
+    id: number;
+    commitId: string;
+    submittedAt?: string | null;
+  }[];
 }): PrLastPushApproval {
   const parsed = z.array(pushActivitySchema).safeParse(input.activity);
   const latest = parsed.success ? parsed.data[0] : undefined;
@@ -261,10 +267,26 @@ export function classifyPrLastPushApproval(input: {
       reason: "latest push to the head is unobservable or not at the head",
     };
   const pusher = latest.actor.id;
-  return input.approvals.some(
+  const pushedAt = Date.parse(latest.timestamp);
+  const candidates = input.approvals.filter(
     (approval) =>
       approval.id !== pusher && approval.commitId === input.headRevision,
+  );
+  // An approval of the same SHA from before the push (A->B->A) does not count.
+  const after = (approval: (typeof candidates)[number]) =>
+    Date.parse(approval.submittedAt ?? "") > pushedAt;
+  if (
+    Number.isNaN(pushedAt) ||
+    (!candidates.some(after) &&
+      candidates.some((approval) =>
+        Number.isNaN(Date.parse(approval.submittedAt ?? "")),
+      ))
   )
+    return {
+      state: "unknown",
+      reason: "latest push or approval time is unobservable",
+    };
+  return candidates.some(after)
     ? { state: "satisfied" }
     : {
         state: "pending",
@@ -761,7 +783,12 @@ async function readOnce(
     ? classifyPrLastPushApproval({
         activity: pushActivity,
         headRevision: pr.headRevision,
-        approvals: humanApproval.approvals,
+        approvals: humanApproval.approvals.map((approval) => ({
+          ...approval,
+          submittedAt: latestDecisiveReviews(
+            z.array(reviewSchema).parse(reviews),
+          ).find((review) => review.user?.id === approval.id)?.submitted_at,
+        })),
       })
     : undefined;
   const fingerprint = digest({

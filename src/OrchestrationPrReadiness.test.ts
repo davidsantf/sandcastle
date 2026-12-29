@@ -35,10 +35,16 @@ const validation = (revision = head) => ({
   evaluatedScope: 3,
   checks: [{ name: "unit", state: "passed", evaluatedScope: 3 }],
 });
-const approve = (user = human, commit = head, id = 10) => ({
+const approve = (
+  user = human,
+  commit = head,
+  id = 10,
+  submitted_at = "2026-01-02T00:00:00Z",
+) => ({
   id,
   state: "APPROVED",
   commit_id: commit,
+  submitted_at,
   user,
 });
 
@@ -409,9 +415,11 @@ describe("exact-head PR readiness", () => {
 });
 
 describe("latest-push approval and named unknown policies", () => {
-  const push = (actor: { id: number; type: string } | null, after = head) => [
-    { id: 1, after, activity_type: "push", actor },
-  ];
+  const push = (
+    actor: { id: number; type: string } | null,
+    after = head,
+    timestamp = "2026-01-01T00:00:00Z",
+  ) => [{ id: 1, after, timestamp, activity_type: "push", actor }];
   const lastPushWorld = (overrides: Partial<World> = {}) =>
     world({
       headRepo: "fork/repo",
@@ -462,6 +470,32 @@ describe("latest-push approval and named unknown policies", () => {
     expect(record.reasons).toContain(
       "latest push to the head is unobservable or not at the head",
     );
+  });
+
+  it("never counts an approval of the same SHA from before the latest push", async () => {
+    // A approved, pushed B, then force-pushed back to A after the approval.
+    const record = await observe(
+      github(
+        lastPushWorld({
+          pushActivity: [
+            {
+              ...push(bot, head, "2026-01-03T00:00:00Z")[0],
+              activity_type: "force_push",
+            },
+          ],
+        }),
+      ),
+    );
+    expect(record.state).toBe("pending");
+    const untimed = await observe(
+      github(
+        lastPushWorld({
+          reviews: [{ ...approve(), submitted_at: null }],
+          pushActivity: push(bot),
+        }),
+      ),
+    );
+    expect(untimed.state).toBe("unknown");
   });
 
   it("is unknown without a bound head repository", async () => {
@@ -517,7 +551,9 @@ describe("latest-push approval and named unknown policies", () => {
   });
 
   it("classifies the latest push purely", () => {
-    const approvals = [{ id: 2, commitId: head }];
+    const approvals = [
+      { id: 2, commitId: head, submittedAt: "2026-01-02T00:00:00Z" },
+    ];
     expect(
       classifyPrLastPushApproval({
         activity: push({ id: 3, type: "User" }),
@@ -529,7 +565,7 @@ describe("latest-push approval and named unknown policies", () => {
       classifyPrLastPushApproval({
         activity: push({ id: 3, type: "User" }),
         headRevision: head,
-        approvals: [{ id: 2, commitId: stale }],
+        approvals: [{ ...approvals[0]!, commitId: stale }],
       }).state,
     ).toBe("pending");
     expect(
