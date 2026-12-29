@@ -1218,6 +1218,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "worker-readiness-initial",
     "worker-readiness-initial-no-model",
     "worker-readiness-initial-unbound-review",
+    "worker-readiness-initial-retargeted",
     "worker-preparation",
     "worker-preparation-admitted",
     "worker-pause",
@@ -1244,6 +1245,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       const initialReadiness = mode.startsWith("worker-readiness-initial");
       const missingModel = mode === "worker-readiness-initial-no-model";
       const unboundReview = mode === "worker-readiness-initial-unbound-review";
+      const retargeted = mode === "worker-readiness-initial-retargeted";
       const readinessEnabled = initialReadiness || mode === "worker-readiness";
       const f = await publicationFixture(
         "github",
@@ -1298,6 +1300,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                     changeRequests: current.runtime.changeRequests!.map(
                       (rule) => ({
                         ...rule,
+                        ...(retargeted ? { targetBranch: "release" } : {}),
                         followup: {
                           pullRequests: [91],
                           reviewComments: "fix" as const,
@@ -1412,7 +1415,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                   sha: currentHead,
                   repo: { full_name: "fixture/api" },
                 },
-                base: { ref: "main", sha: target },
+                base: { ref: retargeted ? "release" : "main", sha: target },
                 ...(readinessEnabled
                   ? { user: { id: 9, login: "fixture-author", type: "User" } }
                   : {}),
@@ -1779,7 +1782,10 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                   approvalSubstitute: false,
                   mergeAuthorized: false,
                   agentEvidence:
-                    initialReadiness && !unboundReview && !missingModel
+                    initialReadiness &&
+                    !unboundReview &&
+                    !missingModel &&
+                    !retargeted
                       ? [
                           expect.objectContaining({
                             revision: head,
@@ -1801,7 +1807,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
               ),
             ).toBe(true);
             if (initialReadiness) {
-              if (missingModel || unboundReview) {
+              if (missingModel || unboundReview || retargeted) {
                 expect(f.store.read(evidenceKey(head)).version).toBe(0);
                 expect(
                   f.store.read(

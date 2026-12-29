@@ -583,7 +583,27 @@ async function readOnce(
     ? { sourceBranch: pr.headRef, targetBranch: pr.baseRef }
     : undefined;
   const checks = pr
-    ? await createGitHubOrchestrationHub(transport)(project, signal, binding)
+    ? await createGitHubOrchestrationHub(async (url, signal) => {
+        const expectedRepository = headRepository;
+        if (url === `${base}/pulls/${number}`) headRepository = undefined;
+        const value = await transport(url, signal);
+        if (url === `${base}/pulls/${number}`) {
+          const raw = object.safeParse(value).data;
+          const head = object.safeParse(raw?.head).data;
+          const repository = object.safeParse(head?.repo).data;
+          const target = object.safeParse(raw?.base).data;
+          if (
+            raw?.state === "open" &&
+            raw.merged === false &&
+            head?.sha === pr?.headRevision &&
+            head?.ref === pr?.headRef &&
+            repository?.full_name === expectedRepository &&
+            target?.ref === pr?.baseRef
+          )
+            headRepository = expectedRepository;
+        }
+        return value;
+      })(project, signal, binding)
     : null;
   let reviews: unknown = null;
   if (pr)

@@ -42,6 +42,7 @@ import {
   writePrReadinessEvidence,
 } from "./OrchestrationPrReadinessWorker.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
+import { OrchestrationWorkspaceStore } from "./OrchestrationWorkspace.js";
 import type { run } from "./run.js";
 
 const observerResult = z
@@ -89,6 +90,7 @@ function initialReviewerModelEvidence(
   { proposal, task, catalog }: ReturnType<typeof readNativeDispatchBinding>,
   registrationKey: string,
   repository: string,
+  targetBranch: string,
   pullRequest: number,
   head: string,
 ) {
@@ -123,6 +125,8 @@ function initialReviewerModelEvidence(
       );
     let reviewDigest: string;
     let originalRequestDigest: string | undefined;
+    let publicationConfigurationRevision = proposal.configurationRevision;
+    let publicationConfigurationDigest: string | undefined;
     if (proof.success && proof.data.readiness.revision === head) {
       reviewDigest = proof.data.readiness.reviewDigest;
       originalRequestDigest = proof.data.readiness.requestDigest;
@@ -135,7 +139,9 @@ function initialReviewerModelEvidence(
           schemaVersion: z.literal(1),
           trust: z.literal("trusted-local"),
           backendAttested: z.literal(false),
+          configurationDigest: z.string().regex(/^[a-f0-9]{64}$/),
           approval: z.object({
+            configurationRevision: z.number().int().positive(),
             proposalId: z.literal(proposal.id),
             revision: z.literal(head),
             reviewDigest: z.string().regex(/^[a-f0-9]{64}$/),
@@ -156,6 +162,38 @@ function initialReviewerModelEvidence(
       )
         return;
       reviewDigest = parsed.data.approval.reviewDigest;
+      publicationConfigurationRevision =
+        parsed.data.approval.configurationRevision;
+      publicationConfigurationDigest = parsed.data.configurationDigest;
+    }
+    const historicalStore = new OrchestrationWorkspaceStore(
+      context.journalPath!,
+    );
+    try {
+      const config = historicalStore.readConfigurationRevision(
+        publicationConfigurationRevision,
+      );
+      if (
+        !config ||
+        config.id !== configuration.id ||
+        (publicationConfigurationDigest &&
+          digest(config) !== publicationConfigurationDigest) ||
+        !config.discovery.some(
+          (source) =>
+            source.id === proposal.source.sourceId &&
+            source.projectId === task.projectId &&
+            source.hub.kind === "github" &&
+            source.hub.repository === repository,
+        ) ||
+        !config.runtime.changeRequests?.some(
+          (rule) =>
+            rule.sourceId === proposal.source.sourceId &&
+            rule.targetBranch === targetBranch,
+        )
+      )
+        return;
+    } finally {
+      historicalStore.close();
     }
     const { source } = proposal;
     const review = readNativeReviewRecord(
@@ -790,6 +828,7 @@ export async function runWorkspacePrWorker(
                 binding,
                 taskState.changeRequestEvidence,
                 source.hub.repository,
+                rule.targetBranch,
                 pullRequest,
                 head.sha,
               );

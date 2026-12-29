@@ -52,6 +52,7 @@ const fixture = () => {
   const world = {
     head,
     baseRef: "main",
+    finalBaseRef: undefined as string | undefined,
     state: "open",
     reviews: [
       { id: 10, state: "APPROVED", commit_id: head, user: human },
@@ -104,7 +105,12 @@ const fixture = () => {
             ref: "work/one",
             repo: { full_name: "org/repo" },
           },
-          base: { ref: world.baseRef },
+          base: {
+            ref:
+              calls.filter((call) => call.endpoint === endpoint).length === 4
+                ? (world.finalBaseRef ?? world.baseRef)
+                : world.baseRef,
+          },
           user: author,
         };
       if (endpoint.includes("/protection"))
@@ -440,6 +446,33 @@ describe("native PR readiness step", () => {
       comment: "updated",
     });
     expect(f.world.comments).toHaveLength(1);
+    expect(f.world.comments[0]!.body).not.toContain(
+      "Reviewer/implementer model family:",
+    );
+  });
+
+  it("omits cached evidence when the final PR read sees a same-SHA retarget", async () => {
+    const f = fixture();
+    writePrReadinessEvidence(
+      f.store,
+      "ws",
+      "p1",
+      reviewerModelFamilyReadinessEvidence({
+        revision: head,
+        relationship: "different-family",
+        evidenceDigest: "f".repeat(64),
+      }),
+    );
+    f.world.finalBaseRef = "another-target";
+    expect(
+      await f.step({
+        reviewerModelBinding: {
+          headRef: "work/one",
+          baseRef: "main",
+          headRepository: "org/repo",
+        },
+      }),
+    ).toMatchObject({ readiness: { state: "stale", agentEvidence: [] } });
     expect(f.world.comments[0]!.body).not.toContain(
       "Reviewer/implementer model family:",
     );
