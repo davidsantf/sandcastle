@@ -1184,10 +1184,35 @@ orchestration keep reusing dirty worktrees as before.
 
 The CLI credit limit is **soft**, checked after responses, so a response can
 overshoot it. It is not a hard financial ceiling. The separate host deadline
-terminates the owned process tree (Windows `taskkill /PID ... /T /F`, or a POSIX
-process group); cancellation follows the same cleanup path. Missing termination
+terminates the owned process tree (a POSIX process group, or the Windows Job
+Object below); cancellation follows the same cleanup path. Missing termination
 support fails closed. A canceled, timed-out or unacknowledged invocation retains
 an unknown outcome and cannot be automatically replayed.
+
+On native Windows, each direct worker starts suspended inside a kill-on-close
+Job Object that permits no breakaway. The job is created by a launcher that the
+built-in Windows PowerShell 5.1 compiles with `Add-Type`; nothing is installed.
+The launcher itself runs with the host's environment, and the worker receives
+exactly its configured environment as an explicit block. As with Node, required
+system variables that are absent are filled in from the host.
+Descendants stay in the job even when their own parent has already exited. On
+every settlement (normal exit, cancellation or deadline) the host terminates any
+remaining job members and confirms that the job has no active process before it
+reports a result. A descendant that outlives a normal worker exit is terminated
+and the invocation settles as unknown. If termination cannot be confirmed, the
+run fails with `Owned process-tree termination failed`. A missing launcher host
+blocks launch. The launcher is compiled once per host process and kept in
+memory (never cached on disk, where a same-user worker could replace it). One
+idle launcher is pre-started for the next launch and discarded after 60 seconds
+unused. Launcher startup does not count against the process deadline, which
+starts once the worker exists; launcher startup has its own 60-second bound.
+Because survivors make the outcome unknown, a worker that deliberately leaves a
+background daemon running (for example a Git fsmonitor daemon) settles as unknown. Explicit `.cmd`/`.bat`
+targets are refused with `EINVAL`, as Node does. Policies
+that block `Add-Type` (for example Constrained Language Mode) fail closed. The
+job enforces containment and termination only; it sets no CPU, memory or
+process-count limits. POSIX cancellation still signals the process group and
+does not confirm that it is empty.
 
 These are CLI/tool approvals, **not an OS sandbox, revocation of previously
 saved permissions, credential isolation or network isolation**. Installed plugin
