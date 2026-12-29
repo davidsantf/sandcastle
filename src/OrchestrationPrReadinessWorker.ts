@@ -256,7 +256,12 @@ const commentSchema = z.discriminatedUnion("state", [
     nodeId: nodeId.optional(),
     bodyDigest: hash,
   }),
-  z.strictObject({ state: z.literal("unknown"), reason: z.string().min(1) }),
+  z.strictObject({
+    state: z.literal("unknown"),
+    reason: z.string().min(1),
+    // A previously verified node ID stays host-owned after writes stop (#120).
+    nodeId: nodeId.optional(),
+  }),
 ]);
 export const prReadinessRetainedSchema = z.strictObject({
   schemaVersion: z.literal(1),
@@ -592,8 +597,15 @@ export async function runNativePrReadinessStep(
     },
   };
   persist(next, "native-pr-readiness-comment-reserved");
-  const terminal = (reason: string) => {
-    next = { ...next, comment: { state: "unknown", reason } };
+  const terminal = (reason: string, keepNodeId = true) => {
+    next = {
+      ...next,
+      comment: {
+        state: "unknown",
+        reason,
+        ...(keepNodeId && knownNodeId ? { nodeId: knownNodeId } : {}),
+      },
+    };
     persist(next, "native-pr-readiness-comment-unknown");
     return { readiness, comment: "unknown" };
   };
@@ -624,6 +636,7 @@ export async function runNativePrReadinessStep(
     if (id && status === "404")
       return terminal(
         "Readiness comment was deleted on GitHub; no further writes",
+        false,
       );
     // An HTTP error response to a create means nothing was created
     // (including transient 403/429 rate limits), so it can be retried.
@@ -790,9 +803,7 @@ export function readHostReadinessCommentIds(
     store.read(prReadinessKey(namespace, proposalId, pullRequest)).value,
   );
   const comment = parsed.success ? parsed.data.comment : undefined;
-  return comment && comment.state !== "unknown" && comment.nodeId
-    ? [comment.nodeId]
-    : [];
+  return comment?.nodeId ? [comment.nodeId] : [];
 }
 
 /**

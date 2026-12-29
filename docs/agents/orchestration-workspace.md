@@ -277,10 +277,12 @@ GitHub GETs only. The match is on the comment's marker, author and body digest.
 A handoff that references only that comment is not admitted. It starts no
 repair and spends no cycle, and the watch is re-observed on the next pass. In a
 mixed handoff the comment is listed in `hostOwnedThreadIds` and left out of the
-repair plan. Other comments by the same account are handled as before. A comment
-whose create could not be confirmed (`unknown`) has no recorded ID and cannot be
-ignored. If its identity cannot be settled, the handoff stays unadmitted, with a
-diagnostic, until a later pass settles it.
+repair plan. Other comments by the same account are handled as before. If later
+writes stop because a write's evidence mismatches, the verified node ID stays
+ignored. A comment deleted on GitHub, or one whose create could not be confirmed
+(`unknown` without a recorded ID), cannot be ignored. If its identity cannot be
+settled, the handoff stays unadmitted, with a diagnostic, until a later pass
+settles it.
 
 When the base branch requires approval of the most recent push, readiness reads
 the latest push to the PR head ref from the head repository's GitHub activity.

@@ -331,6 +331,23 @@ describe("native PR readiness step", () => {
       nodeId: "IC_node100",
     });
     expect(ids(f)).toEqual(["IC_node100"]);
+    // An edit whose response evidence mismatches stops writes, but the
+    // verified sticky stays host-owned so its edit is never admitted.
+    f.world.failWrite = false;
+    f.world.comments[0]!.user = { login: "someone-else" };
+    expect(await f.step()).toMatchObject({ comment: "unknown" });
+    expect(f.retained().comment).toMatchObject({
+      state: "unknown",
+      nodeId: "IC_node100",
+    });
+    expect(ids(f)).toEqual(["IC_node100"]);
+    // A comment deleted on GitHub is no longer host-owned.
+    const d = fixture();
+    await d.step();
+    d.world.comments = [];
+    d.world.head = pushed;
+    expect(await d.step()).toMatchObject({ comment: "unknown" });
+    expect(ids(d)).toEqual([]);
 
     // A lost create receipt is settled by marker, then its node ID is known.
     const g = fixture();
