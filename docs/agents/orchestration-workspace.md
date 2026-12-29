@@ -790,6 +790,17 @@ deletes the branch can still recreate it. Missing or
 ambiguous PR evidence and legacy unnamed effect reservations remain blocked;
 ADO behavior is unchanged.
 
+`src/OrchestrationNativePublisher.live.test.ts` is an opt-in live probe of these
+GitHub recovery paths. It is skipped unless `SANDCASTLE_LIVE_GITHUB_REPO`,
+`SANDCASTLE_LIVE_GITHUB_ACCOUNT`, `SANDCASTLE_LIVE_GITHUB_ISSUE` and
+`SANDCASTLE_LIVE_GITHUB_TOKEN` are set. It drives the real publisher, registrar
+and file journal against that repository, simulates a host crash before and
+after the provider stores the branch or PR, then reopens the journal and
+recovers. Each case pushes a throwaway branch and may open a draft PR that
+references the issue; every probe PR is closed unmerged and every probe branch
+deleted, even on failure. Use it only against a repository where throwaway PRs
+are acceptable.
+
 PR registration precedes remote checks, so there is no
 finished-before-PR circular gate. Pending/missing/failed checks, final review or
 final policy still prevent completion. Publication does not authorize merge,
