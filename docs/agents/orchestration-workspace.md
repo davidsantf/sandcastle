@@ -263,7 +263,7 @@ line names owners needs an authorized human approval of the head from one of
 those owners. The PR author's approval never counts. Paths owned by a team or
 an email address, unsupported pattern syntax (`!`, `[ ]`, `?`, `\`, or `**`
 mixed with other characters in one segment), an unreadable base branch tip, any
-reported CODEOWNERS error, a missing or unreadable file, or more than 1000
+reported CODEOWNERS error, a missing or unreadable file, or 1000 or more
 changed files keep readiness `unknown`. Team membership is not read, so no
 `read:org` scope is needed. Repository policies readiness does not evaluate,
 such as conversation resolution, linear history or unrecognized ruleset types,
