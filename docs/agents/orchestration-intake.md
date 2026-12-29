@@ -461,7 +461,13 @@ authorize the ready artifact and dispatch its bounded local implementation.
 One atomic `intake-policy-authorized` event records a separate `policyDecision`
 bound to policy/template/proposal digests and source/configuration revisions.
 It writes no human `approval` and conveys no independent acceptance/review,
-critical or publication evidence. The existing core lifecycle therefore retains
+critical or publication evidence. The one opt-in exception is
+`publicationAuthority: "bounded-local-policy"` on the same source's
+[publication-only change-request rule](orchestration-workspace.md#native-publication-handoff): the current
+decision may then authorize **draft** PR publication after host validation and
+a clean separate review, recorded as policy authority rather than a human
+approval. It never satisfies the exact-head human PR approval required before
+readiness or merge. The existing core lifecycle therefore retains
 genuine needs-input gates after an edit; an admission receipt is not completion.
 Trusted host acceptance helpers remain separate from model assertions.
 Rules can additionally register `needsInputTerms` (bounded literal,

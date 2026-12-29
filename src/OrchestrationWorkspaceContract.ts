@@ -266,6 +266,8 @@ export interface WorkspaceConfiguration {
       targetBranch: string;
       draft: boolean;
       publicationReadiness?: "trusted-local-reviewed";
+      /** Opt-in: a current bounded-local policy decision may authorize draft publication instead of human plan approval. */
+      publicationAuthority?: "bounded-local-policy";
       followup?: {
         pullRequests: number[];
         /** `none` is ADO readiness-only follow-up; GitHub requires `fix`. */
@@ -341,6 +343,7 @@ export const workspaceConfigurationSchema = z.strictObject({
           targetBranch: z.string().min(1).max(200),
           draft: z.boolean(),
           publicationReadiness: z.literal("trusted-local-reviewed").optional(),
+          publicationAuthority: z.literal("bounded-local-policy").optional(),
           followup: z
             .strictObject({
               pullRequests: z
@@ -537,6 +540,18 @@ export function parseWorkspaceConfiguration(
       tasks: [{ ...templates[0]!, baseBranch: rule.targetBranch }],
     });
     const followup = rule.followup;
+    if (
+      rule.publicationAuthority &&
+      (rule.publicationReadiness !== "trusted-local-reviewed" ||
+        !rule.draft ||
+        config.runtime.executionTrust !== "trusted-local" ||
+        !config.runtime.proposalPolicy?.rules.some(
+          (policy) => policy.sourceId === rule.sourceId,
+        ))
+    )
+      throw new Error(
+        "bounded-local-policy publication authority requires trusted-local-reviewed draft publication and a bounded-local policy rule for the same source",
+      );
     if (followup) {
       const ado = source.hub.kind === "ado";
       if (
