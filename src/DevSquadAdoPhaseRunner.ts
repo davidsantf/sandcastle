@@ -7,6 +7,7 @@ import {
 } from "./DevSquadSandcastleExecutionAdapter.js";
 import {
   gateHash,
+  isDesignPendingApproval,
   reduceGateHistory,
 } from "./DevSquadAdoDesignApprovalHistory.js";
 import {
@@ -313,6 +314,12 @@ export async function runDevSquadAdoPhase(
     assertAuthority(current);
     const approved = () => {
       if (input.phase.kind !== "implement") return null;
+      if (
+        isDesignPendingApproval(current) ||
+        current.status === "paused" ||
+        current.status === "cancelled"
+      )
+        throw new PhaseFault("design-unverified");
       const reduced = reduceGateHistory(
         current,
         input.phase.approval.occurrence,

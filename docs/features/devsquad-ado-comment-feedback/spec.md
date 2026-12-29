@@ -33,6 +33,13 @@ normalizer output are data only.
 
 ## Conformance and threat cases
 
+The same selector may nominate exact `/devsquad pause` or `/devsquad cancel`
+from one original work-item or associated PR comment. The host resolves the
+immutable event, author, and target association. Core invokes human control,
+not the phase runner, with the current workflow revision and claim; human
+verification and policy are independently required. A normalized command not
+present in the original evidence cannot execute a control. and threat cases
+
 Tests cover:
 
 - exact source receipt and ledger correlation;

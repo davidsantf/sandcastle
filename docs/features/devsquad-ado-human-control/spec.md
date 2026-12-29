@@ -6,6 +6,8 @@ Slices 16 and 17 execute one explicitly selected phase and route comment
 feedback, but intentionally cannot finalize, pause, resume, cancel, report
 status/audit, or adjudicate an uncertain effect. Sandcastle needs a bounded
 offline control surface without interpreting human text or calling a provider.
+The feedback pipeline can supply a typed pause/cancel candidate, but it does not
+bypass the human-control verifier, current-state checks, or exact policy grant.
 
 ## Requirements
 

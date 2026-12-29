@@ -11,9 +11,15 @@ import type {
   DevSquadAdoPhaseTerminalReceiptVerifier,
 } from "./DevSquadAdoPhaseTypes.js";
 import type {
+  DevSquadAdoFeedbackControl,
   DevSquadAdoFeedbackRouteDecision,
   DevSquadAdoFeedbackRouteInput,
 } from "./DevSquadAdoFeedbackRouting.js";
+import type {
+  DevSquadAdoHumanControlDependencies,
+  DevSquadAdoHumanControlResult,
+  DevSquadAdoHumanDecision,
+} from "./DevSquadAdoHumanControlTypes.js";
 
 export interface DevSquadAdoCommentFeedbackEvidence {
   readonly kind: "comment" | "review-feedback";
@@ -103,6 +109,13 @@ export interface DevSquadAdoCommentFeedbackBinding {
   readonly selectedOccurrence: string;
 }
 
+export interface DevSquadAdoFeedbackControlEvidenceRequest {
+  readonly workItemId: string;
+  readonly action: DevSquadAdoFeedbackControl;
+  readonly comment: DevSquadAdoCommentFeedbackEvidence;
+  readonly source: DevSquadAdoCommentFeedbackSource;
+}
+
 export interface DevSquadAdoCommentFeedbackDependencies {
   readonly normalizeFeedback: (
     request: DevSquadAdoCommentFeedbackNormalizationRequest,
@@ -136,7 +149,24 @@ export interface DevSquadAdoCommentFeedbackDependencies {
     request: DevSquadAdoFeedbackRouteInput,
     signal: AbortSignal,
   ) => Promise<DevSquadAdoFeedbackRouteDecision>;
-  /** Slice 16 remains the only mutation/execution protocol. */
+  readonly controls?: Pick<
+    DevSquadAdoHumanControlDependencies,
+    "verifyHumanDecision" | "authorizeControl" | "verifyRetainedControl"
+  > & {
+    /** Verify immutable authorship and work-item/target association for the exact event. */
+    readonly resolveDecision: (
+      request: DevSquadAdoFeedbackControlEvidenceRequest,
+      signal: AbortSignal,
+    ) => Promise<
+      | {
+          readonly kind: "verified";
+          readonly request: DevSquadAdoFeedbackControlEvidenceRequest;
+          readonly decision: DevSquadAdoHumanDecision;
+        }
+      | { readonly kind: "denied" }
+    >;
+  };
+  /** Phase work still delegates through slice 16. */
   readonly phase: DevSquadAdoPhaseDependencies;
   readonly utcNow?: () => number;
   readonly monotonicNow?: () => number;
@@ -159,7 +189,7 @@ export interface DevSquadAdoCommentFeedbackRecoveryDependencies {
 }
 
 export interface DevSquadAdoCommentFeedbackResult {
-  readonly state: "blocked" | "delegated";
+  readonly state: "blocked" | "delegated" | "control";
   readonly reason:
     | "delegated"
     | "invalid-input"
@@ -168,10 +198,12 @@ export interface DevSquadAdoCommentFeedbackResult {
     | "normalization-rejected"
     | "clarification-required"
     | "route-denied"
+    | "control-delegated"
     | "dependency-failed"
     | "deadline"
     | "cancelled"
     | "call-limit";
   readonly binding: DevSquadAdoCommentFeedbackBinding | null;
   readonly phase: DevSquadAdoPhaseResult | null;
+  readonly control?: DevSquadAdoHumanControlResult;
 }

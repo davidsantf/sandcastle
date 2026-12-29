@@ -2582,11 +2582,14 @@ claim-free discovery admission is **historical provenance only**. Its revision,
 phase/status, owner/fence metadata, and cleanup result are not a current capability
 or product approval. The gate never acquires, renews, transfers, or releases claims.
 
-The host separately supplies: current ledger capability; exact same-state mutation
+The host separately supplies: current ledger capability; exact mutation
 authorization; immutable design verification; independent publication verification;
 immutable event-time human permission; and, when requested, current target proof.
 A publisher locator/success echo is not a receipt. Existing control-plane comment
 results do not supply these guarantees. Trusted adapters must not hide retries.
+Verified publication atomically sets workflow state to `design` / `pending-approval`.
+Exact approval or requested changes restores the prior state while that gate still
+owns the pending state; it never replaces an active pause or cancellation.
 
 The published envelope shows `G`, `D`, proposal/manifest/target commitments, exact
 artifact versions, and both commands. Submit exactly one of these as the **entire
@@ -2773,6 +2776,14 @@ verification, content normalization, and a fresh exact route grant. Command-like
 text, reactions, watcher notifications, and normalizer output are evidence only.
 The selected phase still requires all slice-16 policy, claim/fence/lease,
 design/target, execution, validation, and terminal receipt checks.
+
+With the optional `controls` dependency, an exact `/devsquad pause` or
+`/devsquad cancel` comment on the work item or its associated PR can route to
+human control without invoking a phase. The host resolves the immutable comment
+author and verifies the event's work-item/target association; the human-control
+verifier and policy must independently accept the exact fenced action. Mixed
+evidence or normalization alone cannot create a control command. Check the
+nested `control` result for recorded, blocked, or pending outcomes.
 
 Read-only feedback recovery shares one deadline across source and selected
 receipt verification. An expired selected recovery reports `blocked` /
