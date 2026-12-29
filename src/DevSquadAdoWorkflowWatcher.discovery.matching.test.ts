@@ -78,6 +78,48 @@ const cases: [
     {},
     "facts-missing",
   ],
+  [
+    "assigned-to OR",
+    [{ dimension: "assigned-to", operator: "one-of", values: ["a@x", "b@x"] }],
+    { assignedTo: known("b@x") },
+    "matched",
+  ],
+  [
+    "assigned-to exact case",
+    [{ dimension: "assigned-to", operator: "one-of", values: ["a@x"] }],
+    { assignedTo: known("A@x") },
+    "excluded",
+  ],
+  [
+    "assigned-to unassigned item",
+    [{ dimension: "assigned-to", operator: "one-of", values: ["a@x"] }],
+    { assignedTo: known(null) },
+    "excluded",
+  ],
+  [
+    "unassigned matches null",
+    [{ dimension: "assigned-to", operator: "unassigned" }],
+    { assignedTo: known(null) },
+    "matched",
+  ],
+  [
+    "unassigned excludes assignee",
+    [{ dimension: "assigned-to", operator: "unassigned" }],
+    { assignedTo: known("a@x") },
+    "excluded",
+  ],
+  [
+    "assigned-to not inferred from teams",
+    [{ dimension: "assigned-to", operator: "one-of", values: ["a@x"] }],
+    { teams: known(["a@x"]) },
+    "facts-missing",
+  ],
+  [
+    "team not inferred from assignedTo",
+    [{ dimension: "team", operator: "one-of", values: ["a@x"] }],
+    { assignedTo: known("a@x") },
+    "facts-missing",
+  ],
   ...(["all", "any", "none"] as const).flatMap(
     (operator) =>
       [
@@ -152,12 +194,13 @@ const cases: [
     "facts-missing",
   ],
   [
-    "all seven AND",
+    "all eight AND",
     [
       { dimension: "iteration", operator: "exact", segments: [] },
       { dimension: "tags", operator: "none", values: ["bad"] },
       { dimension: "tags", operator: "any", values: ["tag"] },
       { dimension: "tags", operator: "all", values: ["tag"] },
+      { dimension: "assigned-to", operator: "one-of", values: ["me"] },
       { dimension: "team", operator: "one-of", values: ["team"] },
       { dimension: "area", operator: "subtree", segments: [] },
       { dimension: "state", operator: "one-of", values: ["state"] },
@@ -165,6 +208,7 @@ const cases: [
     {
       state: known("state"),
       teams: known(["team"]),
+      assignedTo: known("me"),
       tags: known(["tag"]),
       area: known([]),
       iteration: known([]),
@@ -220,11 +264,12 @@ describe("whole-page matching [W040 / TEST-034/038]", () => {
       expect(JSON.stringify(evidence)).not.toMatch(
         /values|segments|expected|actual/,
       );
-      if (_name === "all seven AND")
+      if (_name === "all eight AND")
         expect(evidence).toMatchObject({
           predicates: [
             "state",
             "team",
+            "assigned-to",
             "tags-all",
             "tags-any",
             "tags-none",
@@ -338,6 +383,51 @@ describe("whole-page matching [W040 / TEST-034/038]", () => {
     });
     expect(effect).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["assigned-to", 5],
+    ["assigned-to", ["a"]],
+    ["assigned-to", {}],
+    ["state", null],
+  ] as const)(
+    "rejects a page whose required %s fact is %j",
+    async (dimension, value) => {
+      const { options, effect } = discoveryOptions();
+      const filter =
+        dimension === "state"
+          ? { dimension, operator: "one-of" as const, values: ["A"] }
+          : { dimension, operator: "one-of" as const, values: ["a"] };
+      const facts =
+        dimension === "state"
+          ? { state: { kind: "known", value } }
+          : { assignedTo: { kind: "known", value } };
+      const result = await runDevSquadAdoWorkflowWatchPass({
+        ...options,
+        discovery: {
+          ...options.discovery,
+          policy: { version: "v", filters: [filter] },
+        },
+        seam: {
+          ...options.seam,
+          discoverWorkItemsPage: async (request) => ({
+            ...request,
+            items: [
+              { workItemId: "137", facts },
+            ] as unknown as DevSquadAdoDiscoveryPage["items"],
+            next: { kind: "terminal" },
+          }),
+        },
+      });
+      expect(result).toMatchObject({
+        ok: true,
+        value: {
+          counts: { discovered: 0, pagesValidated: 0 },
+          traversal: { status: "incomplete", reason: "invalid-page" },
+        },
+      });
+      expect(effect).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([true, false])(
     "forwards existing records through fenced checkpoints; intake matches=%s",

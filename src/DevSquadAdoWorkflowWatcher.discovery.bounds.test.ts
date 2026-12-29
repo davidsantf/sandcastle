@@ -146,6 +146,17 @@ describe("discovery configuration bounds [W039]", () => {
         { dimension: "assignment", operator: "one-of", values: ["b"] },
       ],
     },
+    {
+      filters: [
+        { dimension: "assigned-to", operator: "one-of", values: ["a"] },
+        { dimension: "assigned-to", operator: "unassigned" },
+      ],
+    },
+    { filters: [{ dimension: "assigned-to", operator: "one-of", values: [] }] },
+    { filters: [{ dimension: "assigned-to", operator: "all", values: ["a"] }] },
+    {
+      filters: [{ dimension: "assignedTo", operator: "one-of", values: ["a"] }],
+    },
     { filters: [{ dimension: "tags", operator: "all", values: ["\udfff"] }] },
   ])(
     "rejects unsupported, empty, duplicate or ill-formed predicates: %j",
@@ -238,11 +249,12 @@ describe("discovery configuration bounds [W039]", () => {
 });
 
 describe("discovery fixed projection boundaries [W039 / TEST-038]", () => {
-  it("accepts all seven slots, rejecting an eighth before reading its operands", () => {
+  it("accepts all eight slots, rejecting a ninth before reading its operands", () => {
     const { options } = discoveryOptions();
     const filters = [
       { dimension: "state", operator: "one-of", values: ["open"] },
       { dimension: "assignment", operator: "one-of", values: ["host-team"] },
+      { dimension: "assigned-to", operator: "unassigned" },
       { dimension: "tags", operator: "all", values: ["a"] },
       { dimension: "tags", operator: "any", values: ["b"] },
       { dimension: "tags", operator: "none", values: ["c"] },
