@@ -553,6 +553,19 @@ export function createNativeChangeRequestPublisher(options: {
               );
             }
           },
+          async resumable(
+            request: OrchestrationWorkerRequest,
+            intent: string,
+            signal: AbortSignal,
+          ) {
+            if (!valid(request, intent) || !request.revision) return false;
+            const { api } = await connection(signal);
+            // Matches the branch-push resume path: create refuses any existing PR.
+            return (
+              (await githubPulls(api)).length === 0 &&
+              (await remoteHead(api)) === request.revision
+            );
+          },
         }
       : {}),
     async attest(request, receipt, signal) {
