@@ -1992,6 +1992,131 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             },
           });
           expect(observations).toBe(3);
+          if (mode === "worker") {
+            // R1f: native Windows conformance for the PR-observer takeover gate.
+            let gateObservations = 0;
+            const observe: NonNullable<
+              Parameters<typeof runWorkspacePrWorker>[2]
+            >["observe"] = async (request) => {
+              request.spawned(process.pid);
+              gateObservations++;
+              return {
+                schemaVersion: 1,
+                outcome: "waiting",
+                feedback: { snapshotToken: null },
+                nativeText: "Injected R1f observer, not live inference.",
+              };
+            };
+            const setObserver = (observer: {
+              childPid?: number;
+              observerHostname: string;
+            }) => {
+              const current = f.store.read(cursorKey);
+              const {
+                childPid: _childPid,
+                observerHostname: _observerHostname,
+                ...rest
+              } = current.value as Record<string, unknown>;
+              expect(
+                f.store.compareAndSwap(
+                  cursorKey,
+                  current.version,
+                  { ...rest, state: "observing", ...observer },
+                  {
+                    kind: "fixture-r1f-observer",
+                    at: new Date().toISOString(),
+                  },
+                ),
+              ).toBe(true);
+            };
+            // Pass failures become blocked status, so capture and assert outside.
+            const workerPass = async () => {
+              let settled: { error?: unknown; value?: unknown } | undefined;
+              await runLocalOrchestrationPass({
+                configuration: config,
+                store: f.store,
+                tick: async (context) => {
+                  try {
+                    settled = {
+                      value: await runWorkspacePrWorker(
+                        { ...context, journalPath: f.filename },
+                        lifecycle.proposalId,
+                        { github, observe },
+                      ),
+                    };
+                  } catch (error) {
+                    settled = { error };
+                  }
+                },
+              });
+              expect(settled).toBeDefined();
+              return settled!;
+            };
+            const refused = async () => {
+              const before = f.store.read(cursorKey);
+              const outcome = await workerPass();
+              expect(outcome.error).toBeInstanceOf(Error);
+              expect((outcome.error as Error).message).toContain(
+                "second owner",
+              );
+              expect(f.store.read(cursorKey)).toEqual(before);
+              expect(gateObservations).toBe(0);
+              expect(observations).toBe(3);
+            };
+            const exitedPid = async () => {
+              const child = spawn(
+                process.execPath,
+                ["-e", "setInterval(() => {}, 1000)"],
+                { stdio: "ignore", windowsHide: true },
+              );
+              const exited = new Promise<void>((resolve) =>
+                child.once("exit", () => resolve()),
+              );
+              child.kill();
+              await exited;
+              return child.pid!;
+            };
+            const deniedPid = await exitedPid();
+            for (const code of ["EPERM", "EACCES"]) {
+              const kill = process.kill.bind(process);
+              const spy = vi
+                .spyOn(process, "kill")
+                .mockImplementation((target, signal) => {
+                  if (target === deniedPid && signal === 0)
+                    throw Object.assign(new Error(`kill ${code}`), { code });
+                  return kill(target, signal);
+                });
+              setObserver({
+                childPid: deniedPid,
+                observerHostname: os.hostname(),
+              });
+              await refused();
+              spy.mockRestore();
+            }
+            let nativeDenied = false;
+            if (process.platform === "win32")
+              try {
+                process.kill(4, 0);
+              } catch (error) {
+                nativeDenied =
+                  error instanceof Error &&
+                  "code" in error &&
+                  error.code === "EPERM";
+              }
+            if (nativeDenied) {
+              setObserver({ childPid: 4, observerHostname: os.hostname() });
+              await refused();
+            }
+            const deadPid = await exitedPid();
+            setObserver({ childPid: deadPid, observerHostname: "r1f-foreign" });
+            await refused();
+            setObserver({ observerHostname: os.hostname() });
+            await refused();
+            setObserver({ childPid: deadPid, observerHostname: os.hostname() });
+            const takeover = await workerPass();
+            expect(takeover.error).toBeUndefined();
+            expect(gateObservations).toBe(1);
+          }
           return;
         }
         const begun = await runWorkspacePrFollowup(f.filename, command, {
