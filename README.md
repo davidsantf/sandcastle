@@ -211,7 +211,9 @@ durable cursors retain exact snapshots, acknowledgments and uncertain effects.
 An opt-in `followup.readiness` setting makes the worker observe exact-head
 readiness once nothing is left to fix, and can maintain one evidence comment on
 the PR. `ready` requires an authorized human approval and passed local validation
-on that exact head. The initially published head can also show the retained
+on that exact head. When the branch requires approval of the most recent push,
+that approval must come from someone other than the latest pusher; unevaluated
+policies such as code-owner reviews keep readiness `unknown`. The initially published head can also show the retained
 reviewer/implementer model-family relationship. If model telemetry is missing or
 ambiguous, the optional comment says `unknown` without retaining an evidence
 item. The relationship does not affect readiness or carry forward to later

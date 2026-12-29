@@ -248,6 +248,16 @@ check. Any change between the two reads makes it `stale`. The worker returns
 `state: "ready"` with the readiness record; otherwise it keeps the native outcome
 and attaches the record.
 
+When the base branch requires approval of the most recent push, readiness reads
+the latest push to the PR head ref from the head repository's GitHub activity.
+That push must land exactly on the head, and an authorized human other than the
+pusher must approve the head after that push; the pusher's own approval and an
+earlier approval of the same commit never count. Missing,
+inaccessible or mismatched push activity keeps readiness `unknown`. Repository
+policies readiness does not evaluate, such as code-owner reviews, conversation
+resolution, linear history or unrecognized ruleset types, keep it `unknown` and
+are named in its reasons. ADO pull requests are reported as `unknown`.
+
 With `comment: true`, the host maintains one marked PR comment and edits it in
 place when the result changes, including naming the superseded head after a push.
 An uncertain comment creation is accepted only when exactly one marked comment
