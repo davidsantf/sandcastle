@@ -308,8 +308,43 @@ local clone, the host fetches it with the source account first. If that fetch
 fails, nothing is recorded and the next pass retries. A head that already has a
 proof is not rerun, so an `unknown` stays retained until a new push. A head that
 moves during the run discards the proof. The line is display-only: it does not
-change the readiness state, and `proved` is evidence, not approval. Tasks are
-not classified automatically, and refusals are not yet routed to repair.
+change the readiness state, and `proved` is evidence, not approval. Refusals are
+not yet routed to repair.
+
+To classify tasks instead of treating every followed PR as a bug fix, add
+`kindLabels`. Each kind lists issue labels (1–20 per kind, and a label may
+belong to only one kind):
+
+```json
+"failBeforeFix": {
+  "testFileSuffixes": [".test.ts"],
+  "targetChecks": ["unit"],
+  "protectedChecks": ["typecheck"],
+  "kindLabels": {
+    "bugFix": ["bug"],
+    "feature": ["enhancement"],
+    "documentation": ["docs"],
+    "refactor": ["refactor"]
+  }
+}
+```
+
+The host reads only the labels in the human-approved proposal snapshot. If
+exactly one kind matches:
+
+- **bug fix**: the proof above runs.
+- **feature**: records `not-assessed` with the matching label.
+- **documentation**: the host checks the merge-base-to-head diff itself. A diff
+  that only touches documentation files is `not-assessed`. Any other change is
+  `unknown`.
+- **refactor**: no line may be removed from a test file
+  (`refused:removed-test-lines`, with no checks run). The protected checks then
+  run on the exact head: if all pass, the result is `not-assessed`; if one fails,
+  it is `refused:broke-protected-checks`. With no protected checks configured,
+  the result is `unknown`.
+
+No matching label, labels from more than one kind, or an oversized diff records
+`unknown`, never a guess. Without `kindLabels`, behavior is unchanged.
 
 `workspace pr-followup --database <db> --file <operation.json>` exposes the same
 trusted host primitives for a **stopped/released** service. Do not start a second

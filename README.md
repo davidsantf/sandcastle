@@ -219,7 +219,10 @@ ambiguous, the optional comment says `unknown` without retaining an evidence
 item. The relationship does not affect readiness or carry forward to later
 heads. Adding `failBeforeFix` declares the followed PRs as bug fixes. The host then
 shows whether the PR's changed tests fail on the merge-base and pass on the
-head, as one display-only line. The comment is evidence only, and nothing is
+head, as one display-only line. Optional `kindLabels` maps approved issue labels
+to bug-fix, feature, documentation or refactor tasks. The host verifies
+documentation-only diffs, and checks refactors for removed test lines and
+broken protected checks. The comment is evidence only, and nothing is
 approved, merged or closed.
 Explicit uncapped read-only-plan quarantine retains unknown usage and nonreplay
 history; a separately counted candidate recovery reruns acceptance and review.

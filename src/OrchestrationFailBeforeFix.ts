@@ -16,6 +16,12 @@ import {
   readHostValidationReceipt,
 } from "./OrchestrationNativeValidation.js";
 import type { workspaceLocalValidationSchema } from "./OrchestrationWorkspaceContract.js";
+import {
+  isRiskDocumentationPath,
+  isRiskTestPath,
+  parseRiskNumstat,
+  type RiskNumstatRow,
+} from "./OrchestrationPrRisk.js";
 import { noSandbox } from "./sandboxes/no-sandbox.js";
 
 /**
@@ -31,11 +37,55 @@ export const failBeforeFixOutcomes = [
   "refused:passes-on-base",
   "refused:fails-on-head",
   "refused:broke-protected-checks",
+  "refused:removed-test-lines",
   "not-assessed",
   "unknown",
 ] as const;
 export type FailBeforeFixOutcome = (typeof failBeforeFixOutcomes)[number];
 type HostCheck = z.infer<typeof workspaceLocalValidationSchema>;
+
+export type FailBeforeFixTaskKind =
+  | "bug-fix"
+  | "feature"
+  | "documentation"
+  | "refactor";
+export type FailBeforeFixKindLabels = Partial<
+  Record<"bugFix" | "feature" | "documentation" | "refactor", readonly string[]>
+>;
+const kindKeys = {
+  bugFix: "bug-fix",
+  feature: "feature",
+  documentation: "documentation",
+  refactor: "refactor",
+} as const;
+
+/**
+ * Maps the labels retained in the human-approved proposal snapshot to a task
+ * kind. No match or more than one kind is unclassified, never a guess.
+ */
+export function classifyFailBeforeFixTask(
+  labels: readonly string[] | undefined,
+  kindLabels: FailBeforeFixKindLabels,
+):
+  | { kind: FailBeforeFixTaskKind; label: string }
+  | { kind: "unclassified"; reason: string } {
+  const matches = (Object.keys(kindKeys) as (keyof typeof kindKeys)[])
+    .map((key) => ({
+      kind: kindKeys[key],
+      label: (kindLabels[key] ?? []).find((label) => labels?.includes(label)),
+    }))
+    .filter(
+      (match): match is { kind: FailBeforeFixTaskKind; label: string } =>
+        match.label !== undefined,
+    );
+  if (matches.length === 1) return matches[0]!;
+  return {
+    kind: "unclassified",
+    reason: matches.length
+      ? "conflicting task kind labels"
+      : "task kind unclassified",
+  };
+}
 
 const revisionSchema = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/);
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
@@ -169,12 +219,17 @@ const relativeFile = (file: string) => {
  * proof test files copied in) and on the exact head. Proof tests are either
  * declared paths or, by suffix, the files the head adds or modifies. Worker-
  * supplied commands are never accepted. Both worktrees are always removed.
+ *
+ * Non-bug-fix kinds (#90 criterion 3) record `not-assessed` only after host
+ * verification: documentation must be a docs-only diff; a refactor must remove
+ * no test lines and pass its protected checks on the exact head.
  */
 export async function runFailBeforeFixProof(options: {
   readonly repositoryRoot: string;
   readonly targetRevision: string;
   readonly headRevision: string;
-  readonly proofTestFiles:
+  readonly kind?: "bug-fix" | "documentation" | "refactor";
+  readonly proofTestFiles?:
     | readonly string[]
     | { readonly suffixes: readonly string[] };
   readonly targetChecks: readonly HostCheck[];
@@ -187,20 +242,21 @@ export async function runFailBeforeFixProof(options: {
     !revisionSchema.safeParse(options.headRevision).success
   )
     throw new Error("Fail-before-fix proof requires exact revisions");
+  const kind = options.kind ?? "bug-fix";
+  const proofTestFiles = options.proofTestFiles ?? [];
   const suffixes =
-    "suffixes" in options.proofTestFiles
-      ? options.proofTestFiles.suffixes
-      : undefined;
+    "suffixes" in proofTestFiles ? proofTestFiles.suffixes : undefined;
   let files = suffixes
     ? []
-    : (options.proofTestFiles as readonly string[]).map(relativeFile);
+    : (proofTestFiles as readonly string[]).map(relativeFile);
   if (
-    suffixes
+    kind === "bug-fix" &&
+    (suffixes
       ? !suffixes.length ||
         suffixes.some((suffix) => !suffix || /[*?[\]:!\\/\0]/.test(suffix))
       : !files.length ||
         files.length > 100 ||
-        new Set(files).size !== files.length
+        new Set(files).size !== files.length)
   )
     throw new Error(
       "Fail-before-fix proof requires unique declared test files",
@@ -264,6 +320,42 @@ export async function runFailBeforeFixProof(options: {
     record.outcome = outcome;
     record.reason = reason;
   };
+  const addTree = async (tree: string, revision: string) => {
+    const added = await git([
+      "-C",
+      options.repositoryRoot,
+      "worktree",
+      "add",
+      "--detach",
+      tree,
+      revision,
+    ]);
+    if (added.exitCode !== 0)
+      throw new Error("Fail-before-fix worktree creation failed");
+    created.push(tree);
+  };
+  const run = async (
+    side: "base" | "head",
+    role: "target" | "protected",
+    check: HostCheck,
+  ) => {
+    const result = await exec(
+      check.executable,
+      check.args,
+      side === "base" ? baseTree : headTree,
+      check.timeoutMs,
+    );
+    const receipt = readHostValidationReceipt(result);
+    record.runs.push({
+      side,
+      role,
+      name: check.label,
+      state: receipt.state,
+      exitCode: result.exitCode,
+      evaluatedScope: receipt.evaluatedScope,
+      outputTail: redact(`${result.stderr}\n${result.stdout}`),
+    });
+  };
   try {
     const mergeBase = await git([
       "-C",
@@ -278,6 +370,81 @@ export async function runFailBeforeFixProof(options: {
     record.baseRevision = base;
     if (base === options.headRevision) {
       settle("unknown", "head has no changes relative to the merge-base");
+      return record;
+    }
+    if (kind !== "bug-fix") {
+      const listed = await git([
+        "-C",
+        options.repositoryRoot,
+        "diff",
+        kind === "documentation" ? "--name-only" : "--numstat",
+        "--no-renames",
+        "-z",
+        base,
+        options.headRevision,
+      ]);
+      // Output is tail-bounded; a near-limit listing may have dropped entries.
+      if (listed.exitCode !== 0 || listed.stdout.length >= 15000) {
+        settle("unknown", "changed-file inventory is unavailable or too large");
+        return record;
+      }
+      if (kind === "documentation") {
+        const paths = listed.stdout.split("\0").filter(Boolean);
+        if (paths.length && paths.every(isRiskDocumentationPath))
+          settle("not-assessed", "documentation-only task");
+        else
+          settle(
+            "unknown",
+            "documentation label but non-documentation changes",
+          );
+        return record;
+      }
+      let rows: RiskNumstatRow[];
+      try {
+        rows = parseRiskNumstat(listed.stdout);
+      } catch {
+        settle("unknown", "changed-file inventory could not be read");
+        return record;
+      }
+      const tests = rows.filter((row) => isRiskTestPath(row.path));
+      if (tests.some((row) => typeof row.removed !== "number")) {
+        settle("unknown", "binary or unreadable test file change");
+        return record;
+      }
+      if (tests.some((row) => Number(row.removed) > 0)) {
+        settle(
+          "refused:removed-test-lines",
+          "refactor removes lines from test files",
+        );
+        return record;
+      }
+      if (!options.protectedChecks.length) {
+        settle("unknown", "refactor requires protected checks");
+        return record;
+      }
+      await addTree(headTree, options.headRevision);
+      for (const check of options.protectedChecks)
+        await run("head", "protected", check);
+      const headNow = await git(["rev-parse", "HEAD"], headTree);
+      const headDirty = await git(["status", "--porcelain"], headTree);
+      if (
+        headNow.stdout.trim() !== options.headRevision ||
+        headDirty.exitCode !== 0 ||
+        headDirty.stdout.trim()
+      )
+        settle("unknown", "a proof run modified its pinned worktree");
+      else if (record.runs.some((entry) => entry.state === "unknown"))
+        settle("unknown", "ambiguous-run-evidence");
+      else if (record.runs.some((entry) => entry.state === "failed"))
+        settle(
+          "refused:broke-protected-checks",
+          "a protected check fails on the refactor head",
+        );
+      else
+        settle(
+          "not-assessed",
+          "refactor: protected checks passed, no test lines removed",
+        );
       return record;
     }
     const changed = await git([
@@ -323,23 +490,8 @@ export async function runFailBeforeFixProof(options: {
       );
       return record;
     }
-    for (const [tree, revision] of [
-      [headTree, options.headRevision],
-      [baseTree, base],
-    ] as const) {
-      const added = await git([
-        "-C",
-        options.repositoryRoot,
-        "worktree",
-        "add",
-        "--detach",
-        tree,
-        revision,
-      ]);
-      if (added.exitCode !== 0)
-        throw new Error("Fail-before-fix worktree creation failed");
-      created.push(tree);
-    }
+    await addTree(headTree, options.headRevision);
+    await addTree(baseTree, base);
     for (const file of files) {
       const source = path.join(headTree, ...file.split("/"));
       const metadata = await lstat(source).catch(() => undefined);
@@ -360,28 +512,6 @@ export async function runFailBeforeFixProof(options: {
       await mkdir(path.dirname(target), { recursive: true });
       await copyFile(source, target);
     }
-    const run = async (
-      side: "base" | "head",
-      role: "target" | "protected",
-      check: HostCheck,
-    ) => {
-      const result = await exec(
-        check.executable,
-        check.args,
-        side === "base" ? baseTree : headTree,
-        check.timeoutMs,
-      );
-      const receipt = readHostValidationReceipt(result);
-      record.runs.push({
-        side,
-        role,
-        name: check.label,
-        state: receipt.state,
-        exitCode: result.exitCode,
-        evaluatedScope: receipt.evaluatedScope,
-        outputTail: redact(`${result.stderr}\n${result.stdout}`),
-      });
-    };
     for (const check of options.targetChecks)
       await run("base", "target", check);
     for (const check of options.targetChecks)

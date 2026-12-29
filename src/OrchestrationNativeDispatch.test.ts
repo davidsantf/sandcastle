@@ -1220,6 +1220,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "worker-readiness-initial-unbound-review",
     "worker-readiness-initial-retargeted",
     "worker-readiness-proof",
+    "worker-readiness-kind",
     "worker-preparation",
     "worker-preparation-admitted",
     "worker-pause",
@@ -1247,7 +1248,8 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       const missingModel = mode === "worker-readiness-initial-no-model";
       const unboundReview = mode === "worker-readiness-initial-unbound-review";
       const retargeted = mode === "worker-readiness-initial-retargeted";
-      const proofReadiness = mode === "worker-readiness-proof";
+      const kindReadiness = mode === "worker-readiness-kind";
+      const proofReadiness = mode === "worker-readiness-proof" || kindReadiness;
       const readinessEnabled =
         initialReadiness || mode === "worker-readiness" || proofReadiness;
       const f = await publicationFixture(
@@ -1314,6 +1316,14 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                                   failBeforeFix: {
                                     testFileSuffixes: ["value.txt"],
                                     targetChecks: ["regression"],
+                                    ...(kindReadiness
+                                      ? {
+                                          kindLabels: {
+                                            bugFix: ["bug"],
+                                            feature: ["enhancement"],
+                                          },
+                                        }
+                                      : {}),
                                   },
                                 },
                               }
@@ -1809,11 +1819,18 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                         ? [
                             // The always-passing host check also passes on the
                             // merge-base, so the proof is refused; display-only.
+                            // With kind labels, the unlabeled fixture issue is
+                            // unclassified and no proof runs.
                             expect.objectContaining({
                               kind: "fail-before-fix",
                               producer: "host-fail-before-fix",
                               revision: currentHead,
-                              outcome: "refused:passes-on-base",
+                              ...(kindReadiness
+                                ? {
+                                    outcome: "unknown",
+                                    line: "Fail-before-fix: unknown (task kind unclassified)",
+                                  }
+                                : { outcome: "refused:passes-on-base" }),
                             }),
                           ]
                         : [],
@@ -1862,6 +1879,29 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                           failBeforeFix: {
                             testFileSuffixes: [".txt"],
                             targetChecks: ["not-registered"],
+                          },
+                        },
+                      },
+                    })),
+                  },
+                })),
+              ).toThrow();
+            if (kindReadiness)
+              expect(() =>
+                updateWorkspaceConfiguration(f.store, config.revision, (c) => ({
+                  ...c,
+                  runtime: {
+                    ...c.runtime,
+                    changeRequests: c.runtime.changeRequests!.map((rule) => ({
+                      ...rule,
+                      followup: {
+                        ...rule.followup!,
+                        readiness: {
+                          comment: false,
+                          failBeforeFix: {
+                            testFileSuffixes: [".txt"],
+                            targetChecks: ["regression"],
+                            kindLabels: { bugFix: ["x"], refactor: ["x"] },
                           },
                         },
                       },

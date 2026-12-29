@@ -213,6 +213,18 @@ export const failBeforeFixPolicySchema = z.strictObject({
     .max(20),
   targetChecks: proofCheckLabels.min(1),
   protectedChecks: proofCheckLabels.optional(),
+  kindLabels: z
+    .strictObject({
+      bugFix: proofCheckLabels.min(1).optional(),
+      feature: proofCheckLabels.min(1).optional(),
+      documentation: proofCheckLabels.min(1).optional(),
+      refactor: proofCheckLabels.min(1).optional(),
+    })
+    .refine((kinds) => {
+      const all = Object.values(kinds).flat();
+      return all.length > 0 && new Set(all).size === all.length;
+    }, "kind labels must be non-empty and unique across kinds")
+    .optional(),
 });
 export const workspaceLocalValidationSchema = z.strictObject({
   projectId: identifier,
