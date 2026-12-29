@@ -11,6 +11,7 @@ import {
   runWorkspacePrRiskLane,
 } from "./OrchestrationPrRiskLane.js";
 import type { WorkspaceNativeTickContext } from "./OrchestrationNativeDispatch.js";
+import { gitRiskUnavailableReason } from "./OrchestrationPrRisk.js";
 
 const binding = vi.hoisted(() => ({ value: undefined as unknown }));
 vi.mock("./OrchestrationNativeDispatch.js", () => ({
@@ -104,6 +105,29 @@ describe("native PR risk step", () => {
     const options = stepOptions(w);
     expect(await runNativePrRiskStep(options)).toBe("moved");
     expect(options.store.values.size).toBe(0);
+  }, 30_000);
+
+  it("records nothing for an unbound or failed Git classification", async () => {
+    for (const result of [
+      { headRevision: null, targetRevision: null, reason: "local override" },
+      {
+        headRevision: head,
+        targetRevision: base,
+        reason: gitRiskUnavailableReason,
+      },
+    ]) {
+      const options = {
+        ...stepOptions(world()),
+        read: vi.fn(async () => ({
+          tier: "high" as const,
+          mergeBase: null,
+          changedFiles: [],
+          ...result,
+        })),
+      };
+      expect(await runNativePrRiskStep(options)).toBe("unresolved");
+      expect(options.store.values.size).toBe(0);
+    }
   }, 30_000);
 
   it("records nothing when missing commits cannot be fetched", async () => {

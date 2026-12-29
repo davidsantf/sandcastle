@@ -13,7 +13,10 @@ import {
   readNativeDispatchBinding,
   type WorkspaceNativeTickContext,
 } from "./OrchestrationNativeDispatch.js";
-import { readGitPrRisk } from "./OrchestrationPrRisk.js";
+import {
+  gitRiskUnavailableReason,
+  readGitPrRisk,
+} from "./OrchestrationPrRisk.js";
 import type { OrchestrationIntakeStore } from "./OrchestrationProposal.js";
 
 /**
@@ -196,9 +199,12 @@ export async function runNativePrRiskStep(
     head,
     signal,
   );
+  // Only a classification bound to exactly this head and base is durable; a
+  // failed or unbound Git read records nothing and is retried next run.
   if (
-    (risk.headRevision !== null && risk.headRevision !== head) ||
-    (risk.targetRevision !== null && risk.targetRevision !== target)
+    risk.headRevision !== head ||
+    risk.targetRevision !== target ||
+    risk.reason === gitRiskUnavailableReason
   )
     return "unresolved";
   const latest = await readPull();

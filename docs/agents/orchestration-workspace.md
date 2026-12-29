@@ -256,8 +256,10 @@ every 30 seconds while the worker runs. A run reads the PR head and base with
 GET, fetches missing commits locally without writing `FETCH_HEAD` or running
 auto-gc, classifies them with `readGitPrRisk` and re-reads the PR. It records
 one write-once tier per PR, head and base. It never writes to GitHub. A moved
-head, unfetchable commit or failed run records nothing and only adds a tick
-diagnostic. The worker, native observer, credential setup and readiness never
+head, unfetchable commit, failed run, or a Git read that is unbound to the exact
+head and base or fails (for example a timeout or local Git override) records
+nothing and only adds a tick diagnostic; the next run retries it. The worker,
+native observer, credential setup and readiness never
 await the lane. After the worker settles, no new run starts and an in-flight run
 is aborted after a 5-second grace, so the lane cannot hold the tick for a full
 run budget. Readiness reads
