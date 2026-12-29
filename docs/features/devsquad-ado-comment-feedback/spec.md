@@ -33,12 +33,17 @@ normalizer output are data only.
 
 ## Conformance and threat cases
 
+An exact phase command in the original or normalized feedback outside the
+phase selector's supported phase/status vocabulary requires human clarification
+before route authorization or phase reservation. A host override is not invoked
+for that command. Legacy non-command re-entry is unchanged.
+
 The same selector may nominate exact `/devsquad pause` or `/devsquad cancel`
 from one original work-item or associated PR comment. The host resolves the
 immutable event, author, and target association. Core invokes human control,
 not the phase runner, with the current workflow revision and claim; human
 verification and policy are independently required. A normalized command not
-present in the original evidence cannot execute a control. and threat cases
+present in the original evidence cannot execute a control.
 
 Tests cover:
 

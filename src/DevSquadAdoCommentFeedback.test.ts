@@ -18,9 +18,10 @@ async function fixture(kind: "prepare" | "implement" = "prepare") {
   return value;
 }
 
-async function routedFixture() {
+async function routedFixture(phase = "review", status = "ready") {
   const value = await makeCommentFeedbackFixture("prepare", {
-    sourceSuccessPhase: "review",
+    sourceSuccessPhase: phase,
+    sourceSuccessStatus: status,
     sourceFailurePhase: "review",
   });
   clean.push(value.dispose);
@@ -277,6 +278,79 @@ describe("DevSquad ADO comment feedback routing", () => {
     });
     expect(f.authorizeRoute).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["host-review", "ready", false],
+    ["host-review", "ready", true],
+    ["review", "cancelled", false],
+    ["review", "cancelled", true],
+  ] as const)(
+    "requires clarification for a phase command in %s/%s (override: %s)",
+    async (phase, status, override) => {
+      const f = await routedFixture(phase, status);
+      const before = await f.ledger.readRecord(137);
+      const selectRoute = vi.fn(async () => ({
+        state: "ignored" as const,
+        reason: "not-a-command" as const,
+        route: null,
+      }));
+      const request = {
+        ...f.request,
+        evidence: [{ ...f.evidence[0]!, body: "/DevSquad route plan" }],
+      };
+      expect(
+        await runDevSquadAdoCommentFeedback(request, {
+          ...f.dependencies,
+          ...(override ? { selectRoute } : {}),
+        }),
+      ).toMatchObject({
+        state: "blocked",
+        reason: "clarification-required",
+        phase: null,
+      });
+      expect(selectRoute).not.toHaveBeenCalled();
+      expect(f.authorizeRoute).not.toHaveBeenCalled();
+      expect(f.authorizePhase).not.toHaveBeenCalled();
+      expect(f.prepare).not.toHaveBeenCalled();
+      expect(f.execute).not.toHaveBeenCalled();
+      expect(await f.ledger.readRecord(137)).toEqual(before);
+    },
+  );
+
+  it.each(["Please address the feedback.", "/devsquad cancel"])(
+    "requires clarification for a normalized phase command with original text %j",
+    async (body) => {
+      const f = await fixture();
+      const before = await f.ledger.readRecord(137);
+      f.normalizeFeedback.mockImplementationOnce(async (request) => ({
+        kind: "normalized",
+        request,
+        content: "/devsquad plan",
+        normalizerId: "host-normalizer",
+        immutableEvidenceId: "normalized-feedback-evidence",
+      }));
+      const selectRoute = vi.fn(async () => ({
+        state: "routed" as const,
+        reason: "routed" as const,
+        route: null,
+        control: "cancel" as const,
+      }));
+
+      expect(
+        await runDevSquadAdoCommentFeedback(
+          { ...f.request, evidence: [{ ...f.evidence[0]!, body }] },
+          { ...f.dependencies, selectRoute },
+        ),
+      ).toMatchObject({
+        state: "blocked",
+        reason: "clarification-required",
+        phase: null,
+      });
+      expect(selectRoute).not.toHaveBeenCalled();
+      expect(f.authorizeRoute).not.toHaveBeenCalled();
+      expect(await f.ledger.readRecord(137)).toEqual(before);
+    },
+  );
 
   it("supports host route-selector override injection", async () => {
     const f = await routedFixture();

@@ -119,7 +119,9 @@ const freeformVocabulary: ReadonlyArray<{
 const prohibitedAuthorityPattern =
   /\b(merge|auto-merge|close (?:pr|pull request|issue|work item)|ship now)\b/i;
 
-function parseSlash(text: string): DevSquadAdoRoutePhase | null {
+export function parseFeedbackPhaseCommand(
+  text: string,
+): DevSquadAdoRoutePhase | null {
   const command = text.trim().toLowerCase();
   if (!command.startsWith("/devsquad")) return null;
   return slashVocabulary[command] ?? null;
@@ -212,7 +214,7 @@ export function routeDevSquadAdoFeedbackPhase(
   if (input.ledger.status !== "ready")
     return { state: "blocked", reason: "status-illegal", route: null };
 
-  const slash = parseSlash(input.text);
+  const slash = parseFeedbackPhaseCommand(input.text);
   if (slash !== null) {
     if (!transitionTable[input.ledger.phase].includes(slash))
       return { state: "blocked", reason: "transition-illegal", route: null };
