@@ -314,7 +314,138 @@ const readinessEvaluatesPolicy = (
 ) =>
   provider === "ado"
     ? name.startsWith(adoHumanGatePrefix)
-    : name === "last-push-approval";
+    : name === "last-push-approval" || name === "code-owner-review";
+
+export type PrCodeOwnerApproval = {
+  state: "satisfied" | "pending" | "unknown";
+  reason?: string;
+};
+
+const escapeRegex = (text: string) => text.replace(/[.+^${}()|]/g, "\\$&");
+
+/**
+ * Translates one CODEOWNERS pattern (gitignore-like, per GitHub docs) to a
+ * matcher, or null for syntax this host does not evaluate. A pattern with a
+ * leading or inner slash is root-relative; otherwise it matches at any depth.
+ * A trailing slash matches only a directory's contents. A final segment
+ * without wildcards also matches its descendants; `docs/*` does not.
+ */
+export function codeOwnersPatternMatcher(
+  pattern: string,
+): ((path: string) => boolean) | null {
+  if (!pattern || /[!\[\]\\?]/.test(pattern)) return null;
+  const directory = pattern.endsWith("/");
+  let body = directory ? pattern.slice(0, -1) : pattern;
+  if (!body || body === "/") return null;
+  const anchored = body.startsWith("/") || body.includes("/");
+  body = body.replace(/^\//, "");
+  if (body.split("/").some((segment) => segment === "")) return null;
+  const segments = body.split("/");
+  const last = segments[segments.length - 1]!;
+  let regex = "";
+  segments.forEach((segment, index) => {
+    const final = index === segments.length - 1;
+    if (segment === "**") {
+      regex += final ? ".*" : "(?:.*/)?";
+      return;
+    }
+    if (segment.includes("**")) {
+      regex += escapeRegex(segment)
+        .replaceAll("**", ".*")
+        .replaceAll(/(?<!\.)\*/g, "[^/]*");
+    } else regex += escapeRegex(segment).replaceAll("*", "[^/]*");
+    if (!final) regex += "/";
+  });
+  const suffix = directory ? "/.+" : last.includes("*") ? "" : "(?:/.+)?";
+  const compiled = new RegExp(
+    `^${anchored ? "" : "(?:.*/)?"}${regex}${suffix}$`,
+  );
+  return (path) => compiled.test(path);
+}
+
+const codeOwnersErrorsSchema = z.object({ errors: z.array(z.unknown()) });
+const prFileSchema = z.object({
+  filename: z.string().min(1),
+  previous_filename: z.string().min(1).optional(),
+});
+
+/**
+ * GitHub "require review from code owners" for individual owners. Every
+ * changed path (renames under both names) whose deciding CODEOWNERS line has
+ * owners needs a counted approval from one of those users. Team or email
+ * owners, unsupported syntax, reported CODEOWNERS errors and incomplete file
+ * lists are unknown, never satisfied.
+ */
+export function classifyPrCodeOwnerApproval(input: {
+  codeowners: string | null;
+  errors: unknown;
+  files: unknown;
+  approvals: readonly { login: string }[];
+}): PrCodeOwnerApproval {
+  const unknown = (reason: string) => ({ state: "unknown" as const, reason });
+  if (input.codeowners === null)
+    return unknown("CODEOWNERS file unavailable on the base revision");
+  const errors = codeOwnersErrorsSchema.safeParse(input.errors);
+  if (!errors.success || errors.data.errors.length)
+    return unknown("CODEOWNERS errors unavailable or reported");
+  const rules: {
+    match: (path: string) => boolean;
+    users: string[];
+    unresolved: boolean;
+  }[] = [];
+  for (const raw of input.codeowners.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const tokens = line.split(/\s+/);
+    const comment = tokens.findIndex((token) => token.startsWith("#"));
+    const [pattern, ...owners] =
+      comment === -1 ? tokens : tokens.slice(0, comment);
+    const match = codeOwnersPatternMatcher(pattern!);
+    if (!match) return unknown("CODEOWNERS pattern syntax not evaluated");
+    const users: string[] = [];
+    let unresolved = false;
+    for (const owner of owners)
+      if (/^@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(owner))
+        users.push(owner.slice(1).toLowerCase());
+      // Teams need org membership reads; emails need a private mapping.
+      else if (/^@[^/\s]+\/[^/\s]+$/.test(owner) || owner.includes("@"))
+        unresolved = true;
+      else return unknown("CODEOWNERS owner syntax not evaluated");
+    rules.push({ match, users, unresolved });
+  }
+  const files = z.array(prFileSchema).safeParse(input.files);
+  if (!files.success) return unknown("changed files unavailable or truncated");
+  const approved = new Set(
+    input.approvals.map((approval) => approval.login.toLowerCase()),
+  );
+  let uncovered = 0;
+  let unresolved = false;
+  const paths = new Set(
+    files.data.flatMap((file) =>
+      file.previous_filename
+        ? [file.filename, file.previous_filename]
+        : [file.filename],
+    ),
+  );
+  for (const path of paths) {
+    // The last matching line decides ownership.
+    const rule = [...rules]
+      .reverse()
+      .find((candidate) => candidate.match(path));
+    if (!rule || (!rule.users.length && !rule.unresolved)) continue;
+    if (rule.users.some((user) => approved.has(user))) continue;
+    if (rule.unresolved) unresolved = true;
+    else uncovered++;
+  }
+  if (unresolved)
+    return unknown("a changed path is owned by a team or email code owner");
+  return uncovered
+    ? {
+        state: "pending",
+        reason: `code owner approval missing for ${uncovered} changed path(s)`,
+      }
+    : { state: "satisfied" };
+}
 
 const adoReviewerSchema = z.object({
   id: adoId,
@@ -569,6 +700,8 @@ export interface PrReadinessInput {
   humanApproval: ReturnType<typeof classifyPrHumanApproval>;
   /** Required when the hub names `last-push-approval` as an unknown policy. */
   lastPushApproval?: PrLastPushApproval;
+  /** Required when the hub names `code-owner-review` as an unknown policy. */
+  codeOwnerApproval?: PrCodeOwnerApproval;
   localValidation: unknown;
   agentEvidence?: readonly unknown[];
   expectations?: PrReadinessExpectations;
@@ -657,6 +790,16 @@ export function evaluatePrReadiness(
         reasons.unknown.push(lastPush.reason ?? "latest push approval unknown");
       else if (lastPush.state === "pending")
         reasons.pending.push(lastPush.reason ?? "latest push approval pending");
+    }
+    if (unknownPolicies.includes("code-owner-review")) {
+      const owners = input.codeOwnerApproval ?? {
+        state: "unknown" as const,
+        reason: "code owner approval not observed",
+      };
+      if (owners.state === "unknown")
+        reasons.unknown.push(owners.reason ?? "code owner approval unknown");
+      else if (owners.state === "pending")
+        reasons.pending.push(owners.reason ?? "code owner approval pending");
     }
     if (humanStop(hub.labels))
       reasons.blocked.push("hub requires human intervention");
@@ -859,6 +1002,85 @@ async function readReviewRequirement(
   }
 }
 
+const notFound = (error: unknown) =>
+  error instanceof Error && /\b404\b/.test(error.message);
+const codeOwnerFileLimit = 3 * 1024 * 1024;
+const codeOwnerFilePages = 10;
+
+/** GET-only code-owner evidence at the exact base revision; gaps stay null. */
+async function readCodeOwnerEvidence(
+  transport: OrchestrationHubTransport,
+  base: string,
+  number: number,
+  baseRevision: string,
+  signal: AbortSignal,
+) {
+  let codeowners: string | null = null;
+  // GitHub uses the first of .github/, root and docs/ on the base branch.
+  for (const location of [
+    ".github/CODEOWNERS",
+    "CODEOWNERS",
+    "docs/CODEOWNERS",
+  ]) {
+    try {
+      const file = z
+        .object({
+          type: z.literal("file"),
+          encoding: z.literal("base64"),
+          size: z
+            .number()
+            .int()
+            .nonnegative()
+            .max(codeOwnerFileLimit - 1),
+          content: z.string(),
+        })
+        .safeParse(
+          await transport(
+            `${base}/contents/${location}?ref=${baseRevision}`,
+            signal,
+          ),
+        );
+      if (file.success)
+        codeowners = Buffer.from(file.data.content, "base64").toString("utf8");
+      break;
+    } catch (error) {
+      if (!notFound(error)) break;
+    }
+  }
+  let errors: unknown = null;
+  try {
+    errors = await transport(
+      `${base}/codeowners/errors?ref=${baseRevision}`,
+      signal,
+    );
+  } catch {
+    errors = null;
+  }
+  let files: unknown[] | null = [];
+  try {
+    for (let page = 1; ; page++) {
+      const value = await transport(
+        `${base}/pulls/${number}/files?per_page=100&page=${page}`,
+        signal,
+      );
+      if (!Array.isArray(value)) {
+        files = null;
+        break;
+      }
+      files.push(...value);
+      if (value.length < 100) break;
+      // Refuse a possibly truncated list rather than judge a subset.
+      if (page === codeOwnerFilePages) {
+        files = null;
+        break;
+      }
+    }
+  } catch {
+    files = null;
+  }
+  return { codeowners, errors, files };
+}
+
 async function readOnce(
   transport: OrchestrationHubTransport,
   project: OrchestrationProject,
@@ -870,8 +1092,10 @@ async function readOnce(
   const number = project.hub.pullRequest;
   let pr: PrReadinessInput["pr"] = null;
   let headRepository: string | undefined;
+  let baseRevision: string | null = null;
   try {
     const raw = obj(await transport(`${base}/pulls/${number}`, signal));
+    baseRevision = sha.safeParse(obj(raw.base).sha).data ?? null;
     const head = obj(raw.head);
     const repo = z.object({ full_name: z.string() }).safeParse(head.repo);
     headRepository = repo.data?.full_name;
@@ -994,6 +1218,32 @@ async function readOnce(
         })),
       })
     : undefined;
+  const owners = {
+    codeowners: null as string | null,
+    errors: null as unknown,
+    files: null as unknown,
+  };
+  if (
+    pr &&
+    baseRevision &&
+    checks?.unknownPolicies?.includes("code-owner-review")
+  )
+    Object.assign(
+      owners,
+      await readCodeOwnerEvidence(
+        transport,
+        base,
+        number,
+        baseRevision,
+        signal,
+      ),
+    );
+  const codeOwnerApproval = pr
+    ? classifyPrCodeOwnerApproval({
+        ...owners,
+        approvals: humanApproval.approvals,
+      })
+    : undefined;
   const fingerprint = digest({
     pr,
     checks,
@@ -1001,6 +1251,8 @@ async function readOnce(
     configuredCount,
     authorization,
     pushActivity,
+    baseRevision,
+    owners,
   });
   return {
     pr,
@@ -1008,6 +1260,7 @@ async function readOnce(
     checks,
     humanApproval,
     lastPushApproval,
+    codeOwnerApproval,
     fingerprint,
   };
 }
@@ -1075,6 +1328,7 @@ export async function observeGitHubPrReadiness(options: {
     checks: second.checks,
     humanApproval: second.humanApproval,
     lastPushApproval: second.lastPushApproval,
+    codeOwnerApproval: second.codeOwnerApproval,
     localValidation: options.localValidation,
     agentEvidence:
       modelBinding === undefined || modelBound
