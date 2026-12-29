@@ -215,7 +215,14 @@ on that exact head. When the branch requires approval of the most recent push,
 that approval must come from someone other than the latest pusher. When code-owner
 review is required, each changed path needs an approval from an individual code
 owner; team- or email-owned paths and other unevaluated policies keep readiness
-`unknown`. ADO sources with
+`unknown`. A target branch without branch protection makes the review policy
+unknown, so readiness stays `unknown` by default. A trusted host may set
+`readiness.unprotectedTarget` to exactly the GitHub source repository and change
+request target branch. The protection read must still return 404, the branch
+read must report it unprotected, and the applicable-rules read must return no
+rules. Readiness then requires one authorized human approval from someone other
+than the author on the exact head; agent evidence never counts. Permission,
+transport or malformed responses still keep readiness `unknown`. ADO sources with
 Azure CLI authentication can opt into a readiness-only follow-up
 (`reviewComments: "none"`, `readiness.ado`) that validates and observes the
 exact head read-only, counting only configured approver identities, within a

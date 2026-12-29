@@ -1,5 +1,8 @@
 import { z } from "zod";
-import type { OrchestrationHubTransport } from "./MultiProjectHubs.js";
+import type {
+  GitHubUnprotectedTarget,
+  OrchestrationHubTransport,
+} from "./MultiProjectHubs.js";
 import { digest, type OrchestrationProject } from "./MultiProjectProtocol.js";
 import type { GithubAccountAuthentication } from "./OrchestrationGithubAccount.js";
 import type { GithubWorkflowTransport } from "./OrchestrationGithubWorkflow.js";
@@ -432,6 +435,8 @@ export interface NativePrReadinessStepOptions {
    * for exactly this head and base is attached as information only.
    */
   riskTargetRevision?: string;
+  /** Trusted #151 opt-in for this exact repository/base without protection. */
+  unprotectedTarget?: GitHubUnprotectedTarget;
   comment: boolean;
   signal: AbortSignal;
 }
@@ -491,6 +496,9 @@ export async function runNativePrReadinessStep(
       options.headRevision,
     ),
     expectations: { headRevision: options.headRevision },
+    ...(options.unprotectedTarget
+      ? { unprotectedTarget: options.unprotectedTarget }
+      : {}),
     reviewerModelBinding: options.reviewerModelBinding,
     onReviewerModelBinding: () => {
       modelBound = true;
