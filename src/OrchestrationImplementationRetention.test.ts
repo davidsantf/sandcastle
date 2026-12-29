@@ -542,6 +542,60 @@ it("probes the real original Copilot process: holds while it lives, retains once
     f.store.close();
   }
 });
+// PID 4 is the Windows System process; unelevated probes are denied.
+const nativeDenied = (() => {
+  if (process.platform !== "win32") return false;
+  try {
+    process.kill(4, 0);
+    return false;
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "EPERM";
+  }
+})();
+it("never treats a permission-denied original Copilot process probe as exited", async () => {
+  const f = await fixture();
+  try {
+    const retentionKey = implementationRetentionKey(
+      f.config.id,
+      f.evidence.proposalId,
+    );
+    const head = () => f.gitAt(f.worktree, "rev-parse", "HEAD");
+    const before = head();
+    const refused = async (
+      evidence: typeof f.evidence,
+      code: "EPERM" | "EACCES",
+    ) => {
+      await expect(
+        retainInterruptedWorkspaceImplementation(f.database, evidence),
+      ).rejects.toMatchObject({ code });
+      expect(f.store.read(retentionKey).value).toBeNull();
+      expect(head()).toBe(before);
+      expect(
+        fs.readFileSync(path.join(f.worktree, "src", "code.ts"), "utf8"),
+      ).toBe("partially edited\n");
+    };
+    for (const code of ["EPERM", "EACCES"] as const) {
+      vi.mocked(process.kill).mockImplementation(() => {
+        throw Object.assign(new Error(`kill ${code}`), { code });
+      });
+      await refused(f.evidence, code);
+    }
+    vi.mocked(process.kill).mockRestore();
+    if (nativeDenied) {
+      const deniedPath = path.join(
+        path.dirname(f.processPath),
+        f.evidence.processLogFilename.replace(/-\d+\.log$/, "-4.log"),
+      );
+      fs.renameSync(f.processPath, deniedPath);
+      await refused(
+        { ...f.evidence, processLogFilename: path.basename(deniedPath) },
+        "EPERM",
+      );
+    }
+  } finally {
+    f.store.close();
+  }
+});
 it("continues from the retained bytes only on a newly revisioned identical scope and fresh plan approval", async () => {
   const f = await fixture();
   try {

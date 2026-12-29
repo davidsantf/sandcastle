@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import {
   OrchestrationWorkspaceStore,
   initializeWorkspace,
@@ -643,6 +643,69 @@ it.each(["ordered", "asynchronous-shutdown"])(
       ).toEqual(result.planningSettlement);
       expect(f.store.read(f.evidence.launchKey)).toEqual(launch);
     } finally {
+      f.store.close();
+    }
+  },
+);
+
+// PID 4 is the Windows System process; unelevated probes are denied.
+const nativeDenied = (() => {
+  if (process.platform !== "win32") return false;
+  try {
+    process.kill(4, 0);
+    return false;
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "EPERM";
+  }
+})();
+
+it.each([
+  "live",
+  "EPERM",
+  "EACCES",
+  ...(nativeDenied ? (["native-denied"] as const) : []),
+] as const)(
+  "never treats an active or permission-denied original Copilot process as exited: %s",
+  async (probe) => {
+    const f = await catalogFixture();
+    try {
+      const pid = { live: process.pid, "native-denied": 4 }[
+        probe as "live" | "native-denied"
+      ];
+      if (pid !== undefined) {
+        const probedPath = path.join(
+          f.root,
+          `process-1794428414062-${pid}.log`,
+        );
+        fs.copyFileSync(f.diagnosticPath, probedPath);
+        f.evidence.catalogLog.path = probedPath;
+      } else {
+        const kill = process.kill.bind(process);
+        vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+          if (target === 2147483647 && signal === 0)
+            throw Object.assign(new Error(`kill ${probe}`), { code: probe });
+          return kill(target, signal);
+        });
+      }
+      const launch = f.store.read(f.evidence.launchKey);
+      const attempt = reconcileUnstartedWorkspacePlanning(f.store, f.evidence);
+      if (probe === "live")
+        await expect(attempt).rejects.toThrow(
+          "Original Copilot process may still be active",
+        );
+      else
+        await expect(attempt).rejects.toMatchObject({
+          code: probe === "native-denied" ? "EPERM" : probe,
+        });
+      expect(f.store.read(f.evidence.launchKey)).toEqual(launch);
+      expect(
+        f.queue.get(f.evidence.proposalId).proposal.planningSettlement,
+      ).toBeUndefined();
+      expect(
+        f.store.read(`planning-settlement/${f.evidence.proposalId}`).value,
+      ).toBeNull();
+    } finally {
+      vi.restoreAllMocks();
       f.store.close();
     }
   },
