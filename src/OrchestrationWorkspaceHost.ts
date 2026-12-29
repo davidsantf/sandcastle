@@ -32,8 +32,16 @@ import {
 } from "./OrchestrationProposal.js";
 import {
   createGithubWorkflow,
+  githubWorkflowTransport,
   type GithubWorkflowTransport,
 } from "./OrchestrationGithubWorkflow.js";
+import { adoReadinessTransport } from "./OrchestrationPrReadinessWorker.js";
+import {
+  deliveryCapacity,
+  releaseTerminalDeliveries,
+  type DeliveryPullRequestState,
+} from "./OrchestrationActiveDeliveries.js";
+import { z } from "zod";
 import { noSandbox } from "./sandboxes/no-sandbox.js";
 import { createOrchestrationAzureCliReadTransport } from "./OrchestrationAzureCliTransport.js";
 import { digest } from "./MultiProjectProtocol.js";
@@ -388,6 +396,59 @@ export async function inspectWorkspaceReadiness(
   };
 }
 
+/** GET-only PR state for delivery release; anything ambiguous throws. */
+export async function readDeliveryPullRequestState(
+  configuration: WorkspaceConfiguration,
+  transport: (
+    source: WorkspaceDiscoverySource,
+  ) => OrchestrationDiscoveryTransport | undefined,
+  github: GithubWorkflowTransport | undefined,
+  proposal: OrchestrationProposal,
+  pullRequest: number,
+  signal: AbortSignal,
+): Promise<DeliveryPullRequestState> {
+  const source = configuration.discovery.find(
+    (value) =>
+      value.id === proposal.source.sourceId &&
+      value.projectId === proposal.source.projectId,
+  );
+  if (source?.hub.kind === "github") {
+    if (source.authentication?.kind !== "github-cli")
+      throw new Error("PR state requires the exact GitHub source account");
+    const pr = z
+      .object({ state: z.enum(["open", "closed"]), merged: z.boolean() })
+      .parse(
+        await (github ?? githubWorkflowTransport)(
+          `repos/${source.hub.repository}/pulls/${pullRequest}`,
+          "GET",
+          undefined,
+          signal,
+          source.authentication,
+        ),
+      );
+    if (pr.merged) return "merged";
+    return pr.state;
+  }
+  if (source?.hub.kind === "ado") {
+    const ado = transport(source);
+    if (!ado) throw new Error("ADO PR state transport unavailable");
+    const pr = z
+      .object({ status: z.enum(["active", "completed", "abandoned"]) })
+      .parse(
+        await adoReadinessTransport(ado)(
+          `https://dev.azure.com/${encodeURIComponent(source.hub.organization)}/${encodeURIComponent(source.hub.project)}/_apis/git/repositories/${encodeURIComponent(source.hub.repository)}/pullrequests/${pullRequest}?api-version=7.1`,
+          signal,
+        ),
+      );
+    return pr.status === "active"
+      ? "open"
+      : pr.status === "completed"
+        ? "merged"
+        : "closed";
+  }
+  throw new Error("PR state source unavailable");
+}
+
 export function createWorkspaceNativeTick(
   options: {
     transport?: (
@@ -463,21 +524,53 @@ export function createWorkspaceNativeTick(
         ],
       };
     if (configuration.focus.mode === "execute") {
-      const followup = retained.find((lifecycle) =>
-        lifecycle.tasks.some(
-          (task) =>
-            task.pullRequest &&
-            configuration.runtime.changeRequests?.some(
-              (rule) =>
-                rule.followup?.pullRequests.includes(task.pullRequest!) &&
-                rule.sourceId ===
-                  readNativeDispatchBinding(
-                    context.store,
-                    configuration.id,
-                    lifecycle.proposalId,
-                  ).proposal.source.sourceId,
+      const admitted = createOrchestrationProposalQueue({
+        store: context.store,
+        namespace: configuration.id,
+      })
+        .list()
+        .map((entry) => entry.proposal);
+      diagnostics.push(
+        ...(await releaseTerminalDeliveries({
+          store: context.store,
+          namespace: configuration.id,
+          focus: configuration.focus,
+          proposals: admitted,
+          pullRequest: (id) =>
+            retained
+              .find((lifecycle) => lifecycle.proposalId === id)
+              ?.tasks.find((task) => task.pullRequest)?.pullRequest,
+          readState: (proposal, pullRequest, abort) =>
+            readDeliveryPullRequestState(
+              configuration,
+              transport,
+              options.githubWorkflowTransport,
+              proposal,
+              pullRequest,
+              abort,
             ),
-        ),
+          signal,
+        })),
+      );
+    }
+    if (configuration.focus.mode === "execute") {
+      const followup = retained.find(
+        (lifecycle) =>
+          !lifecycle.released &&
+          lifecycle.tasks.some(
+            (task) =>
+              task.pullRequest &&
+              configuration.runtime.changeRequests?.some(
+                (rule) =>
+                  rule.followup?.pullRequests.includes(task.pullRequest!) &&
+                  rule.sourceId ===
+                    readNativeDispatchBinding(
+                      context.store,
+                      configuration.id,
+                      lifecycle.proposalId,
+                    ).proposal.source.sourceId,
+              ),
+          ),
       );
       if (followup) {
         const worker = runWorkspacePrWorker(context, followup.proposalId, {
@@ -683,8 +776,10 @@ export function createWorkspaceNativeTick(
     }
     const lifecycles = dispatcher.summaries();
     if (
-      lifecycles.some((run) =>
-        run.tasks.some((task) => task.status !== "completed"),
+      lifecycles.some(
+        (run) =>
+          !run.released &&
+          run.tasks.some((task) => task.status !== "completed"),
       )
     ) {
       diagnostics.push(
@@ -707,6 +802,18 @@ export function createWorkspaceNativeTick(
           : {}),
       })),
       lifecycles,
+      deliveryCapacity: (({ max, active, queued }) => ({
+        max,
+        active,
+        queued,
+      }))(
+        deliveryCapacity(
+          context.store,
+          configuration.id,
+          configuration.focus,
+          result.proposals.map(({ proposal }) => proposal),
+        ),
+      ),
       diagnostics: [...new Set(diagnostics)],
       ...(readiness ? { readiness } : {}),
     };

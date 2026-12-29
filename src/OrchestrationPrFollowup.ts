@@ -1,3 +1,4 @@
+import { readDeliveryRelease } from "./OrchestrationActiveDeliveries.js";
 import { execFile, type ExecFileOptions } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
@@ -262,6 +263,8 @@ export async function runWorkspacePrFollowup(
       config.id,
       command.proposalId,
     );
+    if (readDeliveryRelease(store, config.id, command.proposalId))
+      throw new Error("Native delivery was released; no further effects");
     const project = catalog.projects[0]!;
     const source = config.discovery.find(
       (entry) => entry.id === proposal.source.sourceId,
