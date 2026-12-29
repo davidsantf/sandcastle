@@ -38,11 +38,15 @@ import {
 import { runNativeLocalValidation } from "./OrchestrationNativeValidation.js";
 import { reviewerModelFamilyReadinessEvidence } from "./OrchestrationPrReadiness.js";
 import {
+  adoReadinessTransport,
   produceFailBeforeFixReadinessEvidence,
+  runNativeAdoPrReadinessStep,
   runNativePrReadinessStep,
   writePrReadinessEvidence,
 } from "./OrchestrationPrReadinessWorker.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
+import { createOrchestrationAzureCliReadTransport } from "./OrchestrationAzureCliTransport.js";
+import type { OrchestrationDiscoveryTransport } from "./OrchestrationDiscovery.js";
 import { OrchestrationWorkspaceStore } from "./OrchestrationWorkspace.js";
 import type { run } from "./run.js";
 
@@ -419,6 +423,162 @@ function processGone(pid: number) {
   }
 }
 
+/**
+ * ADO follow-up is readiness-only (#35 slice 5): validate the exact head once,
+ * observe read-only and retain the record. No feedback repair, push, comment,
+ * thread, vote, completion or merge.
+ */
+async function runAdoPrReadinessPass(
+  context: WorkspaceNativeTickContext,
+  proposalId: string,
+  adoTransport: OrchestrationDiscoveryTransport | undefined,
+  input: {
+    binding: ReturnType<typeof readNativeDispatchBinding>;
+    source: WorkspaceNativeTickContext["configuration"]["discovery"][number];
+    rule:
+      | NonNullable<
+          WorkspaceNativeTickContext["configuration"]["runtime"]["changeRequests"]
+        >[number]
+      | undefined;
+    controlChanged: () => boolean;
+    signal: AbortSignal;
+  },
+) {
+  const { configuration: config, store } = context;
+  const { binding, source, rule, signal } = input;
+  const { proposal, task, catalog } = binding;
+  const policy = rule?.followup?.readiness?.ado;
+  if (
+    source.hub.kind !== "ado" ||
+    source.authentication?.kind !== "azure-cli" ||
+    rule?.followup?.reviewComments !== "none" ||
+    !policy
+  )
+    throw new Error(
+      "ADO PR follow-up requires the readiness-only Azure CLI policy",
+    );
+  const journal = new MultiProjectJournal(context.journalPath!);
+  let pullRequest: number | undefined;
+  try {
+    pullRequest = journal
+      .states(catalog.id)
+      .find((state) => state.key === taskKey(task))?.pullRequest;
+  } finally {
+    journal.close();
+  }
+  if (!pullRequest || !rule.followup!.pullRequests.includes(pullRequest))
+    return { state: "disabled" as const };
+  if (input.controlChanged())
+    return {
+      state: "paused" as const,
+      diagnostic: "Service control changed; no ADO readiness observation",
+    };
+  const project = catalog.projects.find((value) => value.id === task.projectId);
+  if (
+    !project ||
+    project.hub.kind !== "ado" ||
+    project.hub.organization !== source.hub.organization ||
+    project.hub.project !== source.hub.project ||
+    project.hub.repository !== source.hub.repository
+  )
+    throw new Error("Readiness requires the exact bound project");
+  const transport =
+    adoTransport ??
+    createOrchestrationAzureCliReadTransport(source.authentication);
+  const read = adoReadinessTransport(transport);
+  const prUrl = `https://dev.azure.com/${encodeURIComponent(source.hub.organization)}/${encodeURIComponent(source.hub.project)}/_apis/git/repositories/${encodeURIComponent(source.hub.repository)}/pullrequests/${pullRequest}?api-version=7.1`;
+  const prSchema = z.object({
+    status: z.string(),
+    lastMergeSourceCommit: z.object({ commitId: z.string() }),
+    sourceRefName: z.string(),
+    targetRefName: z.string(),
+  });
+  const current = async () =>
+    prSchema.parse(
+      await read(
+        prUrl,
+        AbortSignal.any([signal, AbortSignal.timeout(policy.deadlineMs)]),
+      ),
+    );
+  let pr;
+  try {
+    pr = await current();
+  } catch {
+    signal.throwIfAborted();
+    return {
+      state: "waiting" as const,
+      diagnostic: "ADO PR head unobservable; readiness not evaluated",
+    };
+  }
+  if (pr.status === "completed")
+    return { state: "merged" as const, diagnostic: "ADO PR completed" };
+  if (pr.status !== "active")
+    return {
+      state: "blocked" as const,
+      diagnostic: `ADO PR is ${pr.status}; readiness not evaluated`,
+    };
+  if (
+    pr.sourceRefName !== `refs/heads/${task.branch}` ||
+    pr.targetRefName !== `refs/heads/${rule.targetBranch}`
+  )
+    return {
+      state: "blocked" as const,
+      diagnostic:
+        "ADO PR branch binding differs from the registered change request",
+    };
+  const head = pr.lastMergeSourceCommit.commitId;
+  const step = await runNativeAdoPrReadinessStep({
+    store,
+    namespace: config.id,
+    proposalId,
+    project: { ...project, hub: { ...project.hub, pullRequest } },
+    transport,
+    headRevision: head,
+    headRef: task.branch,
+    baseRef: rule.targetBranch,
+    authorizedApprovers: policy.authorizedApprovers,
+    deadlineMs: policy.deadlineMs,
+    signal,
+    validate: (revision) =>
+      runNativeLocalValidation({
+        configuration: config,
+        proposalId: `${proposal.id}/pr-ready/${revision}`,
+        projectId: project.id,
+        repositoryRoot: project.repositoryRoot,
+        revision,
+        signal,
+        store,
+        assertCurrent: async () => {
+          if ((await current()).lastMergeSourceCommit.commitId !== revision)
+            throw new Error("PR head changed before readiness validation");
+        },
+        write(validationKey, value, kind) {
+          const held = store.read(validationKey);
+          if (
+            !store.compareAndSwap(validationKey, held.version, value, {
+              kind,
+              at: new Date().toISOString(),
+            })
+          )
+            throw new Error("Readiness validation conflict");
+        },
+      }),
+  });
+  // Readiness is an observation; it never approves, merges or closes.
+  return {
+    state:
+      step.readiness.state === "ready"
+        ? ("ready" as const)
+        : ("waiting" as const),
+    diagnostic:
+      step.readiness.state === "ready"
+        ? "Exact-head readiness observed; human approval remains the only merge gate"
+        : "ADO readiness observed; PR is not declared complete",
+    readiness: step.readiness,
+    readinessComment: step.comment,
+  };
+}
+
 export async function runWorkspacePrWorker(
   context: WorkspaceNativeTickContext,
   proposalId: string,
@@ -432,6 +592,8 @@ export async function runWorkspacePrWorker(
       signal: AbortSignal,
     ) => Promise<void>;
     checkFeedback?: typeof checkNativePrFeedback;
+    /** Identity-bound ADO read transport; defaults to the source's Azure CLI identity. */
+    ado?: OrchestrationDiscoveryTransport;
   } = {},
 ) {
   if (!context.journalPath)
@@ -457,6 +619,14 @@ export async function runWorkspacePrWorker(
   const rule = config.runtime.changeRequests?.find(
     (value) => value.sourceId === source?.id,
   );
+  if (source?.hub.kind === "ado")
+    return runAdoPrReadinessPass(context, proposalId, options.ado, {
+      binding,
+      source,
+      rule,
+      controlChanged,
+      signal,
+    });
   if (
     source?.hub.kind !== "github" ||
     source.authentication?.kind !== "github-cli"

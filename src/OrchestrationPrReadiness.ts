@@ -3,6 +3,7 @@ import {
   adoHumanGatePrefix,
   adoMinimumReviewersPolicyType,
   adoRequiredReviewersPolicyType,
+  createAdoOrchestrationHub,
   createGitHubOrchestrationHub,
   type OrchestrationHubTransport,
 } from "./MultiProjectHubs.js";
@@ -1086,5 +1087,201 @@ export async function observeGitHubPrReadiness(options: {
     expectations: options.expectations,
     observationDigest: second.pr ? second.fingerprint : null,
     observationChanged: first.fingerprint !== second.fingerprint,
+  });
+}
+
+const adoPrStateSchema = z.object({
+  status: z.enum(["active", "completed", "abandoned"]),
+  lastMergeSourceCommit: z.object({ commitId: z.string() }),
+  sourceRefName: z.string().startsWith("refs/heads/"),
+  targetRefName: z.string().startsWith("refs/heads/"),
+  createdBy: z.object({ id: adoId }),
+});
+
+export const adoReadinessDeadlineReason =
+  "ADO readiness observation deadline exceeded";
+
+/** Rejects as soon as the signal aborts, even if the transport ignores it. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal) {
+  return new Promise<T>((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason);
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", abort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", abort);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function readAdoOnce(
+  transport: OrchestrationHubTransport,
+  project: OrchestrationProject,
+  authorizedApprovers: ReadonlySet<string>,
+  signal: AbortSignal,
+) {
+  if (project.hub.kind !== "ado" || !project.hub.pullRequest)
+    throw new Error("ADO PR binding required");
+  const hub = project.hub;
+  const base = `https://dev.azure.com/${encodeURIComponent(hub.organization)}/${encodeURIComponent(hub.project)}`;
+  const prUrl = `${base}/_apis/git/repositories/${encodeURIComponent(hub.repository)}/pullrequests/${hub.pullRequest}`;
+  let raw: unknown = null;
+  let pr: PrReadinessInput["pr"] = null;
+  try {
+    raw = await transport(`${prUrl}?api-version=7.1`, signal);
+    const parsed = adoPrStateSchema.parse(raw);
+    pr = {
+      state: parsed.status === "active" ? "open" : "closed",
+      merged: parsed.status === "completed",
+      headRevision: parsed.lastMergeSourceCommit.commitId,
+      headRef: parsed.sourceRefName.slice("refs/heads/".length),
+      baseRef: parsed.targetRefName.slice("refs/heads/".length),
+      authorId: parsed.createdBy.id.toLowerCase(),
+    };
+  } catch {
+    pr = null;
+  }
+  // The classifier judges exactly the PR, policies and iteration the hub read.
+  const seen: { pr?: unknown; policies?: unknown; iterations?: unknown } = {};
+  const checks = pr
+    ? await createAdoOrchestrationHub(async (url, hubSignal) => {
+        const value = await transport(url, hubSignal);
+        if (url === `${prUrl}?api-version=7.1`) seen.pr = value;
+        else if (url.startsWith(`${base}/_apis/git/policy/configurations?`))
+          seen.policies = value;
+        else if (url.startsWith(`${prUrl}/iterations?`))
+          seen.iterations = value;
+        return value;
+      })(project, signal, {
+        sourceBranch: pr.headRef,
+        targetBranch: pr.baseRef,
+      })
+    : null;
+  const iterations = z
+    .object({ value: z.array(z.object({ id: z.number() }).passthrough()) })
+    .safeParse(seen.iterations);
+  const latestIteration = iterations.success
+    ? [...iterations.data.value].sort((a, b) => b.id - a.id)[0]
+    : undefined;
+  const policies = z
+    .object({ value: z.array(z.unknown()) })
+    .safeParse(seen.policies);
+  const reviewers = z
+    .object({ reviewers: z.array(z.object({ id: z.string() }).passthrough()) })
+    .safeParse(seen.pr);
+  const authorization: Record<string, PrReviewerAuthorization> = {};
+  for (const reviewer of reviewers.data?.reviewers ?? []) {
+    const id = reviewer.id.toLowerCase();
+    authorization[id] = authorizedApprovers.has(id)
+      ? "authorized"
+      : "unauthorized";
+  }
+  const humanApproval = pr
+    ? classifyAdoPrHumanApproval({
+        pullRequest: seen.pr,
+        latestIteration,
+        policies: policies.success ? policies.data.value : undefined,
+        headRevision: pr.headRevision,
+        authorization,
+      })
+    : {
+        state: "unknown" as const,
+        requiredCount: 1,
+        approvals: [],
+        reason: "pull request unobservable",
+      };
+  // A push between the direct read and the hub's read is a change, not a match.
+  const consistent =
+    !pr ||
+    seen.pr === undefined ||
+    adoPrStateSchema.safeParse(seen.pr).data?.lastMergeSourceCommit.commitId ===
+      pr.headRevision;
+  const fingerprint = digest({
+    raw,
+    checks,
+    hubPr: seen.pr ?? null,
+    policies: seen.policies ?? null,
+    iterations: seen.iterations ?? null,
+  });
+  return { pr, checks, humanApproval, fingerprint, consistent };
+}
+
+/**
+ * GET-only exact-head ADO readiness. Reuses the ADO hub, reads twice and
+ * reports `stale` on any change. Reviewer authorization is the configured
+ * approver allowlist. A deadline makes the record `unknown`; it never makes
+ * a vote, completion, merge or abandonment call.
+ */
+export async function observeAdoPrReadiness(options: {
+  transport: OrchestrationHubTransport;
+  project: OrchestrationProject;
+  signal: AbortSignal;
+  localValidation: unknown;
+  authorizedApprovers: readonly string[];
+  deadlineMs: number;
+  agentEvidence?: readonly unknown[];
+  expectations?: PrReadinessExpectations;
+}): Promise<PrReadinessRecord> {
+  const { project } = options;
+  if (project.hub.kind !== "ado" || !project.hub.pullRequest)
+    throw new Error("ADO readiness requires an exact ADO PR binding");
+  const repository = `${project.hub.organization}/${project.hub.project}/${project.hub.repository}`;
+  const pullRequest = project.hub.pullRequest;
+  const unknownRecord = (reason: string) =>
+    evaluatePrReadiness({
+      provider: "ado",
+      repository,
+      pullRequest,
+      pr: null,
+      checks: null,
+      humanApproval: {
+        state: "unknown",
+        requiredCount: 1,
+        approvals: [],
+        reason,
+      },
+      localValidation: options.localValidation,
+      observationDigest: null,
+    });
+  const deadline = AbortSignal.timeout(options.deadlineMs);
+  const bounded = AbortSignal.any([options.signal, deadline]);
+  const approvers = new Set(
+    options.authorizedApprovers.map((id) => id.toLowerCase()),
+  );
+  const transport: OrchestrationHubTransport = (url, signal) =>
+    untilAborted(options.transport(url, signal), signal);
+  let first, second;
+  try {
+    first = await readAdoOnce(transport, project, approvers, bounded);
+    second = await readAdoOnce(transport, project, approvers, bounded);
+  } catch (error) {
+    options.signal.throwIfAborted();
+    if (deadline.aborted) return unknownRecord(adoReadinessDeadlineReason);
+    throw error;
+  }
+  options.signal.throwIfAborted();
+  // Reads swallow transport errors; an expired deadline is still unknown.
+  if (deadline.aborted) return unknownRecord(adoReadinessDeadlineReason);
+  return evaluatePrReadiness({
+    provider: "ado",
+    repository,
+    pullRequest,
+    pr: second.pr,
+    checks: second.checks,
+    humanApproval: second.humanApproval,
+    localValidation: options.localValidation,
+    agentEvidence: options.agentEvidence,
+    expectations: options.expectations,
+    observationDigest: second.pr ? second.fingerprint : null,
+    observationChanged:
+      first.fingerprint !== second.fingerprint ||
+      !first.consistent ||
+      !second.consistent,
   });
 }

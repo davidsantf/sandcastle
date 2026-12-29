@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { OrchestrationProject } from "./MultiProjectProtocol.js";
 import {
+  adoReadinessDeadlineReason,
+  observeAdoPrReadiness,
   classifyAdoPrHumanApproval,
   classifyPrHumanApproval,
   classifyPrLastPushApproval,
@@ -887,5 +889,226 @@ describe("ADO human-gate readiness (pure)", () => {
       required: ["policy:4"],
       unknownPolicies: ["ado-human-gate:4"],
     });
+  });
+});
+
+describe("ADO readiness observer (GET-only)", () => {
+  const guid = (n: number) =>
+    `00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
+  const creator = guid(1);
+  const reviewer = guid(2);
+  const outsiderId = guid(3);
+  const base = "https://dev.azure.com/org/project";
+  const prUrl = `${base}/_apis/git/repositories/repo/pullrequests/9`;
+  const adoProject: OrchestrationProject = {
+    ...project,
+    hub: {
+      kind: "ado",
+      organization: "org",
+      project: "project",
+      repository: "repo",
+      pullRequest: 9,
+    },
+  };
+  const person = (id: string, vote: number) => ({
+    id,
+    vote,
+    uniqueName: `${id}@example.com`,
+    descriptor: `aad.${id}`,
+  });
+  interface AdoWorld {
+    head: string;
+    iterationHead: string;
+    status: string;
+    reviewers: unknown[];
+    resetOnSourcePush: boolean;
+  }
+  const adoWorld = (overrides: Partial<AdoWorld> = {}): AdoWorld => ({
+    head,
+    iterationHead: head,
+    status: "active",
+    reviewers: [person(reviewer, 10)],
+    resetOnSourcePush: true,
+    ...overrides,
+  });
+  /** Fake ADO; `between` mutates after the first full read, `hang` never answers. */
+  const ado = (
+    initial: AdoWorld,
+    options: {
+      between?: (world: AdoWorld) => void;
+      hang?: string;
+      fail?: string;
+      hubHead?: string;
+    } = {},
+  ) => {
+    const state = structuredClone(initial);
+    let prReads = 0;
+    return vi.fn(async (url: string, _signal: AbortSignal) => {
+      expect(url.startsWith("https://dev.azure.com/")).toBe(true);
+      if (options.hang && url.includes(options.hang))
+        return new Promise<never>(() => {});
+      if (options.fail && url.includes(options.fail))
+        throw new Error("ADO readiness read failed with HTTP 503");
+      if (url === `${prUrl}?api-version=7.1`) {
+        prReads += 1;
+        // Each read fetches the PR twice (direct, then hub); 3 starts read two.
+        if (prReads === 3) options.between?.(state);
+        return {
+          status: state.status,
+          lastMergeSourceCommit: {
+            commitId:
+              prReads % 2 === 0 && options.hubHead
+                ? options.hubHead
+                : state.head,
+          },
+          repository: { id: "repo-id", project: { id: "project-id" } },
+          sourceRefName: "refs/heads/work/one",
+          targetRefName: "refs/heads/main",
+          createdBy: { id: creator },
+          reviewers: state.reviewers,
+        };
+      }
+      if (url.includes("/policy/configurations?"))
+        return {
+          value: [
+            {
+              id: 4,
+              isEnabled: true,
+              isBlocking: true,
+              type: { id: "fa4e907d-c16b-4a4c-9dfa-4906e5d171dd" },
+              settings: {
+                minimumApproverCount: 1,
+                resetOnSourcePush: state.resetOnSourcePush,
+              },
+            },
+          ],
+        };
+      if (url.includes("/evaluations?")) return { value: [] };
+      if (url.includes("/statuses?") || url.includes("/labels?"))
+        return { value: [] };
+      if (url.includes("/iterations?"))
+        return {
+          value: [
+            {
+              id: 1,
+              sourceRefCommit: { commitId: stale },
+              author: { id: creator },
+            },
+            {
+              id: 2,
+              sourceRefCommit: { commitId: state.iterationHead },
+              author: { id: creator },
+            },
+          ],
+        };
+      throw new Error(`unexpected ${url}`);
+    });
+  };
+  const observeAdo = (
+    transport: ReturnType<typeof ado>,
+    extra: Partial<Parameters<typeof observeAdoPrReadiness>[0]> = {},
+  ) =>
+    observeAdoPrReadiness({
+      transport,
+      project: adoProject,
+      signal: signal(),
+      localValidation: validation(),
+      authorizedApprovers: [reviewer.toUpperCase()],
+      deadlineMs: 60_000,
+      expectations: {
+        headRevision: head,
+        headRef: "work/one",
+        baseRef: "main",
+      },
+      ...extra,
+    });
+
+  it("is ready with an allowlisted human vote bound to the head, read-only", async () => {
+    const transport = ado(adoWorld());
+    const record = await observeAdo(transport);
+    expect(record).toMatchObject({
+      provider: "ado",
+      repository: "org/project/repo",
+      state: "ready",
+      headRevision: head,
+      baseRef: "main",
+      humanApproval: {
+        state: "approved",
+        approvals: [{ id: reviewer, commitId: head }],
+      },
+      requiredChecks: { state: "none" },
+      approvalSubstitute: false,
+      mergeAuthorized: false,
+    });
+    for (const [url] of transport.mock.calls)
+      expect(url).not.toMatch(
+        /\/reviewers\/|\/threads|autoComplete|completion/,
+      );
+  });
+
+  it.each([
+    [
+      "an unlisted voter",
+      adoWorld({ reviewers: [person(outsiderId, 10)] }),
+      "pending",
+    ],
+    [
+      "the PR creator",
+      adoWorld({ reviewers: [person(creator, 10)] }),
+      "pending",
+    ],
+    [
+      "votes not reset on push",
+      adoWorld({ resetOnSourcePush: false }),
+      "unknown",
+    ],
+    [
+      "a latest iteration off the head",
+      adoWorld({ iterationHead: stale }),
+      "unknown",
+    ],
+    [
+      "a rejection",
+      adoWorld({ reviewers: [person(reviewer, 10), person(outsiderId, -10)] }),
+      "blocked",
+    ],
+    ["an abandoned PR", adoWorld({ status: "abandoned" }), "blocked"],
+  ])("does not count %s", async (_, w, state) => {
+    expect((await observeAdo(ado(w))).state).toBe(state);
+  });
+
+  it("is stale when a vote or push lands between reads or within one read", async () => {
+    expect(
+      (
+        await observeAdo(
+          ado(adoWorld(), {
+            between: (w) => void (w.reviewers = [person(reviewer, 0)]),
+          }),
+        )
+      ).state,
+    ).toBe("stale");
+    expect((await observeAdo(ado(adoWorld(), { hubHead: pushed }))).state).toBe(
+      "stale",
+    );
+  });
+
+  it("is unknown on an HTTP failure and on an expired deadline", async () => {
+    expect(
+      (await observeAdo(ado(adoWorld(), { fail: "/iterations?" }))).state,
+    ).toBe("unknown");
+    const late = await observeAdo(ado(adoWorld(), { hang: "/statuses?" }), {
+      deadlineMs: 20,
+    });
+    expect(late.state).toBe("unknown");
+    expect(late.reasons).toContain(adoReadinessDeadlineReason);
+  });
+
+  it("still throws on outer cancellation", async () => {
+    const controller = new AbortController();
+    const pending = observeAdo(ado(adoWorld(), { hang: "/statuses?" }), {
+      signal: controller.signal,
+    });
+    controller.abort(new Error("stopped"));
+    await expect(pending).rejects.toThrow("stopped");
   });
 });

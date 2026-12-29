@@ -4,8 +4,10 @@ import { digest, type OrchestrationProject } from "./MultiProjectProtocol.js";
 import type { GithubAccountAuthentication } from "./OrchestrationGithubAccount.js";
 import type { GithubWorkflowTransport } from "./OrchestrationGithubWorkflow.js";
 import type { OrchestrationIntakeStore } from "./OrchestrationProposal.js";
+import type { OrchestrationDiscoveryTransport } from "./OrchestrationDiscovery.js";
 import {
   failBeforeFixReadinessEvidence,
+  observeAdoPrReadiness,
   observeGitHubPrReadiness,
   prReadinessAgentEvidenceSchema,
   prReadinessRecordSchema,
@@ -272,6 +274,102 @@ export function githubReadinessTransport(
       throw new Error("Readiness reads only repository endpoints");
     return api(url.slice(1), "GET", undefined, signal, account);
   };
+}
+
+/** GET-only bridge from the identity-bound ADO read transport to hub reads. */
+export function adoReadinessTransport(
+  transport: OrchestrationDiscoveryTransport,
+): OrchestrationHubTransport {
+  return async (url, signal) => {
+    if (!url.startsWith("https://dev.azure.com/"))
+      throw new Error("Readiness reads only Azure DevOps endpoints");
+    const response = await transport({ url, method: "GET" }, signal);
+    // Any non-success is evidence the hub and readiness report as unknown.
+    if (response.status < 200 || response.status > 299)
+      throw new Error(`ADO readiness read failed with HTTP ${response.status}`);
+    return response.body;
+  };
+}
+
+/**
+ * One ADO readiness observation (#35 slice 5). Validates the head once,
+ * observes read-only and retains the record. No comment, thread, vote,
+ * completion or merge call is made.
+ */
+export async function runNativeAdoPrReadinessStep(options: {
+  store: OrchestrationIntakeStore;
+  namespace: string;
+  proposalId: string;
+  project: OrchestrationProject;
+  transport: OrchestrationDiscoveryTransport;
+  headRevision: string;
+  headRef: string;
+  baseRef: string;
+  authorizedApprovers: readonly string[];
+  deadlineMs: number;
+  validate(headRevision: string): Promise<unknown>;
+  signal: AbortSignal;
+}): Promise<{ readiness: PrReadinessRecord; comment: "disabled" }> {
+  const { store, project, signal } = options;
+  if (project.hub.kind !== "ado" || !project.hub.pullRequest)
+    throw new Error("Native ADO readiness requires an exact ADO PR binding");
+  const pullRequest = project.hub.pullRequest;
+  const key = prReadinessKey(
+    options.namespace,
+    options.proposalId,
+    pullRequest,
+  );
+  const held = store.read(key);
+  const retained =
+    held.value === null ? null : prReadinessRetainedSchema.parse(held.value);
+  let localValidation: unknown;
+  try {
+    localValidation = sha.safeParse(options.headRevision).success
+      ? await options.validate(options.headRevision)
+      : { invalid: true };
+  } catch {
+    signal.throwIfAborted();
+    localValidation = { invalid: true };
+  }
+  const readiness = await observeAdoPrReadiness({
+    transport: adoReadinessTransport(options.transport),
+    project,
+    signal,
+    localValidation,
+    authorizedApprovers: options.authorizedApprovers,
+    deadlineMs: options.deadlineMs,
+    agentEvidence: readPrReadinessEvidence(
+      store,
+      options.namespace,
+      options.proposalId,
+      options.headRevision,
+    ),
+    expectations: {
+      headRevision: options.headRevision,
+      headRef: options.headRef,
+      baseRef: options.baseRef,
+    },
+  });
+  const next: PrReadinessRetained = {
+    schemaVersion: 1,
+    pullRequest,
+    headRevision: readiness.headRevision,
+    previousHead:
+      retained?.headRevision && retained.headRevision !== readiness.headRevision
+        ? retained.headRevision
+        : (retained?.previousHead ?? null),
+    recordDigest: digest(readiness),
+    record: readiness,
+  };
+  if (
+    digest(next) !== digest(retained) &&
+    !store.compareAndSwap(key, held.version, next, {
+      kind: `native-pr-readiness-${readiness.state}`,
+      at: new Date().toISOString(),
+    })
+  )
+    throw new Error("Readiness record ownership changed");
+  return { readiness, comment: "disabled" };
 }
 
 const unsafe =

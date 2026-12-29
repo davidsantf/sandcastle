@@ -213,7 +213,11 @@ readiness once nothing is left to fix, and can maintain one evidence comment on
 the PR. `ready` requires an authorized human approval and passed local validation
 on that exact head. When the branch requires approval of the most recent push,
 that approval must come from someone other than the latest pusher; unevaluated
-policies such as code-owner reviews keep readiness `unknown`. The initially published head can also show the retained
+policies such as code-owner reviews keep readiness `unknown`. ADO sources with
+Azure CLI authentication can opt into a readiness-only follow-up
+(`reviewComments: "none"`, `readiness.ado`) that validates and observes the
+exact head read-only, counting only configured approver identities, within a
+bounded deadline. The initially published head can also show the retained
 reviewer/implementer model-family relationship. If model telemetry is missing or
 ambiguous, the optional comment says `unknown` without retaining an evidence
 item. The relationship does not affect readiness or carry forward to later

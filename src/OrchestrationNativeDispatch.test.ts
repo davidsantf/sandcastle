@@ -3070,6 +3070,232 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       }
     },
   );
+  it("accepts ADO follow-up only as readiness-only Azure CLI policy", async () => {
+    const approver = "00000000-0000-0000-0000-00000000000A";
+    for (const provider of ["github", "ado"] as const) {
+      const f = await fixture(provider, "execute", true, controls);
+      const discovery = f.configuration.discovery.map((source) => ({
+        ...source,
+        authentication:
+          provider === "github"
+            ? {
+                kind: "github-cli" as const,
+                account: "fixture-account",
+                allowedAccounts: ["fixture-account"],
+              }
+            : {
+                kind: "azure-cli" as const,
+                expectedIdentity: "fixture@example.invalid",
+              },
+      }));
+      const parse = (followup: unknown, sources: unknown = discovery) =>
+        parseWorkspaceConfiguration({
+          ...f.configuration,
+          discovery: sources,
+          runtime: {
+            ...f.configuration.runtime,
+            changeRequests: [
+              {
+                sourceId: "assigned",
+                targetBranch: "main",
+                draft: true,
+                followup,
+              },
+            ],
+          },
+        });
+      const ado = { authorizedApprovers: [approver] };
+      const readinessOnly = {
+        pullRequests: [9],
+        reviewComments: "none",
+        readiness: { comment: false, ado },
+      };
+      if (provider === "ado") {
+        expect(
+          parse(readinessOnly).runtime.changeRequests![0]!.followup!.readiness!
+            .ado,
+        ).toEqual({
+          authorizedApprovers: [approver.toLowerCase()],
+          deadlineMs: 60000,
+        });
+        for (const followup of [
+          { ...readinessOnly, reviewComments: "fix" },
+          { ...readinessOnly, readiness: { comment: true, ado } },
+          { ...readinessOnly, readiness: { comment: false } },
+          {
+            ...readinessOnly,
+            readiness: { comment: false, ado: { ...ado, deadlineMs: 1000 } },
+          },
+          {
+            ...readinessOnly,
+            readiness: {
+              comment: false,
+              ado: { authorizedApprovers: ["not-a-guid"] },
+            },
+          },
+        ])
+          expect(() => parse(followup)).toThrow();
+        expect(() => parse(readinessOnly, f.configuration.discovery)).toThrow(
+          "readiness-only",
+        );
+      } else {
+        expect(() =>
+          parse({
+            pullRequests: [9],
+            reviewComments: "fix",
+            readiness: { comment: false },
+          }),
+        ).not.toThrow();
+        expect(() => parse(readinessOnly)).toThrow("readiness-only");
+        expect(() =>
+          parse({ ...readinessOnly, reviewComments: "fix" }),
+        ).toThrow("readiness-only");
+      }
+    }
+  });
+  it("observes an ADO follow-up read-only through the readiness-only worker branch", async () => {
+    const f = await publicationFixture("ado", undefined, false, true);
+    const selected = vi
+      .spyOn(nativePublisher, "createNativeChangeRequestPublisher")
+      .mockReturnValue(f.publisher);
+    try {
+      await f.pass(f.configuration);
+      await f.pass(f.configuration);
+      const held = await f.pass(f.configuration);
+      const lifecycle = held.result!.lifecycles[0]!;
+      expect(lifecycle.tasks[0]!.pullRequest).toBe(91);
+      const approver = "00000000-0000-0000-0000-000000000002";
+      const creator = "00000000-0000-0000-0000-000000000001";
+      const paidCalls = vi.mocked(run).mock.calls.length;
+      const config = updateWorkspaceConfiguration(
+        f.store,
+        f.configuration.revision,
+        (current) => ({
+          ...current,
+          runtime: {
+            ...current.runtime,
+            changeRequests: current.runtime.changeRequests!.map((rule) => ({
+              ...rule,
+              followup: {
+                pullRequests: [91],
+                reviewComments: "none" as const,
+                readiness: {
+                  comment: false,
+                  ado: { authorizedApprovers: [approver], deadlineMs: 60000 },
+                },
+              },
+            })),
+          },
+        }),
+      );
+      const binding = readNativeDispatchBinding(
+        f.store,
+        config.id,
+        lifecycle.proposalId,
+      );
+      const head = git(f.repositoryRoot, "rev-parse", binding.task.branch);
+      const methods: string[] = [];
+      const adoTransport = (voter: string) =>
+        vi.fn(async (request: { url: string; method: "GET" | "POST" }) => {
+          methods.push(request.method);
+          const url = request.url;
+          if (/\/pullrequests\/91\?/.test(url))
+            return {
+              status: 200,
+              body: {
+                status: "active",
+                lastMergeSourceCommit: { commitId: head },
+                repository: { id: "r", project: { id: "p" } },
+                sourceRefName: `refs/heads/${binding.task.branch}`,
+                targetRefName: "refs/heads/main",
+                createdBy: { id: creator },
+                reviewers: [
+                  {
+                    id: voter,
+                    vote: 10,
+                    uniqueName: "reviewer@example.invalid",
+                    descriptor: "aad.reviewer",
+                  },
+                ],
+              },
+            };
+          if (url.includes("/policy/configurations?"))
+            return {
+              status: 200,
+              body: {
+                value: [
+                  {
+                    id: 4,
+                    isEnabled: true,
+                    isBlocking: true,
+                    type: { id: "fa4e907d-c16b-4a4c-9dfa-4906e5d171dd" },
+                    settings: {
+                      minimumApproverCount: 1,
+                      resetOnSourcePush: true,
+                    },
+                  },
+                ],
+              },
+            };
+          if (url.includes("/iterations?"))
+            return {
+              status: 200,
+              body: {
+                value: [
+                  {
+                    id: 1,
+                    sourceRefCommit: { commitId: head },
+                    author: { id: creator },
+                  },
+                ],
+              },
+            };
+          return { status: 200, body: { value: [] } };
+        });
+      const workerPass = async (voter: string) => {
+        let value: unknown;
+        await runLocalOrchestrationPass({
+          configuration: config,
+          store: f.store,
+          tick: async (context) => {
+            value = await runWorkspacePrWorker(
+              { ...context, journalPath: f.filename },
+              lifecycle.proposalId,
+              { ado: adoTransport(voter) },
+            );
+          },
+        });
+        return value;
+      };
+      expect(await workerPass(approver)).toMatchObject({
+        state: "ready",
+        readinessComment: "disabled",
+        readiness: {
+          provider: "ado",
+          state: "ready",
+          headRevision: head,
+          localValidation: { state: "passed" },
+          approvalSubstitute: false,
+          mergeAuthorized: false,
+        },
+      });
+      expect(
+        await workerPass("00000000-0000-0000-0000-000000000003"),
+      ).toMatchObject({
+        state: "waiting",
+        readiness: { state: "pending" },
+      });
+      expect(new Set(methods)).toEqual(new Set(["GET"]));
+      // Readiness-only: no agent invocation, publication or worker cursor.
+      expect(vi.mocked(run).mock.calls).toHaveLength(paidCalls);
+      expect(f.publisher.create).toHaveBeenCalledOnce();
+      expect(
+        f.store.read(prWorkerKey(config.id, lifecycle.proposalId)).value,
+      ).toBeNull();
+    } finally {
+      selected.mockRestore();
+    }
+  });
   it("does not override a supplied independent lifecycle host with trusted-local publication readiness", async () => {
     const f = await publicationFixture("github", undefined, false, true);
     vi.mocked(f.lifecycleHost.assessPhase).mockImplementation(

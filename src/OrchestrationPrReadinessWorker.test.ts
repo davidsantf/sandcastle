@@ -3,6 +3,8 @@ import type { OrchestrationProject } from "./MultiProjectProtocol.js";
 import type { GithubWorkflowTransport } from "./OrchestrationGithubWorkflow.js";
 import { reviewerModelFamilyReadinessEvidence } from "./OrchestrationPrReadiness.js";
 import {
+  adoReadinessTransport,
+  runNativeAdoPrReadinessStep,
   prReadinessEvidenceKey,
   prReadinessKey,
   prReadinessRetainedSchema,
@@ -698,5 +700,125 @@ describe("native PR readiness step", () => {
       headRevision: legacy,
     });
     expect(run.mock.calls[3]![0]).toMatchObject({ kind: "bug-fix" });
+  });
+});
+
+describe("native ADO readiness step", () => {
+  const reviewer = "00000000-0000-0000-0000-000000000002";
+  const creatorId = "00000000-0000-0000-0000-000000000001";
+  const adoProject: OrchestrationProject = {
+    ...project,
+    hub: {
+      kind: "ado",
+      organization: "org",
+      project: "project",
+      repository: "repo",
+      pullRequest: 9,
+    },
+  };
+  const ado = (status = 200) =>
+    vi.fn(async (request: { url: string; method: string }) => {
+      expect(request.method).toBe("GET");
+      const url = request.url;
+      if (status !== 200) return { status, body: null };
+      if (url.includes("/pullrequests/9?"))
+        return {
+          status: 200,
+          body: {
+            status: "active",
+            lastMergeSourceCommit: { commitId: head },
+            repository: { id: "r", project: { id: "p" } },
+            sourceRefName: "refs/heads/work/one",
+            targetRefName: "refs/heads/main",
+            createdBy: { id: creatorId },
+            reviewers: [
+              {
+                id: reviewer,
+                vote: 10,
+                uniqueName: "r@example.com",
+                descriptor: "aad.r",
+              },
+            ],
+          },
+        };
+      if (url.includes("/policy/configurations?"))
+        return {
+          status: 200,
+          body: {
+            value: [
+              {
+                id: 4,
+                isEnabled: true,
+                isBlocking: true,
+                type: { id: "fa4e907d-c16b-4a4c-9dfa-4906e5d171dd" },
+                settings: { minimumApproverCount: 1, resetOnSourcePush: true },
+              },
+            ],
+          },
+        };
+      if (url.includes("/iterations?"))
+        return {
+          status: 200,
+          body: {
+            value: [
+              {
+                id: 1,
+                sourceRefCommit: { commitId: head },
+                author: { id: creatorId },
+              },
+            ],
+          },
+        };
+      return { status: 200, body: { value: [] } };
+    });
+  const step = (
+    transport: ReturnType<typeof ado>,
+    store = memoryStore(),
+    validate = vi.fn(async (revision: string) => validation(revision)),
+  ) =>
+    runNativeAdoPrReadinessStep({
+      store,
+      namespace: "ns",
+      proposalId: "p1",
+      project: adoProject,
+      transport,
+      headRevision: head,
+      headRef: "work/one",
+      baseRef: "main",
+      authorizedApprovers: [reviewer],
+      deadlineMs: 60_000,
+      validate,
+      signal: new AbortController().signal,
+    });
+
+  it("validates the head once, observes read-only and retains the record without a comment", async () => {
+    const store = memoryStore();
+    const validate = vi.fn(async (revision: string) => validation(revision));
+    const result = await step(ado(), store, validate);
+    expect(result.comment).toBe("disabled");
+    expect(result.readiness).toMatchObject({ provider: "ado", state: "ready" });
+    expect(validate).toHaveBeenCalledExactlyOnceWith(head);
+    const retained = prReadinessRetainedSchema.parse(
+      store.read(prReadinessKey("ns", "p1", 9)).value,
+    );
+    expect(retained.record.state).toBe("ready");
+    expect(retained.comment).toBeUndefined();
+  });
+
+  it("reports HTTP failures as unknown, never ready", async () => {
+    expect((await step(ado(403))).readiness.state).toBe("unknown");
+  });
+
+  it("bridges only GET Azure DevOps reads and rejects non-success", async () => {
+    const read = adoReadinessTransport(ado(500));
+    await expect(
+      read(
+        "https://dev.azure.com/org/project/_apis/x",
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow("HTTP 500");
+    await expect(
+      read("https://example.com/x", new AbortController().signal),
+    ).rejects.toThrow("only Azure DevOps");
   });
 });

@@ -258,18 +258,28 @@ policies readiness does not evaluate, such as code-owner reviews, conversation
 resolution, linear history or unrecognized ruleset types, keep it `unknown` and
 are named in its reasons.
 
-The worker observes GitHub pull requests only; an ADO pull request it is pointed
-at is still reported as `unknown`. The internal readiness contract can also
-evaluate an ADO human gate, ready for a future ADO observer. ADO votes carry no commit, so
-they count only when every blocking minimum-reviewer policy resets votes on push
-and the latest iteration is the head; "require a vote on the last iteration"
-alone does not bind them. Group, creator, service-identity, declined and
-unauthorized votes, and the last pusher's vote when the policy blocks it, never
-count. A -10 or -5 vote blocks. Required reviewers must each approve, and group
-or file-filtered required-reviewer policies are `unknown`. A future observer must
-supply reviewer authorization by identity id, and unknown authorization keeps the
-result `unknown`. The ADO hub names reviewer policies `ado-human-gate:<id>` so
-readiness judges them only through this human gate.
+ADO pull requests use a readiness-only follow-up. On an ADO source with
+`azure-cli` authentication, set `"reviewComments": "none"` and
+`"readiness": { "comment": false, "ado": { "authorizedApprovers": ["<identity GUID>"], "deadlineMs": 60000 } }`.
+The worker then runs the registered local validation once per head and reads
+the PR, policies and iterations twice through the identity-bound Azure CLI
+transport, GET-only. It retains the record and returns `ready` only when
+readiness is ready. It does not fix review comments, push, write a comment or
+thread, vote, set auto-complete, complete or abandon the PR. Missing local head
+commits are not fetched, so validation is not passed and readiness is not
+ready. `deadlineMs` (5000-300000, default 60000) bounds each observation; when
+it expires, readiness is `unknown`. ADO follow-up rejects `reviewComments: "fix"`,
+`comment: true` and `failBeforeFix`, and GitHub follow-up rejects `readiness.ado`.
+
+ADO votes carry no commit, so they count only when every blocking
+minimum-reviewer policy resets votes on push and the latest iteration is the
+head; "require a vote on the last iteration" alone does not bind them. Only
+votes from identities listed in `authorizedApprovers` count. Group, creator,
+service-identity and declined votes, and the last pusher's vote when the policy
+blocks it, never count. A -10 or -5 vote blocks. Required reviewers must each
+approve, and group or file-filtered required-reviewer policies are `unknown`.
+The ADO hub names reviewer policies `ado-human-gate:<id>` so readiness judges
+them only through this human gate.
 
 With `comment: true`, the host maintains one marked PR comment and edits it in
 place when the result changes, including naming the superseded head after a push.

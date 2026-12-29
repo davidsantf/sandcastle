@@ -268,10 +268,13 @@ export interface WorkspaceConfiguration {
       publicationReadiness?: "trusted-local-reviewed";
       followup?: {
         pullRequests: number[];
-        reviewComments: "fix";
+        /** `none` is ADO readiness-only follow-up; GitHub requires `fix`. */
+        reviewComments: "fix" | "none";
         readiness?: {
           comment: boolean;
           failBeforeFix?: z.infer<typeof failBeforeFixPolicySchema>;
+          /** Required for ADO sources; rejected for GitHub sources. */
+          ado?: { authorizedApprovers: string[]; deadlineMs: number };
         };
       };
     }[];
@@ -346,11 +349,37 @@ export const workspaceConfigurationSchema = z.strictObject({
                   (values) => new Set(values).size === values.length,
                   "duplicate PR follow-up",
                 ),
-              reviewComments: z.literal("fix"),
+              reviewComments: z.enum(["fix", "none"]),
               readiness: z
                 .strictObject({
                   comment: z.boolean(),
                   failBeforeFix: failBeforeFixPolicySchema.optional(),
+                  ado: z
+                    .strictObject({
+                      // ADO identity GUIDs allowed to satisfy the human gate.
+                      authorizedApprovers: z
+                        .array(
+                          z
+                            .string()
+                            .regex(
+                              /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+                            )
+                            .transform((id) => id.toLowerCase()),
+                        )
+                        .min(1)
+                        .max(100)
+                        .refine(
+                          (ids) => new Set(ids).size === ids.length,
+                          "duplicate authorized approver",
+                        ),
+                      deadlineMs: z
+                        .number()
+                        .int()
+                        .min(5_000)
+                        .max(300_000)
+                        .default(60_000),
+                    })
+                    .optional(),
                 })
                 .optional(),
             })
@@ -503,6 +532,22 @@ export function parseWorkspaceConfiguration(
       projects: config.projects,
       tasks: [{ ...templates[0]!, baseBranch: rule.targetBranch }],
     });
+    const followup = rule.followup;
+    if (followup) {
+      const ado = source.hub.kind === "ado";
+      if (
+        ado
+          ? source.authentication?.kind !== "azure-cli" ||
+            followup.reviewComments !== "none" ||
+            !followup.readiness?.ado ||
+            followup.readiness.comment ||
+            followup.readiness.failBeforeFix
+          : followup.reviewComments !== "fix" || followup.readiness?.ado
+      )
+        throw new Error(
+          "ADO follow-up is readiness-only: azure-cli authentication, reviewComments none and readiness.ado without a comment or fail-before-fix; GitHub follow-up uses reviewComments fix without readiness.ado",
+        );
+    }
     const proof = rule.followup?.readiness?.failBeforeFix;
     if (
       proof &&
