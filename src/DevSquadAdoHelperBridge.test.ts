@@ -169,6 +169,18 @@ describe("mapAdoFeedbackLoopToDevSquadEvidence", () => {
     expect(() =>
       mapAdoFeedbackLoopToDevSquadEvidence(ok, "pr-42", {
         ...provenance,
+        immutableEvidenceId: () => "same",
+      }),
+    ).toThrow(/unique immutable/);
+    expect(() =>
+      mapAdoFeedbackLoopToDevSquadEvidence(ok, "pr-42", {
+        ...provenance,
+        firstOrdinal: Number.MAX_SAFE_INTEGER - 1,
+      }),
+    ).toThrow(/safe range/);
+    expect(() =>
+      mapAdoFeedbackLoopToDevSquadEvidence(ok, "pr-42", {
+        ...provenance,
         observedAt: "2026-12-29",
       }),
     ).toThrow(/observedAt/);

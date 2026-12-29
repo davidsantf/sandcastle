@@ -157,8 +157,13 @@ export const mapAdoFeedbackLoopToDevSquadEvidence = (
     throw new Error(
       `DevSquad ADO feedback evidence is limited to ${MAX_EVIDENCE} comments`,
     );
+  if (!Number.isSafeInteger(provenance.firstOrdinal + comments.length))
+    throw new Error(
+      "DevSquad ADO feedback evidence ordinals exceed safe range",
+    );
 
   const seen = new Set<string>();
+  const seenImmutable = new Set<string>();
   let totalBytes = 0;
   return comments.map((comment, index) => {
     if (!phaseText(comment.id))
@@ -186,10 +191,14 @@ export const mapAdoFeedbackLoopToDevSquadEvidence = (
       commentId: comment.id,
       eventVersion,
     });
-    if (!phaseText(immutableEvidenceId))
+    if (
+      !phaseText(immutableEvidenceId) ||
+      seenImmutable.has(immutableEvidenceId)
+    )
       throw new Error(
-        "DevSquad ADO feedback evidence requires a bounded immutable evidence id",
+        "DevSquad ADO feedback evidence requires a bounded, unique immutable evidence id",
       );
+    seenImmutable.add(immutableEvidenceId);
     return {
       kind: "review-feedback",
       provider: provenance.provider,
