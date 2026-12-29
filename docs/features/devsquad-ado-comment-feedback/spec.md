@@ -52,7 +52,9 @@ effect and its design and target authorization. A route may assign a phase
 to `feedback-prepare`; an exact `phase-reentry` must already name the same
 phase and effect. Incompatible selections require clarification before the
 route grant or any dispatch. This rule also applies to host selectors but
-does not reinterpret historical inputs during read-only recovery.
+does not reinterpret historical inputs during read-only recovery. An explicit
+phase command that a selector ignores requires clarification rather than
+falling through to non-command re-entry.
 
 An explicit `continue-rework` selection is a one-iteration implementation
 effect, not a phase label or ordinary re-entry. Read the branch, current

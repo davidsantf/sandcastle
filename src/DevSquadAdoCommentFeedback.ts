@@ -416,14 +416,10 @@ export async function runDevSquadAdoCommentFeedback(
       !rawControl && input.selection.phase.kind === "continue-rework"
         ? input.selection.phase
         : undefined;
-    if (
-      !phaseRoutingSupported &&
-      (reworkSelection ||
-        parseFeedbackPhaseCommand(normalized.content) !== null ||
-        comments.some(
-          (entry) => parseFeedbackPhaseCommand(entry.body) !== null,
-        ))
-    )
+    const hasPhaseCommand =
+      parseFeedbackPhaseCommand(normalized.content) !== null ||
+      comments.some((entry) => parseFeedbackPhaseCommand(entry.body) !== null);
+    if (!phaseRoutingSupported && (reworkSelection || hasPhaseCommand))
       return {
         state: "blocked",
         reason: "clarification-required",
@@ -478,6 +474,8 @@ export async function runDevSquadAdoCommentFeedback(
           binding,
           phase: null,
         };
+      if (routeDecision.state === "routed" && routeDecision.reason !== "routed")
+        throw new CommentFeedbackFault("route-denied");
       if (
         rework &&
         (routeDecision.state !== "routed" ||
@@ -583,9 +581,17 @@ export async function runDevSquadAdoCommentFeedback(
           }).input;
       } else if (
         routeDecision.state !== "ignored" ||
+        routeDecision.reason !== "not-a-command" ||
         routeDecision.route !== null
       ) {
         throw new CommentFeedbackFault("route-denied");
+      } else if (hasPhaseCommand) {
+        return {
+          state: "blocked",
+          reason: "clarification-required",
+          binding,
+          phase: null,
+        };
       }
     }
     if (rawControl || pendingDesign || exactFeedbackControl(normalized.content))

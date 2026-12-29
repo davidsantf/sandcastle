@@ -511,8 +511,46 @@ describe("DevSquad ADO comment feedback routing", () => {
     expect(f.prepare).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["routed", "route-denied"],
+    ["not-a-command", "clarification-required"],
+  ] as const)(
+    "prevents an ignored override (%s) from delegating an explicit command",
+    async (overrideReason, reason) => {
+      const f = await routedFixture("review", "ready", "implement");
+      const request = feedbackCommand(f, "plan");
+      const selectRoute: NonNullable<
+        DevSquadAdoCommentFeedbackDependencies["selectRoute"]
+      > = async () => ({
+        state: "ignored",
+        reason: overrideReason,
+        route: null,
+      });
+      const before = await f.ledger.readRecord(137);
+      expect(
+        await runDevSquadAdoCommentFeedback(
+          {
+            ...request,
+            selection: {
+              ...request.selection,
+              success: { phase: "plan", status: "ready" },
+              phase: {
+                kind: "phase-reentry",
+                phase: request.source.input.phase,
+              },
+            },
+          },
+          { ...f.dependencies, selectRoute },
+        ),
+      ).toMatchObject({ state: "blocked", reason, phase: null });
+      expect(f.authorizeRoute).not.toHaveBeenCalled();
+      expect(f.execute).not.toHaveBeenCalled();
+      expect(await f.ledger.readRecord(137)).toEqual(before);
+    },
+  );
+
   it("binds comment provenance and delegates preparation to slice 16", async () => {
-    const f = await fixture();
+    const f = await routedFixture();
     const result = await runDevSquadAdoCommentFeedback(
       f.request,
       f.dependencies,
