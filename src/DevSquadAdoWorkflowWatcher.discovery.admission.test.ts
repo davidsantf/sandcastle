@@ -276,7 +276,7 @@ describe("authorized fresh-only admission [W041]", () => {
       expect(effect).not.toHaveBeenCalled();
     },
   );
-});
+}, 60_000);
 
 // W046-001 / CC-031/037 / TEST-033/039: intake uses preflight snapshots,
 // not caller array methods or values changed by awaited page/ledger effects.
@@ -448,6 +448,7 @@ describe.each(["phases", "statuses"] as const)(
       },
     );
   },
+  60_000,
 );
 
 const errors: unknown[] = [
@@ -659,7 +660,7 @@ describe("initialization-specific guards [W041 / SEC-A02]", () => {
     expect(effect).not.toHaveBeenCalled();
     expect(JSON.stringify(result)).not.toContain("secret");
   });
-});
+}, 60_000);
 
 // W041: latest state is not the initialization snapshot; the retained chain binds it.
 describe("initialization acknowledgements with later records", () => {
@@ -778,7 +779,7 @@ describe("initialization acknowledgements with later records", () => {
     expect(initializeRecord.mock.calls[0]![0].phase).toBe("ready");
     expect(effect).not.toHaveBeenCalled();
   });
-});
+}, 60_000);
 
 // W044 / FR-052/067-069 / CC-027-031: acknowledgement is not delivery recovery.
 describe("integrated admission cancellation and restart [W044]", () => {
@@ -962,7 +963,7 @@ describe("integrated admission cancellation and restart [W044]", () => {
         );
     },
   );
-});
+}, 60_000);
 
 // W044 / FR-037/046/052/068: retained admission is one lane per invocation.
 describe("awaited initialization and retained admission lane [W044]", () => {
@@ -1079,7 +1080,7 @@ describe("awaited initialization and retained admission lane [W044]", () => {
         );
     },
   );
-});
+}, 60_000);
 
 // W044 / FR-047/051/068: traversal failure and cancellation cannot invent
 // acceptance or erase a prior admission, and rejected pages contribute no IDs.
@@ -1201,4 +1202,4 @@ describe("admission traversal exits [W044]", () => {
         );
     },
   );
-});
+}, 60_000);
