@@ -245,6 +245,39 @@ function fixture(provider: "github" | "ado" = "github") {
 }
 describe("real host-owned native publication transports (no network writes)", () => {
   it.each([
+    ["absent-pr-exact-head", true],
+    ["absent-pr-moved-head", false],
+    ["absent-pr-no-branch", false],
+    ["attested-pr-exact-head", false],
+  ] as const)(
+    "answers resumable read-only for a branch-push fence only when create could finish: %s",
+    async (mode, expected) => {
+      const f = fixture();
+      f.setHead(
+        mode === "absent-pr-moved-head"
+          ? "f".repeat(40)
+          : mode === "absent-pr-no-branch"
+            ? undefined
+            : revision,
+      );
+      const http = vi.fn<NativePublisherTransport["http"]>(async (request) =>
+        request.url.includes("/pulls?")
+          ? {
+              status: 200,
+              body: mode === "attested-pr-exact-head" ? [{ number: 42 }] : [],
+            }
+          : f.transport.http(request),
+      );
+      const publisher = f.make({ http });
+      await expect(
+        publisher.resumable!(f.request, intent, signal()),
+      ).resolves.toBe(expected);
+      expect(http.mock.calls.every(([r]) => r.method === "GET")).toBe(true);
+      expect(f.transport.git).not.toHaveBeenCalled();
+      expect(fixture("ado").make().resumable).toBeUndefined();
+    },
+  );
+  it.each([
     "exact",
     "absent",
     "ambiguous",
