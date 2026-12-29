@@ -252,7 +252,9 @@ With `comment: true`, the host maintains one marked PR comment and edits it in
 place when the result changes, including naming the superseded head after a push.
 An uncertain comment creation is accepted only when exactly one marked comment
 from the source account matches. Otherwise it is recorded as unknown and never
-posted again. The comment is evidence only: human approval remains the only merge
+posted again. A creation that GitHub answers with an HTTP error, including a
+rate limit, and a failed edit are retried on the next pass without failing the
+worker. A deleted comment stops further writes. The comment is evidence only: human approval remains the only merge
 gate, and the worker makes no approval, merge, auto-merge, ready-for-review or
 close call.
 

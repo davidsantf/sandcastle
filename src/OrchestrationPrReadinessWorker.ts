@@ -316,13 +316,25 @@ export async function runNativePrReadinessStep(
         );
   } catch (error) {
     signal.throwIfAborted();
-    // A definitive rejection (deleted comment, locked conversation, lost
-    // access) is permanent; stop writing instead of failing every pass.
-    if (error instanceof Error && /\((?:403|404)\)/.test(error.message))
+    const status =
+      error instanceof Error
+        ? /\((403|404|429)\)/.exec(error.message)?.[1]
+        : undefined;
+    // A deleted comment cannot be edited again; stop writing.
+    if (id && status === "404")
       return terminal(
-        `Readiness comment ${operation} was rejected by GitHub; no further writes`,
+        "Readiness comment was deleted on GitHub; no further writes",
       );
-    throw error;
+    // An HTTP error response to a create means nothing was created
+    // (including transient 403/429 rate limits), so it can be retried.
+    if (!id && status) {
+      const { comment: _rejected, ...rest } = next;
+      next = rest;
+      persist(next, "native-pr-readiness-comment-rejected");
+    }
+    // Other failures keep the reservation: an uncertain create is settled by
+    // its marker next pass, and an uncertain edit is retried idempotently.
+    return { readiness, comment: "retry" };
   }
   const posted = postedSchema.safeParse(response);
   if (

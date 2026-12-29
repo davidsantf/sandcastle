@@ -56,6 +56,7 @@ const fixture = () => {
     ] as unknown[],
     comments: [] as { id: number; body: string; user: { login: string } }[],
     failWrite: false,
+    rateLimited: false,
   };
   const calls: { endpoint: string; method: string }[] = [];
   const api = vi.fn<GithubWorkflowTransport>(
@@ -63,6 +64,12 @@ const fixture = () => {
       calls.push({ endpoint, method });
       expect(authentication).toBe(account);
       if (method === "POST" || method === "PATCH") {
+        if (world.rateLimited) {
+          world.rateLimited = false;
+          throw new Error(
+            "GitHub workflow POST failed (403); outcome may be unknown",
+          );
+        }
         const text = (body as { body: string }).body;
         let row: (typeof world.comments)[number];
         if (method === "POST") {
@@ -229,7 +236,10 @@ describe("native PR readiness step", () => {
   it("resolves an uncertain create only by exactly one marked comment, never reposting", async () => {
     const f = fixture();
     f.world.failWrite = true;
-    await expect(f.step()).rejects.toThrow("lost response");
+    expect(await f.step()).toMatchObject({
+      readiness: { state: "ready" },
+      comment: "retry",
+    });
     expect(f.retained().comment).toMatchObject({
       state: "reserved",
       operation: "create",
@@ -240,13 +250,25 @@ describe("native PR readiness step", () => {
 
     const g = fixture();
     g.world.failWrite = true;
-    await expect(g.step()).rejects.toThrow("lost response");
+    expect(await g.step()).toMatchObject({ comment: "retry" });
     g.world.failWrite = false;
     g.world.comments = [];
     expect(await g.step()).toMatchObject({ comment: "unknown" });
     expect(await g.step()).toMatchObject({ comment: "unknown" });
     expect(g.calls.filter((c) => c.method === "POST")).toHaveLength(1);
     expect(g.world.comments).toHaveLength(0);
+  });
+
+  it("retries a create that GitHub rejected with a rate-limit 403", async () => {
+    const f = fixture();
+    f.world.rateLimited = true;
+    expect(await f.step()).toMatchObject({
+      readiness: { state: "ready" },
+      comment: "retry",
+    });
+    expect(f.retained().comment).toBeUndefined();
+    expect(await f.step()).toMatchObject({ comment: "posted" });
+    expect(f.world.comments).toHaveLength(1);
   });
 
   it("stops writing, without failing the pass, when the comment was deleted", async () => {
