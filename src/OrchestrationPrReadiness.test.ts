@@ -99,11 +99,13 @@ const github = (initial: World, between?: (world: World) => void) => {
           ref: "work/one",
           ...(state.headRepo ? { repo: { full_name: state.headRepo } } : {}),
         },
-        base: { ref: "main", sha: state.baseSha ?? baseSha },
+        base: { ref: "main", sha: baseSha },
         user: author,
       };
     }
     if (url.includes("/protection")) return state.protection;
+    if (url === "/repos/org/repo/branches/main")
+      return { commit: { sha: state.baseSha ?? baseSha } };
     if (url.includes("/rules/")) return state.rules ?? [];
     if (url.includes("/activity?")) {
       if (state.pushActivity === undefined) throw new Error("HTTP 404");
@@ -1296,6 +1298,32 @@ describe("code-owner review (individual owners)", () => {
       github(ownersWorld(), (w) => void (w.baseSha = "e".repeat(40))),
     );
     expect(moved.state).toBe("stale");
+  });
+
+  it("reads CODEOWNERS at the current base branch tip, not the PR base snapshot", async () => {
+    const tip = "f".repeat(40);
+    const transport = github(
+      ownersWorld({
+        baseSha: tip,
+        codeowners: { CODEOWNERS: "* @maintainer\n/src/ @someone-else\n" },
+      }),
+    );
+    const record = await observe(transport);
+    expect(record.state).toBe("pending");
+    expect(transport.mock.calls.map(([url]) => url)).toContain(
+      `/repos/org/repo/contents/CODEOWNERS?ref=${tip}`,
+    );
+  });
+
+  it("is unknown when the base branch tip is unobservable", async () => {
+    const transport = github(ownersWorld());
+    const inner = transport.getMockImplementation()!;
+    transport.mockImplementation(async (url: string) => {
+      if (url === "/repos/org/repo/branches/main") throw new Error("HTTP 500");
+      return inner(url);
+    });
+    const record = await observe(transport);
+    expect(record.state).toBe("unknown");
   });
 
   it("is unknown when more than 1000 changed files may exist", async () => {

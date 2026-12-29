@@ -256,12 +256,13 @@ earlier approval of the same commit never count. Missing,
 inaccessible or mismatched push activity keeps readiness `unknown`.
 
 When the base branch requires code-owner review, readiness reads the
-CODEOWNERS file at the PR's exact base commit (`.github/`, then the root, then
-`docs/`), GitHub's CODEOWNERS error list and up to 1000 changed files, all
+CODEOWNERS file at the base branch's current tip commit (`.github/`, then the
+root, then `docs/`), GitHub's CODEOWNERS error list and up to 1000 changed files, all
 read-only. Every changed path (renames under both names) whose last matching
 line names owners needs an authorized human approval of the head from one of
 those owners. The PR author's approval never counts. Paths owned by a team or
-an email address, unsupported pattern syntax (`!`, `[ ]`, `?`, `\`), any
+an email address, unsupported pattern syntax (`!`, `[ ]`, `?`, `\`, or `**`
+mixed with other characters in one segment), an unreadable base branch tip, any
 reported CODEOWNERS error, a missing or unreadable file, or more than 1000
 changed files keep readiness `unknown`. Team membership is not read, so no
 `read:org` scope is needed. Repository policies readiness does not evaluate,

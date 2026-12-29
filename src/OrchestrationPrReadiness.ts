@@ -1093,7 +1093,6 @@ async function readOnce(
   let baseRevision: string | null = null;
   try {
     const raw = obj(await transport(`${base}/pulls/${number}`, signal));
-    baseRevision = sha.safeParse(obj(raw.base).sha).data ?? null;
     const head = obj(raw.head);
     const repo = z.object({ full_name: z.string() }).safeParse(head.repo);
     headRepository = repo.data?.full_name;
@@ -1221,21 +1220,31 @@ async function readOnce(
     errors: null as unknown,
     files: null as unknown,
   };
-  if (
-    pr &&
-    baseRevision &&
-    checks?.unknownPolicies?.includes("code-owner-review")
-  )
-    Object.assign(
-      owners,
-      await readCodeOwnerEvidence(
-        transport,
-        base,
-        number,
-        baseRevision,
-        signal,
-      ),
-    );
+  if (pr && checks?.unknownPolicies?.includes("code-owner-review")) {
+    // GitHub applies CODEOWNERS from the base branch tip, not the PR's base snapshot.
+    try {
+      const branch = obj(
+        await transport(
+          `${base}/branches/${encodeURIComponent(pr.baseRef)}`,
+          signal,
+        ),
+      );
+      baseRevision = sha.safeParse(obj(branch.commit).sha).data ?? null;
+    } catch {
+      baseRevision = null;
+    }
+    if (baseRevision)
+      Object.assign(
+        owners,
+        await readCodeOwnerEvidence(
+          transport,
+          base,
+          number,
+          baseRevision,
+          signal,
+        ),
+      );
+  }
   const codeOwnerApproval = pr
     ? classifyPrCodeOwnerApproval({
         ...owners,
