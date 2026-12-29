@@ -1,4 +1,6 @@
 import { exec } from "node:child_process";
+import { mkdtemp, rmdir } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { Deferred, Duration, Effect, Schedule } from "effect";
 import { Display } from "./Display.js";
@@ -199,22 +201,46 @@ export const withSandboxLifecycle = <A>(
       expectedHeadBranch === undefined
         ? undefined
         : () =>
-            Effect.gen(function* () {
-              const { stdout } = yield* execOkWithGitTimeout(
-                sandbox,
-                branchCommand,
-                gitSetupTimeoutMs,
-                { cwd: sandboxRepoDir },
-              );
-              const observed = stdout.trim();
-              if (observed !== `refs/heads/${expectedHeadBranch}`)
-                return yield* new ExecError({
-                  command: branchCommand,
-                  message:
-                    "The requested branch is not checked out in the sandbox worktree",
-                });
-              return observed.slice("refs/heads/".length);
-            });
+            Effect.acquireUseRelease(
+              // Only the live host worktree can see this fresh empty directory.
+              Effect.tryPromise({
+                try: () => mkdtemp(join(hostRepoDir, ".sandcastle-head-")),
+                catch: (error) =>
+                  new ExecError({
+                    command: branchCommand,
+                    message: `Could not mark the host worktree: ${String(error)}`,
+                  }),
+              }),
+              (marker) =>
+                Effect.gen(function* () {
+                  const command = `git -C "${basename(marker)}" symbolic-ref --quiet HEAD`;
+                  const { stdout } = yield* execOkWithGitTimeout(
+                    sandbox,
+                    command,
+                    gitSetupTimeoutMs,
+                    { cwd: sandboxRepoDir },
+                  ).pipe(
+                    Effect.catchTag("ExecError", (error) =>
+                      Effect.fail(
+                        new ExecError({
+                          command,
+                          exitCode: error.exitCode,
+                          message: `Could not verify the authorized sandbox worktree: ${error.message}`,
+                        }),
+                      ),
+                    ),
+                  );
+                  const observed = stdout.trim();
+                  if (observed !== `refs/heads/${expectedHeadBranch}`)
+                    return yield* new ExecError({
+                      command,
+                      message:
+                        "The requested branch is not checked out in the sandbox worktree",
+                    });
+                  return observed.slice("refs/heads/".length);
+                }),
+              (marker) => Effect.promise(() => rmdir(marker)),
+            );
     if (expectedHeadBranch !== undefined && branch !== expectedHeadBranch)
       return yield* new ExecError({
         command: branchCommand,

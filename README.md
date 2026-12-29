@@ -2800,10 +2800,12 @@ must attest that the feedback belongs to the work item or its associated PR
 and return the exact source context. Core reads the branch, session, and opaque
 PR reference from the selected ledger revision; route and phase grants bind
 those references. Rework uses an explicit host `execution.resume` seam or a
-resumable Sandcastle profile on the current checkout. It never falls back to a
-fresh execution seam. A missing or stale context blocks, and an effect that
-reports a different branch or session cannot be recorded as completed. Retain
-the exact authorized `selectedPhase` for read-only feedback recovery.
+resumable Sandcastle profile on the current checkout. The default profile
+verifies that the sandbox sees the same worktree and branch and does not
+capture a replacement session. Rework never falls back to a fresh execution
+seam. A missing or stale context blocks, and an effect that reports a
+different branch or session cannot be recorded as completed. Retain the exact
+authorized `selectedPhase` for read-only feedback recovery.
 
 ### Comment feedback runbook
 

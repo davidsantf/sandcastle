@@ -507,6 +507,17 @@ export const orchestrate = (
                 // Flush any remaining buffered text deltas
                 textBuffer.dispose();
 
+                if (
+                  ctx.verifyExpectedBranch &&
+                  iterationResumeSession &&
+                  !iterationForkSession &&
+                  sessionId !== iterationResumeSession
+                )
+                  return yield* new SessionCaptureError({
+                    message: "The agent did not report the retained session",
+                    sessionId: iterationResumeSession,
+                  });
+
                 yield* display.status(label("Agent stopped"), "info");
 
                 // Capture session while sandbox is still alive. Usage from the
@@ -520,6 +531,8 @@ export const orchestrate = (
                   sessionId &&
                   bindMountHandle
                 ) {
+                  if (ctx.verifyExpectedBranch)
+                    yield* ctx.verifyExpectedBranch();
                   yield* display.status(label("Capturing session"), "info");
                   yield* Effect.tryPromise({
                     try: () =>

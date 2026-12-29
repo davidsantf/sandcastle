@@ -1,11 +1,12 @@
 import {
   readFileSync,
+  readdirSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
@@ -1345,21 +1346,29 @@ describe("buildStructuredOutputRetryFeedback", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Structured output retry — end-to-end (issue #825)
-// ---------------------------------------------------------------------------
-
 describe("guarded head-mode resume", () => {
+  const wrongBranch = "not checked out in the sandbox worktree";
   it.each([
-    ["before resume", 0, 0],
-    ["before launch", 1, 0],
-    ["after launch", 1, 1],
-    ["never", 1, 1],
+    [
+      "different checkout",
+      0,
+      0,
+      0,
+      "Could not verify the authorized sandbox worktree",
+    ],
+    ["before resume", 0, 0, 0, wrongBranch],
+    ["before launch", 1, 0, 0, wrongBranch],
+    ["after launch", 1, 1, 0, wrongBranch],
+    ["during capture", 1, 1, 1, wrongBranch],
+    ["replacement session", 1, 1, 0, "did not report the retained session"],
+    ["no change", 1, 1, 1, undefined],
   ] as const)(
-    "checks the sandbox checkout when it changes %s",
-    async (change, resumeCalls, agentCalls) => {
-      const cwd = mkdtempSync(join(tmpdir(), "sandcastle-rework-head-"));
+    "guards the worktree and session: %s",
+    async (change, resumeCalls, agentCalls, captureCalls, failure) => {
+      const root = mkdtempSync(join(tmpdir(), "sandcastle-rework-head-"));
+      const cwd = join(root, "authorized");
       try {
+        mkdirSync(cwd);
         const git = (...args: string[]) =>
           execFileSync("git", args, { cwd, stdio: "pipe" });
         git("init", "-b", "retained");
@@ -1373,9 +1382,23 @@ describe("guarded head-mode resume", () => {
           "-m",
           "retained branch",
         );
+        git("branch", "different");
+        const sandboxCwd =
+          change === "different checkout" ? join(root, "other") : cwd;
+        if (sandboxCwd !== cwd)
+          git("clone", "--branch", "retained", cwd, sandboxCwd);
         const base = claudeCode("test-model");
         const resumeIntoSandbox = vi.fn(async () => {});
         const captureToHost = vi.fn(async () => {});
+        const switchBranch = () => git("switch", "different");
+        if (change === "before launch")
+          resumeIntoSandbox.mockImplementationOnce(async () => {
+            switchBranch();
+          });
+        if (change === "during capture")
+          captureToHost.mockImplementationOnce(async () => {
+            switchBranch();
+          });
         const agent = {
           ...base,
           sessionStorage: {
@@ -1385,33 +1408,55 @@ describe("guarded head-mode resume", () => {
             captureToHost,
           },
         };
-        let observed = "retained";
         const launch = vi.fn();
         const sandbox = createBindMountSandboxProvider({
           name: "stub",
           create: async () => {
-            if (change === "before resume") observed = "different";
+            if (change === "before resume") switchBranch();
             return {
-              worktreePath: cwd,
+              worktreePath: sandboxCwd,
               exec: async (command, options) => {
                 if (options?.onLine) {
                   launch();
+                  const sessionId =
+                    change === "replacement session"
+                      ? "replacement-session"
+                      : "retained-session";
                   options.onLine(
-                    '{"type":"system","subtype":"init","session_id":"retained-session"}',
+                    JSON.stringify({
+                      type: "system",
+                      subtype: "init",
+                      session_id: sessionId,
+                    }),
                   );
                   options.onLine(
                     '{"type":"result","result":"<promise>COMPLETE</promise>"}',
                   );
-                  if (change === "after launch") observed = "different";
+                  if (change === "after launch") switchBranch();
                 }
-                return {
-                  stdout:
-                    command === "git symbolic-ref --quiet HEAD"
-                      ? `refs/heads/${observed}`
-                      : "",
-                  stderr: "",
-                  exitCode: 0,
-                };
+                const probe =
+                  /^git(?: -C "([^"]+)")? symbolic-ref --quiet HEAD$/.exec(
+                    command,
+                  );
+                if (probe) {
+                  const result = spawnSync(
+                    "git",
+                    [
+                      ...(probe[1] ? ["-C", probe[1]] : []),
+                      "symbolic-ref",
+                      "--quiet",
+                      "HEAD",
+                    ],
+                    { cwd: sandboxCwd, encoding: "utf8" },
+                  );
+                  if (result.error) throw result.error;
+                  return {
+                    stdout: result.stdout,
+                    stderr: result.stderr,
+                    exitCode: result.status ?? 1,
+                  };
+                }
+                return { stdout: "", stderr: "", exitCode: 0 };
               },
               copyFileIn: async () => {},
               copyFileOut: async () => {},
@@ -1419,10 +1464,6 @@ describe("guarded head-mode resume", () => {
             };
           },
         });
-        if (change === "before launch")
-          resumeIntoSandbox.mockImplementationOnce(async () => {
-            observed = "different";
-          });
         const result = run({
           agent,
           sandbox,
@@ -1434,23 +1475,30 @@ describe("guarded head-mode resume", () => {
           resumeSession: "retained-session",
           logging: { type: "file", path: join(cwd, "rework.log") },
         });
-        if (change === "never")
+        if (failure) await expect(result).rejects.toThrow(failure);
+        else
           await expect(result).resolves.toMatchObject({
             branch: "retained",
             iterations: [{ sessionId: "retained-session" }],
           });
-        else
-          await expect(result).rejects.toThrow(
-            "not checked out in the sandbox worktree",
-          );
         expect(resumeIntoSandbox).toHaveBeenCalledTimes(resumeCalls);
         expect(launch).toHaveBeenCalledTimes(agentCalls);
+        expect(captureToHost).toHaveBeenCalledTimes(captureCalls);
+        expect(
+          readdirSync(cwd).filter((entry) =>
+            entry.startsWith(".sandcastle-head-"),
+          ),
+        ).toEqual([]);
       } finally {
-        rmSync(cwd, { force: true, recursive: true });
+        rmSync(root, { force: true, recursive: true });
       }
     },
   );
 });
+
+// ---------------------------------------------------------------------------
+// Structured output retry — end-to-end (issue #825)
+// ---------------------------------------------------------------------------
 
 describe("output.maxRetries end-to-end", () => {
   let consoleSpy: ReturnType<typeof vi.spyOn>;

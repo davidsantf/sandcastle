@@ -384,7 +384,7 @@ export interface RunOptions<A extends AgentProvider = AgentProvider> {
   /** Branch strategy — controls how the agent's changes relate to branches.
    * Defaults to { type: "head" } for bind-mount providers and { type: "merge-to-head" } for isolated providers. */
   readonly branchStrategy?: BranchStrategy;
-  /** Require this checked-out branch in head mode before dispatch and at completion. */
+  /** Require this branch in the original head-mode worktree and verify any non-fork resume before capture. */
   readonly expectedHeadBranch?: string;
   /** Resume a prior Claude Code session by ID. The session JSONL must exist on the host. Incompatible with maxIterations > 1. */
   readonly resumeSession?: string;
