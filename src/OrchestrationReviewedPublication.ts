@@ -1,3 +1,4 @@
+import { readDeliveryRelease } from "./OrchestrationActiveDeliveries.js";
 import { realpathSync } from "node:fs";
 import { z } from "zod";
 import {
@@ -114,6 +115,8 @@ export async function publishReviewedWorkspaceImplementation(
       config.id,
       approval.proposalId,
     );
+    if (readDeliveryRelease(authorityStore, config.id, approval.proposalId))
+      throw new Error("Native delivery was released; no further effects");
     const project = catalog.projects[0]!;
     const gate = nativePublicationGate(config, proposal, task, true);
     const rule = config.runtime.changeRequests?.find(

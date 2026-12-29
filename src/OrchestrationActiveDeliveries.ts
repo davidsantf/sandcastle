@@ -66,12 +66,22 @@ export function recordDeliveryRelease(
   return parsed;
 }
 
-/** Admitted or possibly admitted: uncertain dispatch outcomes count (fail closed). */
-export const isAdmittedDelivery = (proposal: OrchestrationProposal) =>
-  proposal.status === "dispatching" ||
-  proposal.status === "dispatched" ||
-  (proposal.status === "unknown" &&
-    Boolean(proposal.approval ?? proposal.policyDecision));
+/**
+ * Admitted or possibly admitted: uncertain dispatch outcomes count (fail
+ * closed), including in-flight proposals later superseded by re-ingestion.
+ */
+export const isAdmittedDelivery = (proposal: OrchestrationProposal) => {
+  const status =
+    proposal.status === "superseded"
+      ? proposal.supersededFrom
+      : proposal.status;
+  return (
+    status === "dispatching" ||
+    status === "dispatched" ||
+    (status === "unknown" &&
+      Boolean(proposal.approval ?? proposal.policyDecision))
+  );
+};
 
 const issueKey = ({ source }: OrchestrationProposal) =>
   JSON.stringify([source.sourceId, source.projectId, source.id]);

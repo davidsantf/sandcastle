@@ -1109,6 +1109,49 @@ describe("workspace-wide active delivery limit", () => {
     expect(dispatch).toHaveBeenCalledOnce();
     expect(statuses(second)).toEqual({ "1": "unknown", "2": "approved" });
   });
+  it("keeps counting an uncertain admission after an issue edit supersedes it", async () => {
+    const ctx = executing();
+    await approveBoth(ctx);
+    let edited = false;
+    const editing: OrchestrationDiscoveryTransport = async (request, abort) => {
+      const response = await transport(request, abort);
+      const touch = (value: ReturnType<typeof row>) =>
+        edited && value.number === 1
+          ? { ...value, updated_at: "2026-11-10T08:00:00Z" }
+          : value;
+      return {
+        ...response,
+        body: Array.isArray(response.body)
+          ? response.body.map(touch)
+          : touch(response.body as ReturnType<typeof row>),
+      };
+    };
+    const dispatch = vi.fn(async () => {
+      throw new Error("worker outcome unknown");
+    });
+    const tick = createOrchestrationNativeTick({
+      evaluateFocus,
+      dispatch,
+      transport: () => editing,
+    });
+    expect(statuses(await tick(ctx))).toEqual({
+      "1": "unknown",
+      "2": "approved",
+    });
+    edited = true;
+    const reingested = await tick(ctx);
+    const first = reingested.proposals.filter(({ item }) => item.id === "1");
+    expect(first.map(({ proposal }) => proposal.status)).toContain(
+      "superseded",
+    );
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(
+      reingested.proposals.find(({ item }) => item.id === "2")!.proposal.status,
+    ).toBe("approved");
+    expect(reingested.diagnostics.join()).toContain(
+      "queued: active delivery limit 1 reached",
+    );
+  });
 });
 describe("active delivery release records", () => {
   const proposals = async () => {

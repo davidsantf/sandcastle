@@ -36,6 +36,7 @@ import type { GithubWorkflowTransport } from "./OrchestrationGithubWorkflow.js";
 import {
   deliveryCapacity,
   readDeliveryRelease,
+  recordDeliveryRelease,
 } from "./OrchestrationActiveDeliveries.js";
 import { capturedNativeThreadIds } from "./OrchestrationPrFeedbackEffects.js";
 import {
@@ -3626,6 +3627,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "recovery-lease-lost",
     "no-opt-in",
     "head",
+    "released",
   ] as const)(
     "hands off retained clean review to explicit revisioned publication authority: %s",
     async (mode) => {
@@ -3703,6 +3705,15 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           "Fixture explicit publication-only authority, not backend attestation.",
       };
       if (mode === "source") f.raw.body += " source drift";
+      if (mode === "released")
+        recordDeliveryRelease(f.store, config.id, {
+          schemaVersion: 1,
+          proposalId: lifecycle.proposalId,
+          reason: "abandoned",
+          actor: "operator",
+          evidence: "Operator abandoned the delivery",
+          at: new Date(0).toISOString(),
+        });
       if (mode === "head") {
         fs.writeFileSync(
           path.join(f.repositoryRoot, "src", "value.txt"),
@@ -3816,7 +3827,11 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           discoveryTransport: async () => ({ status: 200, body: f.raw }),
         });
       const callsBefore = vi.mocked(run).mock.calls.length;
-      if (["drift", "review", "source", "no-opt-in", "head"].includes(mode)) {
+      if (
+        ["drift", "review", "source", "no-opt-in", "head", "released"].includes(
+          mode,
+        )
+      ) {
         await expect(invoke()).rejects.toThrow();
         expect(f.publisher.create).not.toHaveBeenCalled();
       } else if (mode === "publish-readiness") {
