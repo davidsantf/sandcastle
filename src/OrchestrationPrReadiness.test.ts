@@ -1169,9 +1169,17 @@ describe("code-owner review (individual owners)", () => {
     },
   );
 
-  it.each(["!foo", "[ab].js", "a?.js", "\\#x", "/"])(
-    "refuses unsupported pattern %s",
-    (pattern) => expect(codeOwnersPatternMatcher(pattern)).toBeNull(),
+  it.each([
+    "!foo",
+    "[ab].js",
+    "a?.js",
+    "\\#x",
+    "/",
+    "/src/a.*b**",
+    "**.*",
+    "a**",
+  ])("refuses unsupported pattern %s", (pattern) =>
+    expect(codeOwnersPatternMatcher(pattern)).toBeNull(),
   );
 
   const classify = (

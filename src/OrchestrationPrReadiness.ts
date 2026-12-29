@@ -343,19 +343,17 @@ export function codeOwnersPatternMatcher(
   const segments = body.split("/");
   const last = segments[segments.length - 1]!;
   let regex = "";
-  segments.forEach((segment, index) => {
+  for (const [index, segment] of segments.entries()) {
     const final = index === segments.length - 1;
     if (segment === "**") {
       regex += final ? ".*" : "(?:.*/)?";
-      return;
+      continue;
     }
-    if (segment.includes("**")) {
-      regex += escapeRegex(segment)
-        .replaceAll("**", ".*")
-        .replaceAll(/(?<!\.)\*/g, "[^/]*");
-    } else regex += escapeRegex(segment).replaceAll("*", "[^/]*");
+    // `**` mixed into a segment has gitignore-specific meaning; not evaluated.
+    if (segment.includes("**")) return null;
+    regex += escapeRegex(segment).replaceAll("*", "[^/]*");
     if (!final) regex += "/";
-  });
+  }
   const suffix = directory ? "/.+" : last.includes("*") ? "" : "(?:/.+)?";
   const compiled = new RegExp(
     `^${anchored ? "" : "(?:.*/)?"}${regex}${suffix}$`,
