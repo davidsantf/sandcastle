@@ -32,6 +32,7 @@ import {
 } from "./OrchestrationGithubWorkflow.js";
 import { readNativeDispatchBinding } from "./OrchestrationNativeDispatch.js";
 import * as nativePublisher from "./OrchestrationNativePublisher.js";
+import * as nativeReview from "./OrchestrationNativeReview.js";
 import { runWorkspacePrWorker } from "./OrchestrationPrWorker.js";
 import {
   OrchestrationWorkspaceStore,
@@ -51,6 +52,8 @@ const probePrefix = `live-probe/issue-${issue}-${runId}`;
 const remote = `https://github.com/${repository}.git`;
 const folders: string[] = [];
 const blocked: string[] = [];
+const probeBranches: string[] = [];
+const publisherCreates: string[] = [];
 
 // Copilot CLI probes are answered locally; the model runner is never reached.
 vi.mock("./run.js", () => ({
@@ -91,10 +94,13 @@ const api = async (suffix: string, method = "GET", body?: unknown) => {
     },
   );
   const text = await response.text();
-  return {
-    status: response.status,
-    body: text ? (JSON.parse(text) as unknown) : null,
-  };
+  let parsed: unknown = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    parsed = text;
+  }
+  return { status: response.status, body: parsed };
 };
 type Pull = {
   number: number;
@@ -201,53 +207,77 @@ const recordedWorkflow: GithubWorkflowTransport = (
 afterAll(async () => {
   if (!enabled) return;
   const evidence: Record<string, unknown> = { runId, probePrefix, blocked };
-  try {
-    const pulls = await probePulls();
-    for (const pr of pulls) {
-      expect(pr.merged_at).toBeNull();
-      if (pr.state === "open")
-        expect(
-          (await api(`/pulls/${pr.number}`, "PATCH", { state: "closed" }))
-            .status,
-        ).toBe(200);
+  const failures: string[] = [];
+  // Every step runs independently so one failure cannot strand a probe PR or branch.
+  const attempt = async (step: string, action: () => Promise<void>) => {
+    try {
+      await action();
+    } catch (error) {
+      failures.push(`${step}: ${(error as Error).message}`);
     }
-    for (const { branch } of await probeRefs())
-      expect(
-        (
-          await api(
-            `/git/refs/heads/${branch.split("/").map(encodeURIComponent).join("/")}`,
-            "DELETE",
-          )
-        ).status,
-      ).toBe(204);
-    const after = await probePulls();
-    evidence.cleanup = {
-      pulls: after.map((pr) => ({
-        number: pr.number,
-        state: pr.state,
-        merged: pr.merged_at !== null,
-        head: pr.head.ref,
-      })),
-      remainingRefs: await probeRefs(),
-    };
-    expect(after.every((pr) => pr.state === "closed" && !pr.merged_at)).toBe(
-      true,
-    );
-    expect(await probeRefs()).toEqual([]);
-    const runs = await api(
-      `/actions/runs?created=>=${new Date(Date.now() - 3_600_000).toISOString().slice(0, 10)}&per_page=100`,
-    );
-    expect(runs.status).toBe(200);
-    evidence.actionsRuns = (
-      runs.body as { workflow_runs: { head_branch: string; id: number }[] }
-    ).workflow_runs
-      .filter((entry) => entry.head_branch?.startsWith(`${probePrefix}-`))
-      .map((entry) => entry.id);
+  };
+  try {
+    let pulls: Pull[] = [];
+    await attempt("list PRs", async () => {
+      pulls = await probePulls();
+    });
+    for (const pr of pulls) {
+      if (pr.merged_at) failures.push(`PR #${pr.number} was merged`);
+      if (pr.state === "open")
+        await attempt(`close PR #${pr.number}`, async () => {
+          const closed = await api(`/pulls/${pr.number}`, "PATCH", {
+            state: "closed",
+          });
+          if (closed.status !== 200) throw new Error(`HTTP ${closed.status}`);
+        });
+    }
+    const branches = new Set(probeBranches);
+    await attempt("list refs", async () => {
+      for (const { branch } of await probeRefs()) branches.add(branch);
+    });
+    for (const branch of branches)
+      await attempt(`delete ${branch}`, async () => {
+        const deleted = await api(
+          `/git/refs/heads/${branch.split("/").map(encodeURIComponent).join("/")}`,
+          "DELETE",
+        );
+        if (![204, 422].includes(deleted.status))
+          throw new Error(`HTTP ${deleted.status}`);
+      });
+    await attempt("verify", async () => {
+      const after = await probePulls();
+      const remainingRefs = await probeRefs();
+      evidence.cleanup = {
+        pulls: after.map((pr) => ({
+          number: pr.number,
+          state: pr.state,
+          merged: pr.merged_at !== null,
+          head: pr.head.ref,
+        })),
+        remainingRefs,
+      };
+      if (after.some((pr) => pr.state !== "closed" || pr.merged_at))
+        throw new Error("a probe PR is open or merged");
+      if (remainingRefs.length) throw new Error("probe refs remain");
+    });
+    await attempt("actions runs", async () => {
+      const runs = await api(
+        `/actions/runs?created=>=${new Date(Date.now() - 3_600_000).toISOString().slice(0, 10)}&per_page=100`,
+      );
+      if (runs.status !== 200) throw new Error(`HTTP ${runs.status}`);
+      evidence.actionsRuns = (
+        runs.body as { workflow_runs: { head_branch: string; id: number }[] }
+      ).workflow_runs
+        .filter((entry) => entry.head_branch?.startsWith(`${probePrefix}-`))
+        .map((entry) => entry.id);
+    });
   } finally {
+    evidence.failures = failures;
     console.log(`LIVE-EVIDENCE ${JSON.stringify(evidence)}`);
     for (const folder of folders)
       fs.rmSync(folder, { recursive: true, force: true });
   }
+  expect(failures).toEqual([]);
 }, 180_000);
 
 async function liveWorkspace(scenario: "on" | "off") {
@@ -392,6 +422,7 @@ async function liveWorkspace(scenario: "on" | "off") {
       `github.com/${repository}/issues/${issue}`,
     );
     if (request.stage === "implement") {
+      probeBranches.push(request.task.branch);
       git(repositoryRoot, "checkout", "-b", request.task.branch, "main");
       fs.mkdirSync(path.join(repositoryRoot, "live-probe"), {
         recursive: true,
@@ -473,6 +504,7 @@ async function liveWorkspace(scenario: "on" | "off") {
           transport: () => transport,
           invoke: invoke as unknown as typeof run,
           githubWorkflowTransport: recordedWorkflow,
+          prPush: async (_revision, branch) => reject(`PR push to ${branch}`),
           prRiskLane: false,
         })({ ...context, journalPath: filename });
       },
@@ -503,8 +535,8 @@ describe.skipIf(!enabled)("live serial lifecycle (issue 32)", () => {
   vi.spyOn(
     nativePublisher,
     "createNativeChangeRequestPublisher",
-  ).mockImplementation((options) =>
-    createPublisher({
+  ).mockImplementation((options) => {
+    const created = createPublisher({
       ...options,
       transport: {
         ...guardedPublisherTransport,
@@ -514,17 +546,42 @@ describe.skipIf(!enabled)("live serial lifecycle (issue 32)", () => {
           allowedAccounts: [account],
         }),
       },
-    }),
-  );
+    });
+    return {
+      ...created,
+      create: (request, ...rest) => {
+        publisherCreates.push(request.task.branch);
+        return created.create(request, ...rest);
+      },
+    };
+  });
 
   it("off: bounded-local work without opt-in authority publishes nothing", async () => {
     const w = await liveWorkspace("off");
     try {
-      for (let i = 0; i < 4; i++) await w.pass();
+      let last: Awaited<ReturnType<typeof w.pass>> | undefined;
+      for (let i = 0; i < 6; i++) last = await w.pass();
       const stages = w.requests.map((request) => request.stage);
       expect(stages.filter((stage) => stage === "implement")).toHaveLength(1);
       const branch = w.requests.find((r) => r.stage === "implement")!.task
         .branch;
+      // Held at the publication decision: implemented, validated and reviewed clean.
+      const task = last!.result!.lifecycles[0]!.tasks[0]!;
+      expect(task).toMatchObject({
+        implementationRecorded: true,
+        localValidation: { state: "passed" },
+      });
+      expect(task.pullRequest).toBeUndefined();
+      expect(
+        nativeReview.readNativeReviewRecord(
+          w.store,
+          nativeReview.nativeReviewKey(
+            w.configuration.id,
+            `assigned/api/${issue}`,
+          ),
+        )?.state,
+      ).toBe("clean");
+      expect(publisherCreates).not.toContain(branch);
       expect(
         (
           await api(
@@ -534,7 +591,9 @@ describe.skipIf(!enabled)("live serial lifecycle (issue 32)", () => {
       ).toBe(404);
       expect(await probeRefs()).toEqual([]);
       expect(await probePulls()).toEqual([]);
-      console.log(`LIVE-OFF ${JSON.stringify({ stages, branch })}`);
+      console.log(
+        `LIVE-OFF ${JSON.stringify({ stages, branch, status: task.status, stage: task.stage })}`,
+      );
     } finally {
       w.store.close();
     }
@@ -615,6 +674,7 @@ describe.skipIf(!enabled)("live serial lifecycle (issue 32)", () => {
       expect((await probePulls()).map((entry) => entry.number)).toEqual([
         pullRequest,
       ]);
+      expect(publisherCreates).toEqual([branch]);
 
       // Live readiness reads: no human approval exists, so nothing is ready.
       const followup = updateWorkspaceConfiguration(
@@ -646,6 +706,7 @@ describe.skipIf(!enabled)("live serial lifecycle (issue 32)", () => {
             {
               github: recordedWorkflow,
               invoke: w.invoke as unknown as typeof run,
+              push: async (_revision, target) => reject(`PR push to ${target}`),
               observe: async () => ({
                 schemaVersion: 1,
                 outcome: "waiting",
