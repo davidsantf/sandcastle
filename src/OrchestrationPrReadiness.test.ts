@@ -61,6 +61,10 @@ interface World {
   reviews: unknown[];
   checkConclusion: string;
   protection: Record<string, unknown>;
+  /** Thrown by the classic protection read instead of returning `protection`. */
+  protectionError?: string;
+  /** Exact branch read; defaults to a commit-only shape. */
+  branch?: Record<string, unknown>;
   permission: Record<string, string>;
   headRepo?: string;
   rules?: unknown[];
@@ -104,9 +108,12 @@ const github = (initial: World, between?: (world: World) => void) => {
         user: author,
       };
     }
-    if (url.includes("/protection")) return state.protection;
+    if (url.includes("/protection")) {
+      if (state.protectionError) throw new Error(state.protectionError);
+      return state.protection;
+    }
     if (url === "/repos/org/repo/branches/main")
-      return { commit: { sha: state.baseSha ?? baseSha } };
+      return state.branch ?? { commit: { sha: state.baseSha ?? baseSha } };
     if (url.includes("/rules/")) return state.rules ?? [];
     if (url.includes("/activity?")) {
       if (state.pushActivity === undefined) throw new Error("HTTP 404");
@@ -614,6 +621,161 @@ describe("latest-push approval and named unknown policies", () => {
         approvals,
       }).state,
     ).toBe("unknown");
+  });
+});
+
+describe("opt-in unprotected GitHub target (#151)", () => {
+  const notProtected =
+    "GitHub workflow GET failed (404); outcome may be unknown";
+  const branch = {
+    name: "main",
+    commit: { sha: baseSha },
+    protected: false,
+    protection: {
+      enabled: false,
+      required_status_checks: {
+        enforcement_level: "off",
+        contexts: [],
+        checks: [],
+      },
+    },
+  };
+  const unprotectedTarget = { repository: "org/repo", baseRef: "main" };
+  const unprotectedWorld = (overrides: Partial<World> = {}) =>
+    world({ protectionError: notProtected, branch, ...overrides });
+
+  it("stays unknown by default when the base has no protection", async () => {
+    const record = await observe(github(unprotectedWorld()));
+    expect(record.state).toBe("unknown");
+    expect(record.humanApproval.state).toBe("unknown");
+    expect(record.requiredChecks.state).toBe("unknown");
+    expect(record.reasons).toContain("review policy unknown");
+  });
+
+  it("is ready only with an authorized non-author human approval on the exact head", async () => {
+    const transport = github(unprotectedWorld());
+    const record = await observe(transport, { unprotectedTarget });
+    expect(record).toMatchObject({
+      state: "ready",
+      humanApproval: {
+        state: "approved",
+        requiredCount: 1,
+        approvals: [{ login: "maintainer", id: 2, commitId: head }],
+      },
+      requiredChecks: { state: "none", required: [] },
+      approvalSubstitute: false,
+      mergeAuthorized: false,
+    });
+    const urls = transport.mock.calls.map(([url]) => url);
+    expect(urls).toContain("/repos/org/repo/branches/main/protection");
+    expect(urls).toContain("/repos/org/repo/branches/main");
+  });
+
+  it.each([
+    ["no review", []],
+    ["a bot approval", [approve(bot)]],
+    ["an author self-approval", [approve(author)]],
+    ["an unauthorized approval", [approve(outsider)]],
+    ["a stale-head approval", [approve(human, stale)]],
+  ])("stays pending with %s, even with agent evidence", async (_, reviews) => {
+    const record = await observe(github(unprotectedWorld({ reviews })), {
+      unprotectedTarget,
+      agentEvidence: [
+        failBeforeFixReadinessEvidence(
+          notAssessedFailBeforeFixProof({
+            headRevision: head,
+            reason: "feature task",
+          }),
+        ),
+        reviewerModelFamilyReadinessEvidence({
+          revision: head,
+          relationship: "different-family",
+          evidenceDigest: "e".repeat(64),
+        }),
+      ],
+    });
+    expect(record.state).toBe("pending");
+    expect(record.humanApproval).toMatchObject({
+      state: "pending",
+      approvals: [],
+    });
+  });
+
+  it.each([
+    [
+      "a permission failure",
+      {
+        protectionError:
+          "GitHub workflow GET failed (403); outcome may be unknown",
+      },
+    ],
+    [
+      "a transport failure",
+      { protectionError: "GitHub read failed; check host gh authentication" },
+    ],
+    ["a 404 without branch evidence", { branch: { commit: { sha: baseSha } } }],
+    ["a protected branch", { branch: { ...branch, protected: true } }],
+    [
+      "enabled protection",
+      { branch: { ...branch, protection: { enabled: true } } },
+    ],
+    ["a different branch name", { branch: { ...branch, name: "other" } }],
+    ["a malformed branch", { branch: { ...branch, protected: "false" } }],
+    ["applicable rules", { rules: [{ type: "deletion", parameters: {} }] }],
+    [
+      "a malformed rules read",
+      { rules: { type: "deletion" } as unknown as unknown[] },
+    ],
+  ] as const)("stays unknown on %s", async (_, overrides) => {
+    const record = await observe(
+      github(unprotectedWorld(overrides as Partial<World>)),
+      { unprotectedTarget },
+    );
+    expect(record.state).toBe("unknown");
+    expect(record.humanApproval.state).toBe("unknown");
+  });
+
+  it.each([
+    ["another repository", { repository: "org/other", baseRef: "main" }],
+    ["another base", { repository: "org/repo", baseRef: "release" }],
+  ])("does not apply to %s", async (_, target) => {
+    const record = await observe(github(unprotectedWorld()), {
+      unprotectedTarget: target,
+    });
+    expect(record.state).toBe("unknown");
+    expect(record.requiredChecks.state).toBe("unknown");
+  });
+
+  it("lets the required-check hub report known empty policy only when opted in", async () => {
+    const { createGitHubOrchestrationHub } =
+      await import("./MultiProjectHubs.js");
+    const transport = github(unprotectedWorld());
+    expect(
+      await createGitHubOrchestrationHub(transport)(project, signal()),
+    ).toMatchObject({ policiesKnown: false, revision: "" });
+    expect(
+      await createGitHubOrchestrationHub(transport, { unprotectedTarget })(
+        project,
+        signal(),
+      ),
+    ).toEqual({
+      revision: head,
+      policiesKnown: true,
+      required: [],
+      checks: [],
+      labels: [],
+    });
+  });
+
+  it("is stale when the base becomes protected between reads", async () => {
+    const record = await observe(
+      github(unprotectedWorld(), (state) => {
+        delete state.protectionError;
+        state.branch = { ...branch, protected: true };
+      }),
+      { unprotectedTarget },
+    );
+    expect(record.state).toBe("stale");
   });
 });
 

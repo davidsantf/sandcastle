@@ -1177,6 +1177,9 @@ export async function runWorkspacePrWorker(
                 })()
               : {}),
             comment: readinessPolicy.comment,
+            ...(readinessPolicy.unprotectedTarget
+              ? { unprotectedTarget: readinessPolicy.unprotectedTarget }
+              : {}),
             signal,
             validate: (revision) =>
               runNativeLocalValidation({

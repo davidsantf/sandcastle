@@ -279,6 +279,8 @@ export interface WorkspaceConfiguration {
           /** #91 evidence-only risk lane; on unless explicitly false. */
           risk?: boolean;
           failBeforeFix?: z.infer<typeof failBeforeFixPolicySchema>;
+          /** #151 opt-in: GitHub only, exactly this rule's repository and target. */
+          unprotectedTarget?: { repository: string; baseRef: string };
           /** Required for ADO sources; rejected for GitHub sources. */
           ado?: { authorizedApprovers: string[]; deadlineMs: number };
         };
@@ -363,6 +365,15 @@ export const workspaceConfigurationSchema = z.strictObject({
                   // #91 evidence-only risk lane; on unless explicitly false.
                   risk: z.boolean().optional(),
                   failBeforeFix: failBeforeFixPolicySchema.optional(),
+                  // #151: no branch protection on this exact repository/base.
+                  unprotectedTarget: z
+                    .strictObject({
+                      repository: z
+                        .string()
+                        .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
+                      baseRef: z.string().min(1).max(200),
+                    })
+                    .optional(),
                   ado: z
                     .strictObject({
                       // ADO identity GUIDs allowed to satisfy the human gate.
@@ -568,6 +579,16 @@ export function parseWorkspaceConfiguration(
       )
         throw new Error(
           "ADO follow-up is readiness-only: azure-cli authentication, reviewComments none and readiness.ado without a comment, risk or fail-before-fix; GitHub follow-up uses reviewComments fix without readiness.ado",
+        );
+      const unprotected = followup.readiness?.unprotectedTarget;
+      if (
+        unprotected &&
+        (source.hub.kind !== "github" ||
+          unprotected.repository !== source.hub.repository ||
+          unprotected.baseRef !== rule.targetBranch)
+      )
+        throw new Error(
+          "readiness.unprotectedTarget must name exactly the GitHub source repository and change request target branch",
         );
     }
     const proof = rule.followup?.readiness?.failBeforeFix;
