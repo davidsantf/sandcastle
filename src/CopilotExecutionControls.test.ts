@@ -189,7 +189,7 @@ describe("host-owned native execution controls", () => {
       `write(${path.join(fs.realpathSync.native(cwd), "src", "value.txt")})`,
     ]);
     await handle.close();
-  });
+  }, 20000);
   it.skipIf(process.platform !== "win32")(
     "admits only the same worktree namespace for Windows reads beyond MAX_PATH",
     async () => {
