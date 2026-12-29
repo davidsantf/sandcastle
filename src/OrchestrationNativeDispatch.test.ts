@@ -520,8 +520,18 @@ async function fixture(
     pass,
   };
 }
-// These scenarios execute multiple real Git/check/review subprocess stages.
-describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
+// These scenarios execute multiple real Git/check/review subprocess stages:
+// one full lifecycle spawns about 190 Git processes, several synchronously
+// (for example the per-pass repository check in
+// OrchestrationWorkspaceRepositories.ts). Windows process creation slows with
+// CPU contention, so under concurrent suite runs (#131) these tests ran
+// 1.5-3x longer while still finishing. With three concurrent full runs the
+// slowest test outside the lifecycle families took 27 s, and the multi-cycle
+// lifecycle families took 39-61 s. The budgets keep about 2x that headroom
+// and still fail a genuine hang.
+const suiteBudgetMs = 60_000;
+const lifecycleBudgetMs = 120_000;
+describe("native lifecycle fixtures", { timeout: suiteBudgetMs }, () => {
   const controls: CopilotExecutionControls = {
     profile: "local-files",
     maxAiCredits: 30,
@@ -1031,6 +1041,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       await f.pass(activeConfiguration);
       expect(vi.mocked(run).mock.calls.length).toBe(calls);
     },
+    lifecycleBudgetMs,
   );
 
   it.each(["fresh", "stale"] as const)(
@@ -1082,6 +1093,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       await f.pass(f.configuration);
       expect(vi.mocked(run).mock.calls.length).toBe(calls);
     },
+    lifecycleBudgetMs,
   );
 
   it("E2b typed initial-loop verdict never turns unknown review billing into clean or a new cycle", async () => {
@@ -3271,7 +3283,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         selected.mockRestore();
       }
     },
-    60000,
+    lifecycleBudgetMs,
   );
   it.each([
     ["github", false],
@@ -3327,6 +3339,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         selected.mockRestore();
       }
     },
+    lifecycleBudgetMs,
   );
   it("accepts ADO follow-up only as readiness-only Azure CLI policy", async () => {
     const approver = "00000000-0000-0000-0000-00000000000A";
