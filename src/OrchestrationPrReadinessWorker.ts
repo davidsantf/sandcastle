@@ -1,0 +1,324 @@
+import { z } from "zod";
+import type { OrchestrationHubTransport } from "./MultiProjectHubs.js";
+import { digest, type OrchestrationProject } from "./MultiProjectProtocol.js";
+import type { GithubAccountAuthentication } from "./OrchestrationGithubAccount.js";
+import type { GithubWorkflowTransport } from "./OrchestrationGithubWorkflow.js";
+import type { OrchestrationIntakeStore } from "./OrchestrationProposal.js";
+import {
+  observeGitHubPrReadiness,
+  prReadinessAgentEvidenceSchema,
+  prReadinessRecordSchema,
+  renderPrReadinessLines,
+  type PrReadinessAgentEvidence,
+  type PrReadinessRecord,
+} from "./OrchestrationPrReadiness.js";
+
+/**
+ * Native post-PR readiness wiring (#35 slice 2). Observes exact-head readiness,
+ * retains it additively, and maintains one host-owned evidence comment. It
+ * never approves, merges, closes, marks ready-for-review or repairs.
+ */
+const sha = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/);
+const hash = z.string().regex(/^[a-f0-9]{64}$/);
+
+export const prReadinessKey = (
+  namespace: string,
+  proposalId: string,
+  pullRequest: number,
+) => `native-pr-readiness/${digest([namespace, proposalId, pullRequest])}`;
+
+/** Producer slot for #90/#92: one evidence item per exact head and kind. */
+export const prReadinessEvidenceKey = (
+  namespace: string,
+  proposalId: string,
+  headRevision: string,
+  kind: PrReadinessAgentEvidence["kind"],
+) =>
+  `native-pr-readiness-evidence/${digest([namespace, proposalId, headRevision, kind])}`;
+
+const kinds = prReadinessAgentEvidenceSchema.shape.kind.options;
+
+/** Write-once per head and kind; differing evidence for the same slot is refused. */
+export function writePrReadinessEvidence(
+  store: OrchestrationIntakeStore,
+  namespace: string,
+  proposalId: string,
+  evidence: PrReadinessAgentEvidence,
+) {
+  const item = prReadinessAgentEvidenceSchema.parse(evidence);
+  const key = prReadinessEvidenceKey(
+    namespace,
+    proposalId,
+    item.revision,
+    item.kind,
+  );
+  const held = store.read(key);
+  if (held.value !== null) {
+    if (digest(held.value) === digest(item)) return;
+    throw new Error("Different readiness evidence already retained for head");
+  }
+  if (
+    !store.compareAndSwap(key, held.version, item, {
+      kind: "native-pr-readiness-evidence",
+      at: new Date().toISOString(),
+    })
+  )
+    throw new Error("Readiness evidence write conflict");
+}
+
+/** Reads only the current head's slots; malformed items stay visible as unknown. */
+export function readPrReadinessEvidence(
+  store: Pick<OrchestrationIntakeStore, "read">,
+  namespace: string,
+  proposalId: string,
+  headRevision: string,
+): unknown[] {
+  return kinds.flatMap((kind) => {
+    const value = store.read(
+      prReadinessEvidenceKey(namespace, proposalId, headRevision, kind),
+    ).value;
+    return value === null ? [] : [value];
+  });
+}
+
+const commentSchema = z.discriminatedUnion("state", [
+  z.strictObject({
+    state: z.literal("reserved"),
+    operation: z.enum(["create", "update"]),
+    id: z.number().int().positive().optional(),
+    bodyDigest: hash,
+  }),
+  z.strictObject({
+    state: z.literal("posted"),
+    id: z.number().int().positive(),
+    bodyDigest: hash,
+  }),
+  z.strictObject({ state: z.literal("unknown"), reason: z.string().min(1) }),
+]);
+export const prReadinessRetainedSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  pullRequest: z.number().int().positive(),
+  headRevision: sha.nullable(),
+  previousHead: sha.nullable(),
+  recordDigest: hash,
+  record: prReadinessRecordSchema,
+  comment: commentSchema.optional(),
+});
+export type PrReadinessRetained = z.infer<typeof prReadinessRetainedSchema>;
+
+/** GET-only bridge from the account-bound workflow transport to hub reads. */
+export function githubReadinessTransport(
+  api: GithubWorkflowTransport,
+  account: GithubAccountAuthentication,
+): OrchestrationHubTransport {
+  return (url, signal) => {
+    if (!url.startsWith("/repos/"))
+      throw new Error("Readiness reads only repository endpoints");
+    return api(url.slice(1), "GET", undefined, signal, account);
+  };
+}
+
+const unsafe =
+  /(?:gh[pousr]_[A-Za-z0-9]{20,}|Bearer [A-Za-z0-9._-]{20,}|-----BEGIN .*PRIVATE KEY)/;
+
+export function renderPrReadinessComment(
+  record: PrReadinessRecord,
+  marker: string,
+  previousHead: string | null,
+) {
+  return [
+    "## Exact-head readiness",
+    ...(previousHead && previousHead !== record.headRevision
+      ? [
+          `Supersedes readiness for previous head \`${previousHead}\`; that result no longer applies.`,
+        ]
+      : []),
+    ...renderPrReadinessLines(record).map((line) => `- ${line}`),
+    "",
+    "Evidence only. Human approval is the only merge gate. No approval, merge or close was performed.",
+    "",
+    marker,
+  ].join("\n");
+}
+
+export interface NativePrReadinessStepOptions {
+  store: OrchestrationIntakeStore;
+  namespace: string;
+  proposalId: string;
+  project: OrchestrationProject;
+  api: GithubWorkflowTransport;
+  account: GithubAccountAuthentication;
+  /** Host-read PR head before validation; readiness re-reads and binds it. */
+  headRevision: string;
+  /** Host-registered exact-head local validation; a throw is never success. */
+  validate(headRevision: string): Promise<unknown>;
+  comment: boolean;
+  signal: AbortSignal;
+}
+
+/**
+ * One readiness observation. A new head recomputes the record; the retained
+ * comment is edited in place to the new head. An uncertain create is resolved
+ * only by exactly one marked comment from the source account, otherwise the
+ * comment becomes `unknown` and is never written again by the host.
+ */
+export async function runNativePrReadinessStep(
+  options: NativePrReadinessStepOptions,
+): Promise<{ readiness: PrReadinessRecord; comment: string }> {
+  const { store, project, api, account, signal } = options;
+  if (project.hub.kind !== "github" || !project.hub.pullRequest)
+    throw new Error("Native readiness requires an exact GitHub PR binding");
+  const repository = project.hub.repository;
+  const pullRequest = project.hub.pullRequest;
+  const key = prReadinessKey(
+    options.namespace,
+    options.proposalId,
+    pullRequest,
+  );
+  let held = store.read(key);
+  const retained =
+    held.value === null ? null : prReadinessRetainedSchema.parse(held.value);
+  const persist = (value: PrReadinessRetained, kind: string) => {
+    if (
+      !store.compareAndSwap(key, held.version, value, {
+        kind,
+        at: new Date().toISOString(),
+      })
+    )
+      throw new Error("Readiness record ownership changed");
+    held = { ...held, version: held.version + 1, value };
+  };
+  let localValidation: unknown;
+  try {
+    localValidation = sha.safeParse(options.headRevision).success
+      ? await options.validate(options.headRevision)
+      : { invalid: true };
+  } catch {
+    signal.throwIfAborted();
+    // Present but undecodable: the evaluator reports unknown, never passed.
+    localValidation = { invalid: true };
+  }
+  const readiness = await observeGitHubPrReadiness({
+    transport: githubReadinessTransport(api, account),
+    project,
+    signal,
+    localValidation,
+    agentEvidence: readPrReadinessEvidence(
+      store,
+      options.namespace,
+      options.proposalId,
+      options.headRevision,
+    ),
+    expectations: { headRevision: options.headRevision },
+  });
+  const previousHead =
+    retained?.headRevision && retained.headRevision !== readiness.headRevision
+      ? retained.headRevision
+      : (retained?.previousHead ?? null);
+  let next: PrReadinessRetained = {
+    schemaVersion: 1,
+    pullRequest,
+    headRevision: readiness.headRevision,
+    previousHead,
+    recordDigest: digest(readiness),
+    record: readiness,
+    ...(retained?.comment ? { comment: retained.comment } : {}),
+  };
+  if (digest(next) !== digest(retained))
+    persist(next, `native-pr-readiness-${readiness.state}`);
+  if (!options.comment) return { readiness, comment: "disabled" };
+
+  const endpoint = `repos/${repository}/issues`;
+  const marker = `<!-- sandcastle-pr-readiness:${digest([options.namespace, options.proposalId, pullRequest])} -->`;
+  const body = renderPrReadinessComment(readiness, marker, previousHead);
+  if (body.length > 62000 || unsafe.test(body))
+    throw new Error("Readiness comment exceeds safe publication boundaries");
+  const bodyDigest = digest(body);
+  const postedSchema = z.object({
+    id: z.number().int().positive(),
+    body: z.string(),
+    user: z.object({ login: z.string() }),
+  });
+  const mine = (login: string) =>
+    login.toLowerCase() === account.account.toLowerCase();
+
+  let comment = next.comment;
+  if (comment?.state === "unknown") return { readiness, comment: "unknown" };
+  if (comment?.state === "reserved" && comment.operation === "create") {
+    const rows = z
+      .array(postedSchema)
+      .parse(
+        await api(
+          `${endpoint}/${pullRequest}/comments?per_page=100`,
+          "GET",
+          undefined,
+          signal,
+          account,
+        ),
+      );
+    const matches = rows.filter(
+      (row) => mine(row.user.login) && row.body.includes(marker),
+    );
+    comment =
+      rows.length < 100 &&
+      matches.length === 1 &&
+      digest(matches[0]!.body) === comment.bodyDigest
+        ? {
+            state: "posted",
+            id: matches[0]!.id,
+            bodyDigest: comment.bodyDigest,
+          }
+        : {
+            state: "unknown",
+            reason:
+              "Prior readiness comment outcome is not exactly evidenced; no repost",
+          };
+    next = { ...next, comment };
+    persist(next, "native-pr-readiness-comment-reconciled");
+    if (comment.state === "unknown") return { readiness, comment: "unknown" };
+  }
+  if (comment?.state === "posted" && comment.bodyDigest === bodyDigest)
+    return { readiness, comment: "current" };
+  // An uncertain in-place edit is idempotent and may be repeated with the new body.
+  const id = comment?.state === "posted" ? comment.id : comment?.id;
+  const operation = id ? "update" : "create";
+  next = {
+    ...next,
+    comment: {
+      state: "reserved",
+      operation,
+      ...(id ? { id } : {}),
+      bodyDigest,
+    },
+  };
+  persist(next, "native-pr-readiness-comment-reserved");
+  const posted = postedSchema.parse(
+    id
+      ? await api(
+          `${endpoint}/comments/${id}`,
+          "PATCH",
+          { body },
+          signal,
+          account,
+        )
+      : await api(
+          `${endpoint}/${pullRequest}/comments`,
+          "POST",
+          { body },
+          signal,
+          account,
+        ),
+  );
+  if (
+    !mine(posted.user.login) ||
+    posted.body !== body ||
+    (id && posted.id !== id)
+  )
+    throw new Error("Readiness comment write evidence mismatch");
+  next = {
+    ...next,
+    comment: { state: "posted", id: posted.id, bodyDigest },
+  };
+  persist(next, "native-pr-readiness-comment-posted");
+  return { readiness, comment: operation === "create" ? "posted" : "updated" };
+}

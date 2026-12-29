@@ -229,7 +229,11 @@ export interface WorkspaceConfiguration {
       targetBranch: string;
       draft: boolean;
       publicationReadiness?: "trusted-local-reviewed";
-      followup?: { pullRequests: number[]; reviewComments: "fix" };
+      followup?: {
+        pullRequests: number[];
+        reviewComments: "fix";
+        readiness?: { comment: boolean };
+      };
     }[];
     localValidation?: z.infer<typeof workspaceLocalValidationSchema>[];
     proposalPolicy?: {
@@ -303,6 +307,7 @@ export const workspaceConfigurationSchema = z.strictObject({
                   "duplicate PR follow-up",
                 ),
               reviewComments: z.literal("fix"),
+              readiness: z.strictObject({ comment: z.boolean() }).optional(),
             })
             .optional(),
         }),

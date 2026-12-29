@@ -23,6 +23,8 @@ import {
   settleNativePrFeedback,
 } from "./OrchestrationPrFeedbackEffects.js";
 import { checkNativePrFeedback } from "./OrchestrationPrFollowup.js";
+import { runNativeLocalValidation } from "./OrchestrationNativeValidation.js";
+import { runNativePrReadinessStep } from "./OrchestrationPrReadinessWorker.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
 import type { run } from "./run.js";
 
@@ -598,11 +600,92 @@ export async function runWorkspacePrWorker(
           : {}),
       };
       write();
-      if (result.outcome !== "handed_off")
+      if (result.outcome !== "handed_off") {
+        const readinessPolicy = rule.followup.readiness;
+        if (
+          readinessPolicy &&
+          result.outcome !== "merged" &&
+          !watch.pendingAcknowledgment
+        ) {
+          const project = catalog.projects.find(
+            (value) => value.id === task.projectId,
+          );
+          if (!project || source.hub.kind !== "github")
+            throw new Error("Readiness requires the exact bound project");
+          const raw = z
+            .object({ head: z.object({ sha: z.string() }) })
+            .parse(
+              await api(
+                `${endpoint}/pulls/${pullRequest}`,
+                "GET",
+                undefined,
+                signal,
+                authentication,
+              ),
+            );
+          const step = await runNativePrReadinessStep({
+            store,
+            namespace: config.id,
+            proposalId,
+            project: {
+              ...project,
+              hub: {
+                kind: "github",
+                repository: source.hub.repository,
+                pullRequest,
+              },
+            },
+            api,
+            account: authentication,
+            headRevision: raw.head.sha,
+            comment: readinessPolicy.comment,
+            signal,
+            validate: (revision) =>
+              runNativeLocalValidation({
+                configuration: config,
+                proposalId: `${proposal.id}/pr-ready/${revision}`,
+                projectId: project.id,
+                repositoryRoot: project.repositoryRoot,
+                revision,
+                signal,
+                store,
+                assertCurrent: async () => {
+                  if ((await current()).head.sha !== revision)
+                    throw new Error(
+                      "PR head changed before readiness validation",
+                    );
+                },
+                write(validationKey, value, kind) {
+                  const held = store.read(validationKey);
+                  if (
+                    !store.compareAndSwap(validationKey, held.version, value, {
+                      kind,
+                      at: new Date().toISOString(),
+                    })
+                  )
+                    throw new Error("Readiness validation conflict");
+                },
+              }),
+          });
+          // Readiness is an observation; it never approves, merges or closes.
+          return {
+            state:
+              step.readiness.state === "ready"
+                ? ("ready" as const)
+                : result.outcome,
+            diagnostic:
+              step.readiness.state === "ready"
+                ? "Exact-head readiness observed; human approval remains the only merge gate"
+                : "Native observation ended; PR is not declared complete",
+            readiness: step.readiness,
+            readinessComment: step.comment,
+          };
+        }
         return {
           state: result.outcome,
           diagnostic: "Native observation ended; PR is not declared complete",
         };
+      }
     }
   } catch (error) {
     if (

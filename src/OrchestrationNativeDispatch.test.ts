@@ -1184,6 +1184,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "worker-lost-push",
     "worker-conflict",
     "worker-ready",
+    "worker-readiness",
     "worker-preparation",
     "worker-preparation-admitted",
     "worker-pause",
@@ -1238,6 +1239,9 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                         followup: {
                           pullRequests: [91],
                           reviewComments: "fix" as const,
+                          ...(mode === "worker-readiness"
+                            ? { readiness: { comment: false } }
+                            : {}),
                         },
                       }),
                     ),
@@ -1347,6 +1351,9 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                   repo: { full_name: "fixture/api" },
                 },
                 base: { ref: "main", sha: target },
+                ...(mode === "worker-readiness"
+                  ? { user: { id: 9, login: "fixture-author", type: "User" } }
+                  : {}),
               }
             : { state: "open", labels: [] },
         );
@@ -1692,6 +1699,33 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           expect(outcome).toMatchObject({
             postPublication: { state: "waiting" },
           });
+          if (mode === "worker-readiness") {
+            // Readiness runs only after the repair push, on the exact pushed
+            // head; injected PR evidence lacks policy and human approval.
+            expect(outcome).toMatchObject({
+              postPublication: {
+                readiness: {
+                  headRevision: currentHead,
+                  approvalSubstitute: false,
+                  mergeAuthorized: false,
+                },
+                readinessComment: "disabled",
+              },
+            });
+            expect(
+              (outcome as { postPublication: { readiness: { state: string } } })
+                .postPublication.readiness.state,
+            ).not.toBe("ready");
+            expect(
+              github.mock.calls.every(
+                (call) => (call as unknown[])[1] === "GET",
+              ),
+            ).toBe(true);
+          } else
+            expect(
+              (outcome as { postPublication: Record<string, unknown> })
+                .postPublication,
+            ).not.toHaveProperty("readiness");
           expect(observations).toBe(2);
           expect(observedHeads).toEqual([head, currentHead]);
           expect(currentHead).not.toBe(head);

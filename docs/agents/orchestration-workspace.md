@@ -226,6 +226,40 @@ authoritative source timestamp; local capture does not establish remote freshnes
 No request/receipt format, persisted legacy review, read-only profile, ownership,
 accounting or publication authority is replaced by this evidence.
 
+#### Exact-head readiness (opt-in)
+
+Add `"readiness": { "comment": true }` to the same `followup` object to make the
+worker observe exact-head readiness once native observation reports nothing to
+fix. A handoff is still repaired first, and a merged PR is not observed. Enabling
+it changes the configuration digest, so an already-retained worker cursor needs
+the usual explicit reconciliation.
+
+For the current PR head, the worker:
+
+- runs the registered `runtime.localValidation` checks once per head and reuses
+  the retained result for that head (no registered checks means never ready);
+- reads any agent evidence retained for that exact head;
+- reads the PR, repository policy, required checks and reviews twice, read-only.
+
+The result is `ready` only with an authorized human approval (a non-bot,
+non-author reviewer with write, maintain or admin access) on that exact head,
+passed local validation for it, and no pending, failed or ambiguous required
+check. Any change between the two reads makes it `stale`. The worker returns
+`state: "ready"` with the readiness record; otherwise it keeps the native outcome
+and attaches the record.
+
+With `comment: true`, the host maintains one marked PR comment and edits it in
+place when the result changes, including naming the superseded head after a push.
+An uncertain comment creation is accepted only when exactly one marked comment
+from the source account matches. Otherwise it is recorded as unknown and never
+posted again. The comment is evidence only: human approval remains the only merge
+gate, and the worker makes no approval, merge, auto-merge, ready-for-review or
+close call.
+
+Producers such as fail-before-fix proof and reviewer model-family evidence
+attach through `writePrReadinessEvidence`, one item per head and kind. Evidence
+for any other head is ignored, and evidence can never satisfy the human gate.
+
 `workspace pr-followup --database <db> --file <operation.json>` exposes the same
 trusted host primitives for a **stopped/released** service. Do not start a second
 watcher beside the worker:

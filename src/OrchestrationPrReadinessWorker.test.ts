@@ -1,0 +1,292 @@
+import { describe, expect, it, vi } from "vitest";
+import type { OrchestrationProject } from "./MultiProjectProtocol.js";
+import type { GithubWorkflowTransport } from "./OrchestrationGithubWorkflow.js";
+import { reviewerModelFamilyReadinessEvidence } from "./OrchestrationPrReadiness.js";
+import {
+  prReadinessKey,
+  prReadinessRetainedSchema,
+  runNativePrReadinessStep,
+  writePrReadinessEvidence,
+} from "./OrchestrationPrReadinessWorker.js";
+
+const head = "a".repeat(40);
+const pushed = "c".repeat(40);
+const account = {
+  kind: "github-cli" as const,
+  account: "sandcastle-bot",
+  allowedAccounts: ["sandcastle-bot"],
+};
+const author = { login: "author", id: 1, type: "User" };
+const human = { login: "maintainer", id: 2, type: "User" };
+const bot = { login: "copilot[bot]", id: 4, type: "Bot" };
+const project: OrchestrationProject = {
+  id: "api",
+  repositoryRoot: process.cwd(),
+  mode: "individual",
+  hub: { kind: "github", repository: "org/repo", pullRequest: 7 },
+};
+const validation = (revision: string) => ({
+  revision,
+  configurationRevision: 1,
+  commandsDigest: "d".repeat(64),
+  state: "passed",
+  evaluatedScope: 2,
+  checks: [{ name: "unit", state: "passed", evaluatedScope: 2 }],
+});
+
+const memoryStore = () => {
+  const values = new Map<string, { version: number; value: unknown }>();
+  return {
+    values,
+    read: (key: string) => values.get(key) ?? { version: 0, value: null },
+    compareAndSwap: (key: string, version: number, value: unknown) => {
+      if ((values.get(key)?.version ?? 0) !== version) return false;
+      values.set(key, { version: version + 1, value: structuredClone(value) });
+      return true;
+    },
+  };
+};
+
+const fixture = () => {
+  const world = {
+    head,
+    state: "open",
+    reviews: [
+      { id: 10, state: "APPROVED", commit_id: head, user: human },
+    ] as unknown[],
+    comments: [] as { id: number; body: string; user: { login: string } }[],
+    failWrite: false,
+  };
+  const calls: { endpoint: string; method: string }[] = [];
+  const api = vi.fn<GithubWorkflowTransport>(
+    async (endpoint, method, body, _signal, authentication) => {
+      calls.push({ endpoint, method });
+      expect(authentication).toBe(account);
+      if (method === "POST" || method === "PATCH") {
+        const text = (body as { body: string }).body;
+        let row: (typeof world.comments)[number];
+        if (method === "POST") {
+          row = {
+            id: 100 + world.comments.length,
+            body: text,
+            user: { login: account.account },
+          };
+          world.comments.push(row);
+        } else {
+          row = world.comments.find((c) =>
+            endpoint.endsWith(`/comments/${c.id}`),
+          )!;
+          row.body = text;
+        }
+        if (world.failWrite) throw new Error("lost response");
+        return row;
+      }
+      expect(method).toBe("GET");
+      if (endpoint === "repos/org/repo/pulls/7")
+        return {
+          state: world.state,
+          merged: false,
+          head: { sha: world.head, ref: "work/one" },
+          base: { ref: "main" },
+          user: author,
+        };
+      if (endpoint.includes("/protection"))
+        return { required_status_checks: { contexts: [], checks: [] } };
+      if (endpoint.includes("/rules/")) return [];
+      if (endpoint.includes("/check-runs"))
+        return { total_count: 0, check_runs: [] };
+      if (endpoint.includes("/status?")) return { statuses: [] };
+      if (endpoint.endsWith("/issues/7")) return { labels: [] };
+      if (endpoint.includes("/reviews?")) return world.reviews;
+      if (endpoint.includes("/issues/7/comments?")) return world.comments;
+      if (endpoint.includes("/collaborators/maintainer/permission"))
+        return { role_name: "maintain", user: human };
+      throw new Error(`unexpected ${method} ${endpoint}`);
+    },
+  );
+  const store = memoryStore();
+  const validate = vi.fn(async (revision: string) => validation(revision));
+  const step = (extra: { comment?: boolean; headRevision?: string } = {}) =>
+    runNativePrReadinessStep({
+      store,
+      namespace: "ws",
+      proposalId: "p1",
+      project,
+      api,
+      account,
+      headRevision: extra.headRevision ?? world.head,
+      validate,
+      comment: extra.comment ?? true,
+      signal: new AbortController().signal,
+    });
+  const retained = () =>
+    prReadinessRetainedSchema.parse(
+      store.read(prReadinessKey("ws", "p1", 7)).value,
+    );
+  return { world, calls, api, store, validate, step, retained };
+};
+
+describe("native PR readiness step", () => {
+  it("reaches ready on an authorized human approval and posts one evidence comment", async () => {
+    const f = fixture();
+    const result = await f.step();
+    expect(result).toMatchObject({
+      readiness: { state: "ready", headRevision: head, mergeAuthorized: false },
+      comment: "posted",
+    });
+    expect(f.validate).toHaveBeenCalledWith(head);
+    expect(f.world.comments).toHaveLength(1);
+    expect(f.world.comments[0]!.body).toContain("Readiness: ready at");
+    expect(f.world.comments[0]!.body).toContain(
+      "Human approval is the only merge gate",
+    );
+    expect(await f.step()).toMatchObject({ comment: "current" });
+    expect(f.calls.filter((c) => c.method !== "GET")).toEqual([
+      { endpoint: "repos/org/repo/issues/7/comments", method: "POST" },
+    ]);
+  });
+
+  it("never writes when the comment is disabled and only uses allowed endpoints", async () => {
+    const f = fixture();
+    expect(await f.step({ comment: false })).toMatchObject({
+      readiness: { state: "ready" },
+      comment: "disabled",
+    });
+    for (const call of f.calls) {
+      expect(call.method).toBe("GET");
+      expect(call.endpoint).not.toMatch(/merge|reviews$|labels|events|state/);
+    }
+  });
+
+  it("edits the same comment in place when a new head supersedes the old one", async () => {
+    const f = fixture();
+    await f.step();
+    f.world.head = pushed;
+    const result = await f.step();
+    // The human approval was on the old head, so the new head is not ready.
+    expect(result).toMatchObject({
+      readiness: { state: "pending", headRevision: pushed },
+      comment: "updated",
+    });
+    expect(f.world.comments).toHaveLength(1);
+    expect(f.world.comments[0]!.body).toContain(
+      `Supersedes readiness for previous head \`${head}\``,
+    );
+    expect(f.retained()).toMatchObject({
+      headRevision: pushed,
+      previousHead: head,
+      comment: { state: "posted", id: 100 },
+    });
+  });
+
+  it.each([
+    [
+      "bot-only approval",
+      (w: ReturnType<typeof fixture>["world"]) => {
+        w.reviews = [{ id: 10, state: "APPROVED", commit_id: head, user: bot }];
+      },
+    ],
+    [
+      "dismissed approval",
+      (w: ReturnType<typeof fixture>["world"]) => {
+        w.reviews.push({
+          id: 11,
+          state: "DISMISSED",
+          commit_id: head,
+          user: human,
+        });
+      },
+    ],
+    [
+      "closed PR",
+      (w: ReturnType<typeof fixture>["world"]) => {
+        w.state = "closed";
+      },
+    ],
+  ])("is not ready for a %s", async (_, change) => {
+    const f = fixture();
+    change(f.world);
+    expect((await f.step()).readiness.state).not.toBe("ready");
+  });
+
+  it("treats a stale host head or failed validation run as not ready", async () => {
+    const f = fixture();
+    expect((await f.step({ headRevision: pushed })).readiness.state).toBe(
+      "stale",
+    );
+    f.validate.mockRejectedValueOnce(new Error("checkout unavailable"));
+    const failed = await f.step();
+    expect(failed.readiness).toMatchObject({
+      state: "unknown",
+      localValidation: { state: "unknown" },
+    });
+  });
+
+  it("resolves an uncertain create only by exactly one marked comment, never reposting", async () => {
+    const f = fixture();
+    f.world.failWrite = true;
+    await expect(f.step()).rejects.toThrow("lost response");
+    expect(f.retained().comment).toMatchObject({
+      state: "reserved",
+      operation: "create",
+    });
+    f.world.failWrite = false;
+    expect(await f.step()).toMatchObject({ comment: "current" });
+    expect(f.world.comments).toHaveLength(1);
+
+    const g = fixture();
+    g.world.failWrite = true;
+    await expect(g.step()).rejects.toThrow("lost response");
+    g.world.failWrite = false;
+    g.world.comments = [];
+    expect(await g.step()).toMatchObject({ comment: "unknown" });
+    expect(await g.step()).toMatchObject({ comment: "unknown" });
+    expect(g.calls.filter((c) => c.method === "POST")).toHaveLength(1);
+    expect(g.world.comments).toHaveLength(0);
+  });
+
+  it("attaches only current-head agent evidence, which never satisfies the human gate", async () => {
+    const f = fixture();
+    f.world.reviews = [];
+    writePrReadinessEvidence(
+      f.store,
+      "ws",
+      "p1",
+      reviewerModelFamilyReadinessEvidence({
+        revision: head,
+        relationship: "different-family",
+        evidenceDigest: "e".repeat(64),
+      }),
+    );
+    writePrReadinessEvidence(
+      f.store,
+      "ws",
+      "p1",
+      reviewerModelFamilyReadinessEvidence({
+        revision: pushed,
+        relationship: "same-family",
+        evidenceDigest: "f".repeat(64),
+      }),
+    );
+    const result = await f.step();
+    expect(result.readiness.state).toBe("pending");
+    expect(result.readiness.agentEvidence).toEqual([
+      expect.objectContaining({ revision: head, outcome: "different-family" }),
+    ]);
+    expect(f.world.comments[0]!.body).toContain(
+      "Reviewer/implementer model family: different-family (evidence, not approval)",
+    );
+    expect(() =>
+      writePrReadinessEvidence(
+        f.store,
+        "ws",
+        "p1",
+        reviewerModelFamilyReadinessEvidence({
+          revision: head,
+          relationship: "same-family",
+          evidenceDigest: "e".repeat(64),
+        }),
+      ),
+    ).toThrow("Different readiness evidence");
+  });
+});
