@@ -76,6 +76,10 @@ const fixture = () => {
           row = world.comments.find((c) =>
             endpoint.endsWith(`/comments/${c.id}`),
           )!;
+          if (!row)
+            throw new Error(
+              "GitHub workflow PATCH failed (404); outcome may be unknown",
+            );
           row.body = text;
         }
         if (world.failWrite) throw new Error("lost response");
@@ -243,6 +247,22 @@ describe("native PR readiness step", () => {
     expect(await g.step()).toMatchObject({ comment: "unknown" });
     expect(g.calls.filter((c) => c.method === "POST")).toHaveLength(1);
     expect(g.world.comments).toHaveLength(0);
+  });
+
+  it("stops writing, without failing the pass, when the comment was deleted", async () => {
+    const f = fixture();
+    await f.step();
+    f.world.comments = [];
+    f.world.head = pushed;
+    expect(await f.step()).toMatchObject({
+      readiness: { headRevision: pushed },
+      comment: "unknown",
+    });
+    expect(f.retained().comment).toMatchObject({ state: "unknown" });
+    f.world.reviews = [];
+    expect(await f.step()).toMatchObject({ comment: "unknown" });
+    expect(f.calls.filter((c) => c.method !== "GET")).toHaveLength(2);
+    expect(f.world.comments).toHaveLength(0);
   });
 
   it("attaches only current-head agent evidence, which never satisfies the human gate", async () => {

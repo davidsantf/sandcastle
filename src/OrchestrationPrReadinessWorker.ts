@@ -292,8 +292,14 @@ export async function runNativePrReadinessStep(
     },
   };
   persist(next, "native-pr-readiness-comment-reserved");
-  const posted = postedSchema.parse(
-    id
+  const terminal = (reason: string) => {
+    next = { ...next, comment: { state: "unknown", reason } };
+    persist(next, "native-pr-readiness-comment-unknown");
+    return { readiness, comment: "unknown" };
+  };
+  let response: unknown;
+  try {
+    response = id
       ? await api(
           `${endpoint}/comments/${id}`,
           "PATCH",
@@ -307,17 +313,28 @@ export async function runNativePrReadinessStep(
           { body },
           signal,
           account,
-        ),
-  );
+        );
+  } catch (error) {
+    signal.throwIfAborted();
+    // A definitive rejection (deleted comment, locked conversation, lost
+    // access) is permanent; stop writing instead of failing every pass.
+    if (error instanceof Error && /\((?:403|404)\)/.test(error.message))
+      return terminal(
+        `Readiness comment ${operation} was rejected by GitHub; no further writes`,
+      );
+    throw error;
+  }
+  const posted = postedSchema.safeParse(response);
   if (
-    !mine(posted.user.login) ||
-    posted.body !== body ||
-    (id && posted.id !== id)
+    !posted.success ||
+    !mine(posted.data.user.login) ||
+    posted.data.body !== body ||
+    (id && posted.data.id !== id)
   )
-    throw new Error("Readiness comment write evidence mismatch");
+    return terminal("Readiness comment write evidence mismatch; no repost");
   next = {
     ...next,
-    comment: { state: "posted", id: posted.id, bodyDigest },
+    comment: { state: "posted", id: posted.data.id, bodyDigest },
   };
   persist(next, "native-pr-readiness-comment-posted");
   return { readiness, comment: operation === "create" ? "posted" : "updated" };
