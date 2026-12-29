@@ -7,6 +7,7 @@ import type {
 import type {
   DevSquadSandcastleExecutionRequest,
   DevSquadSandcastleRunConfig,
+  DevSquadReworkReferences,
   RunDevSquadSandcastleExecutionOptions,
 } from "./DevSquadSandcastleExecutionAdapter.js";
 import type {
@@ -24,6 +25,9 @@ export interface DevSquadAdoPhaseFeedbackBinding {
   readonly sourceReceiptDigest: string;
   readonly evidenceDigest: string;
   readonly normalizedDigest: string;
+  readonly rework?: DevSquadReworkReferences & {
+    readonly sourceEvidenceDigest: string;
+  };
 }
 
 /** The host chooses phase vocabulary, ordering, plugin version, and transitions. */
@@ -47,7 +51,7 @@ export interface DevSquadAdoPhaseInput {
         readonly kind: "implement";
         readonly execution: Omit<
           DevSquadSandcastleExecutionRequest,
-          "sandcastle" | "signal"
+          "sandcastle" | "signal" | "rework"
         >;
         readonly approval: {
           readonly occurrence: string;
@@ -219,6 +223,7 @@ export interface DevSquadAdoPhaseResult {
     | "policy-denied"
     | "design-unverified"
     | "target-unverified"
+    | "resume-unavailable"
     | "receipt-unverified"
     | "dependency-failed"
     | "deadline"

@@ -15,7 +15,11 @@ import {
   updateWorkspaceConfiguration,
 } from "./OrchestrationWorkspace.js";
 import { createWorkspaceNativeTick } from "./OrchestrationWorkspaceHost.js";
-import type { WorkspaceNativeLifecycleHost } from "./OrchestrationNativePublication.js";
+import type {
+  NativePublicationTarget,
+  WorkspaceNativeLifecycleHost,
+} from "./OrchestrationNativePublication.js";
+import type { WorkspaceConfiguration } from "./OrchestrationWorkspaceContract.js";
 import {
   createWorkspaceNativeDispatcher,
   readNativeDispatchBinding,
@@ -564,6 +568,9 @@ describe("native lifecycle fixtures", { timeout: suiteBudgetMs }, () => {
     publicationOnly = false,
     failure?: "validation" | "review",
     reviewBeforePublication = false,
+    // Plan through the real bounded-local policy instead of a human approval;
+    // "on" also opts the change-request rule into policy publication authority.
+    boundedLocal?: "off" | "on",
   ) {
     const f = await fixture(provider, "execute", true, controls);
     const implementation = vi.mocked(run).getMockImplementation()!;
@@ -592,7 +599,7 @@ describe("native lifecycle fixtures", { timeout: suiteBudgetMs }, () => {
           "fixture review repair",
         );
       } else {
-        expect(["review", "plan"]).toContain(request.stage);
+        expect(["review", "plan", "specify"]).toContain(request.stage);
         if (failure === "review")
           throw new Error("Fixture reviewer transport interrupted");
         if (request.stage === "review") reviewed++;
@@ -681,6 +688,14 @@ describe("native lifecycle fixtures", { timeout: suiteBudgetMs }, () => {
             ? { reviewLoop: { maxIterations: 10 } }
             : {}),
           localValidation: [check],
+          ...(boundedLocal
+            ? {
+                proposalPolicy: {
+                  kind: "bounded-local" as const,
+                  rules: [{ sourceId: "assigned", taskTemplateId: "template" }],
+                },
+              }
+            : {}),
           ...(missing === "target"
             ? {}
             : {
@@ -695,33 +710,40 @@ describe("native lifecycle fixtures", { timeout: suiteBudgetMs }, () => {
                             "trusted-local-reviewed" as const,
                         }
                       : {}),
+                    ...(boundedLocal === "on"
+                      ? {
+                          publicationAuthority: "bounded-local-policy" as const,
+                        }
+                      : {}),
                   },
                 ],
               }),
         },
       }),
     );
-    const observed = f.queue.ingest(f.item, configuration.revision);
-    const planned = await f.queue.plan(
-      observed.id,
-      async () => ({
-        ...artifacts,
-        acceptance: [
-          {
-            criterion: "Trusted host check regression must pass",
-            verification: `Run configured host check: ${configuration.taskTemplates[0]!.acceptance[0]!.command}`,
-          },
-        ],
-      }),
-      signal(),
-    );
-    f.queue.review({
-      proposalId: planned.id,
-      proposalDigest: planned.digest!,
-      sourceRevision: planned.sourceRevision,
-      configurationRevision: configuration.revision,
-      decision: "approve",
-    });
+    if (!boundedLocal) {
+      const observed = f.queue.ingest(f.item, configuration.revision);
+      const planned = await f.queue.plan(
+        observed.id,
+        async () => ({
+          ...artifacts,
+          acceptance: [
+            {
+              criterion: "Trusted host check regression must pass",
+              verification: `Run configured host check: ${configuration.taskTemplates[0]!.acceptance[0]!.command}`,
+            },
+          ],
+        }),
+        signal(),
+      );
+      f.queue.review({
+        proposalId: planned.id,
+        proposalDigest: planned.digest!,
+        sourceRevision: planned.sourceRevision,
+        configurationRevision: configuration.revision,
+        decision: "approve",
+      });
+    }
     const calls: string[] = [];
     const publisher = {
       authorize: vi.fn(async () => {
@@ -4183,6 +4205,251 @@ describe("native lifecycle fixtures", { timeout: suiteBudgetMs }, () => {
       expect(vi.mocked(run)).toHaveBeenCalledTimes(2);
     },
   );
+  // Issue 157: the tick path resumes interrupted publication through the same
+  // named fences and GitHub reconcile as reviewed publication (#141).
+  function fakeGithubRemote(repositoryRoot: string) {
+    const remote = {
+      head: undefined as string | undefined,
+      prs: [] as Record<string, unknown>[],
+      pushes: 0,
+      posts: 0,
+      fault: undefined as "after-push" | "after-pr" | undefined,
+      // Runs once, right after the faulted push lands, to model concurrent drift.
+      onFault: undefined as (() => void) | undefined,
+      // Fails Git preflight before any effect, so a resumed create cannot finish.
+      outage: false,
+      account: "",
+    };
+    const repo = { full_name: "fixture/api" };
+    const transport: Partial<nativePublisher.NativePublisherTransport> = {
+      githubEnvironment: async () => ({
+        ...process.env,
+        GH_TOKEN: "fixture-token",
+      }),
+      git: async ({ args }) => {
+        if (args.includes("--get-url")) {
+          if (remote.outage) throw new Error("Injected Git outage");
+          return "https://github.com/fixture/api.git";
+        }
+        if (args.includes("rev-parse"))
+          return git(repositoryRoot, "rev-parse", "--verify", args.at(-1)!);
+        if (args.includes("push")) {
+          remote.pushes++;
+          remote.head = args.at(-1)!.split(":")[0];
+          if (remote.fault === "after-push") {
+            remote.fault = undefined;
+            remote.onFault?.();
+            throw new Error("Injected interruption after branch push");
+          }
+        }
+        return "";
+      },
+      http: async ({ url, method, body }) => {
+        if (method === "POST") {
+          const created = body as Record<string, string | boolean>;
+          remote.posts++;
+          const number = 100 + remote.prs.length;
+          remote.prs.push({
+            number,
+            html_url: `https://github.com/fixture/api/pull/${number}`,
+            state: "open",
+            merged: false,
+            draft: created.draft,
+            title: created.title,
+            body: created.body,
+            user: { login: remote.account },
+            head: { ref: created.head, sha: remote.head, repo },
+            base: { ref: created.base, repo },
+          });
+          if (remote.fault === "after-pr") {
+            remote.fault = undefined;
+            throw new Error("Injected interruption after PR create");
+          }
+          return { status: 201, body: remote.prs.at(-1) };
+        }
+        if (url.includes("/git/ref/heads/"))
+          return remote.head
+            ? {
+                status: 200,
+                body: {
+                  ref: `refs/heads/${decodeURIComponent(url.split("/git/ref/heads/")[1]!)}`,
+                  object: { sha: remote.head },
+                },
+              }
+            : { status: 404, body: {} };
+        if (url.includes("/pulls?")) return { status: 200, body: remote.prs };
+        const pull = /\/pulls\/(\d+)$/.exec(url);
+        if (pull)
+          return {
+            status: 200,
+            body: remote.prs.find((pr) => pr.number === Number(pull[1])),
+          };
+        if (url.includes("/timeline?"))
+          return {
+            status: 200,
+            body: remote.prs.map((pr) => ({
+              event: "cross-referenced",
+              source: {
+                issue: {
+                  html_url: pr.html_url,
+                  pull_request: { html_url: pr.html_url },
+                },
+              },
+            })),
+          };
+        return { status: 200, body: {} };
+      },
+    };
+    return {
+      remote,
+      publisher: (
+        configuration: WorkspaceConfiguration,
+        target: NativePublicationTarget,
+      ) => {
+        const auth = target.source.authentication;
+        remote.account = auth?.kind === "github-cli" ? auth.account : "";
+        return nativePublisher.createNativeChangeRequestPublisher({
+          configuration,
+          target,
+          transport,
+        });
+      },
+    };
+  }
+  async function githubPublicationScenario() {
+    const f = await publicationFixture("github");
+    const { remote, publisher } = fakeGithubRemote(f.repositoryRoot);
+    const lifecycleHost = {
+      ...f.lifecycleHost,
+      publisher: vi.fn((target: NativePublicationTarget) =>
+        publisher(f.configuration, target),
+      ),
+    };
+    // Each pass builds a fresh tick that reopens the run journal from disk.
+    const pass = async () =>
+      (await f.pass(f.configuration, lifecycleHost)).result!.lifecycles[0]!
+        .tasks[0]!;
+    await pass();
+    const invoked = vi.mocked(run).mock.calls.length;
+    const head = git(f.repositoryRoot, "rev-parse", f.requests[0]!.task.branch);
+    const created = () =>
+      remote.prs.filter((pr) => pr.number !== 7 && pr.number !== undefined)
+        .length;
+    return { f, remote, pass, invoked, head, created };
+  }
+  it.each(["after-push", "after-pr"] as const)(
+    "recovers a GitHub publication interrupted %s to exactly one PR without a worker or second push",
+    async (fault) => {
+      const { f, remote, pass, invoked, head, created } =
+        await githubPublicationScenario();
+      remote.fault = fault;
+      await pass();
+      const recovered = await pass();
+      expect(recovered).toMatchObject({ status: "pending", pullRequest: 100 });
+      for (let i = 0; i < 2; i++)
+        expect(await pass()).toMatchObject({ pullRequest: 100 });
+      expect(remote).toMatchObject({ pushes: 1, posts: 1, head });
+      expect(created()).toBe(1);
+      expect(f.calls).toContain("remote-checks");
+      expect(vi.mocked(run).mock.calls.length).toBe(invoked);
+    },
+    120_000,
+  );
+  it("keeps a resumable publication pending across restarts until it recovers to one PR", async () => {
+    const { remote, pass, invoked, head, created } =
+      await githubPublicationScenario();
+    remote.fault = "after-push";
+    remote.onFault = () => {
+      remote.outage = true;
+    };
+    for (let i = 0; i < 2; i++) {
+      const held = await pass();
+      expect(held).toMatchObject({ status: "pending", stage: "verify" });
+      expect(held.pullRequest).toBeUndefined();
+      expect(held.reason).toContain("resumable");
+    }
+    expect(remote).toMatchObject({ pushes: 1, posts: 0, head });
+    remote.outage = false;
+    expect(await pass()).toMatchObject({ status: "pending", pullRequest: 100 });
+    expect(await pass()).toMatchObject({ pullRequest: 100 });
+    expect(remote).toMatchObject({ pushes: 1, posts: 1, head });
+    expect(created()).toBe(1);
+    expect(vi.mocked(run).mock.calls.length).toBe(invoked);
+  }, 120_000);
+  it.each(["moved-head", "unmarked-pr"] as const)(
+    "never treats an interrupted GitHub publication with a %s as resumable",
+    async (drift) => {
+      const { remote, pass, invoked, head } = await githubPublicationScenario();
+      remote.fault = "after-push";
+      remote.onFault = () => {
+        if (drift === "moved-head") remote.head = "f".repeat(40);
+        else
+          remote.prs.push({
+            number: 7,
+            html_url: "https://github.com/fixture/api/pull/7",
+            state: "open",
+            merged: false,
+            draft: true,
+            title: "Someone else's PR",
+            body: "No sandcastle marker",
+            user: { login: remote.account },
+            head: {
+              ref: "unused",
+              sha: head,
+              repo: { full_name: "fixture/api" },
+            },
+            base: { ref: "main", repo: { full_name: "fixture/api" } },
+          });
+      };
+      for (let i = 0; i < 3; i++) {
+        const held = await pass();
+        expect(held.status).toBe("unknown");
+        expect(held.reason).not.toContain("resumable");
+        expect(held.pullRequest).toBeUndefined();
+      }
+      expect(remote).toMatchObject({ pushes: 1, posts: 0 });
+      expect(remote.prs).toHaveLength(drift === "unmarked-pr" ? 1 : 0);
+      expect(vi.mocked(run).mock.calls.length).toBe(invoked);
+    },
+    120_000,
+  );
+  it("never re-creates a PR after the PR-create fence when no attested PR exists", async () => {
+    const { remote, pass, invoked } = await githubPublicationScenario();
+    remote.fault = "after-pr";
+    remote.prs.length = 0;
+    const post = remote.prs.push.bind(remote.prs);
+    remote.prs.push = () => remote.prs.length; // The POST was lost before commit.
+    for (let i = 0; i < 3; i++) {
+      const held = await pass();
+      expect(held.status).toBe("unknown");
+      expect(held.reason).not.toContain("resumable");
+    }
+    remote.prs.push = post;
+    expect(remote).toMatchObject({ pushes: 1, posts: 1 });
+    expect(remote.prs).toHaveLength(0);
+    expect(vi.mocked(run).mock.calls.length).toBe(invoked);
+  }, 120_000);
+  it("holds an interrupted ADO publication because ADO has no reconcile", async () => {
+    const f = await publicationFixture("ado");
+    await f.pass(f.configuration, f.lifecycleHost);
+    f.publisher.create.mockImplementationOnce((async (
+      _request: OrchestrationWorkerRequest,
+      _intent: string,
+      _signal: AbortSignal,
+      beforeEffect: (effect?: string) => Promise<void>,
+    ) => {
+      await beforeEffect("branch-push");
+      throw new Error("Injected interruption after branch push");
+    }) as never);
+    for (let i = 0; i < 4; i++) {
+      const held = await f.pass(f.configuration, f.lifecycleHost);
+      if (i > 0)
+        expect(held.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+          status: "unknown",
+        });
+    }
+    expect(f.publisher.create).toHaveBeenCalledTimes(1);
+  }, 120_000);
   it("revalidates and independently assesses a scoped review repair before publishing its new revision", async () => {
     const f = await publicationFixture("github", undefined, true);
     const first = await f.pass(f.configuration, f.lifecycleHost);
@@ -4322,6 +4589,452 @@ describe("native lifecycle fixtures", { timeout: suiteBudgetMs }, () => {
     } finally {
       selected.mockRestore();
     }
+  });
+  // Controlled GET-only GitHub readiness for fixture PR 91; never a live hub.
+  function githubReadinessHarness(
+    f: Awaited<ReturnType<typeof publicationFixture>>,
+    proposalId: string,
+    branch: string,
+    unprotected = false,
+  ) {
+    const config = updateWorkspaceConfiguration(
+      f.store,
+      f.configuration.revision,
+      (current) => ({
+        ...current,
+        runtime: {
+          ...current.runtime,
+          changeRequests: current.runtime.changeRequests!.map((rule) => ({
+            ...rule,
+            followup: {
+              pullRequests: [91],
+              reviewComments: "fix" as const,
+              readiness: {
+                comment: false,
+                ...(unprotected
+                  ? {
+                      unprotectedTarget: {
+                        repository: "fixture/api",
+                        baseRef: "main",
+                      },
+                    }
+                  : {}),
+              },
+            },
+          })),
+        },
+      }),
+    );
+    const head = git(f.repositoryRoot, "rev-parse", branch);
+    const target = git(f.repositoryRoot, "rev-parse", "main");
+    const author = { login: "fixture-author", id: 9, type: "User" };
+    const human = { login: "maintainer", id: 2, type: "User" };
+    const agent = { login: "copilot[bot]", id: 4, type: "Bot" };
+    let reviews: unknown[] = [];
+    const requests: { endpoint: string; method: string }[] = [];
+    const github: NonNullable<
+      NonNullable<Parameters<typeof runWorkspacePrWorker>[2]>["github"]
+    > = async (endpoint, method) => {
+      requests.push({ endpoint, method });
+      expect(method).toBe("GET");
+      if (endpoint === "repos/fixture/api/pulls/91")
+        return {
+          state: "open",
+          merged: false,
+          draft: true,
+          mergeable: true,
+          head: {
+            ref: branch,
+            sha: head,
+            repo: { full_name: "fixture/api" },
+          },
+          base: { ref: "main", sha: target },
+          user: author,
+        };
+      if (endpoint.includes("/protection")) {
+        if (unprotected)
+          throw new Error(
+            "GitHub workflow GET failed (404); outcome may be unknown",
+          );
+        return { required_status_checks: { contexts: [], checks: [] } };
+      }
+      if (unprotected && endpoint === "repos/fixture/api/branches/main")
+        return {
+          name: "main",
+          protected: false,
+          commit: { sha: target },
+          protection: { enabled: false },
+        };
+      if (endpoint.includes("/rules/")) return [];
+      if (endpoint.includes("/check-runs"))
+        return { total_count: 0, check_runs: [] };
+      if (endpoint.includes("/status?")) return { statuses: [] };
+      if (endpoint.endsWith("/issues/91")) return { labels: [] };
+      if (endpoint.includes("/reviews?")) return reviews;
+      if (endpoint.includes("/issues/91/comments?")) return [];
+      if (endpoint.includes("/collaborators/maintainer/permission"))
+        return { role_name: "maintain", user: human };
+      throw new Error(`Unexpected fixture GitHub ${method} ${endpoint}`);
+    };
+    const workerPass = async () => {
+      let value: unknown;
+      await runLocalOrchestrationPass({
+        configuration: config,
+        store: f.store,
+        tick: async (context) => {
+          value = await runWorkspacePrWorker(
+            { ...context, journalPath: f.filename },
+            proposalId,
+            {
+              github,
+              observe: async () => ({
+                schemaVersion: 1,
+                outcome: "waiting",
+                feedback: {},
+                nativeText: "Injected observation; no live PR effects.",
+              }),
+            },
+          );
+        },
+      });
+      return value;
+    };
+    return {
+      head,
+      target,
+      human,
+      agent,
+      requests,
+      workerPass,
+      setReviews(value: unknown[]) {
+        reviews = value;
+      },
+    };
+  }
+  // #32 serial happy path on controlled adapters only; not live evidence.
+  it("delivers one admitted issue serially to a draft PR that is ready only after an exact-head human approval", async () => {
+    const f = await publicationFixture(
+      "github",
+      undefined,
+      false,
+      true,
+      undefined,
+      true,
+    );
+    const selected = vi
+      .spyOn(nativePublisher, "createNativeChangeRequestPublisher")
+      .mockReturnValue(f.publisher);
+    try {
+      const implemented = await f.pass(f.configuration);
+      const lifecycle = implemented.result!.lifecycles[0]!;
+      expect(lifecycle.tasks[0]).toMatchObject({
+        stage: "verify",
+        status: "pending",
+        publicationOnly: true,
+        implementationRecorded: true,
+        localValidation: { state: "passed", evaluatedScope: 2 },
+      });
+      expect(
+        nativeReview.readNativeReviewRecord(
+          f.store,
+          nativeReview.nativeReviewKey(f.configuration.id, "assigned/api/1"),
+        )?.state,
+      ).toBe("clean");
+      expect(f.requests.map((request) => request.stage)).toEqual(["implement"]);
+      const branch = f.requests[0]!.task.branch;
+      expect(f.publisher.create).not.toHaveBeenCalled();
+
+      await f.pass(f.configuration);
+      expect(selected).toHaveBeenCalledWith({
+        configuration: expect.objectContaining({
+          revision: f.configuration.revision,
+        }),
+        target: expect.objectContaining({ targetBranch: "main", draft: true }),
+      });
+      expect(f.publisher.create).toHaveBeenCalledOnce();
+      const paidCalls = vi.mocked(run).mock.calls.length;
+      const published = await f.pass(f.configuration);
+      expect(published.result!.lifecycles[0]!.tasks[0]).toMatchObject({
+        pullRequest: 91,
+      });
+      expect(published.result!.lifecycles[0]!.tasks[0]!.status).not.toBe(
+        "finished",
+      );
+
+      const reopened = new OrchestrationWorkspaceStore(f.filename);
+      let reopenedResult:
+        | Awaited<ReturnType<ReturnType<typeof createWorkspaceNativeTick>>>
+        | undefined;
+      try {
+        const reopenedStatus = await runLocalOrchestrationPass({
+          configuration: f.configuration,
+          store: reopened,
+          tick: async (context) => {
+            reopenedResult = await createWorkspaceNativeTick({
+              transport: () => f.transport,
+              invoke: run,
+            })({ ...context, journalPath: f.filename });
+          },
+        });
+        expect(reopenedStatus.lastFailure).toBeNull();
+        expect(reopenedStatus.state).not.toBe("blocked");
+      } finally {
+        reopened.close();
+      }
+      expect(reopenedResult!.lifecycles[0]!.tasks[0]).toMatchObject({
+        pullRequest: 91,
+      });
+      expect(f.publisher.create).toHaveBeenCalledOnce();
+      expect(vi.mocked(run).mock.calls).toHaveLength(paidCalls);
+
+      const readiness = githubReadinessHarness(f, lifecycle.proposalId, branch);
+      const { head, target, human, agent, requests, workerPass } = readiness;
+
+      expect(await workerPass()).toMatchObject({
+        state: "waiting",
+        readiness: {
+          state: "pending",
+          headRevision: head,
+          humanApproval: { state: "pending", approvals: [] },
+          localValidation: { state: "passed", revision: head },
+          approvalSubstitute: false,
+          mergeAuthorized: false,
+        },
+      });
+      for (const approval of [
+        { id: 10, state: "APPROVED", commit_id: head, user: agent },
+        { id: 11, state: "APPROVED", commit_id: target, user: human },
+      ]) {
+        readiness.setReviews([approval]);
+        expect(await workerPass()).toMatchObject({
+          state: "waiting",
+          readiness: { state: "pending", mergeAuthorized: false },
+        });
+      }
+      readiness.setReviews([
+        { id: 12, state: "APPROVED", commit_id: head, user: human },
+      ]);
+      expect(await workerPass()).toMatchObject({
+        state: "ready",
+        readinessComment: "disabled",
+        readiness: {
+          provider: "github",
+          state: "ready",
+          headRevision: head,
+          humanApproval: {
+            state: "approved",
+            approvals: [{ login: "maintainer", commitId: head }],
+          },
+          localValidation: { state: "passed", revision: head },
+          approvalSubstitute: false,
+          mergeAuthorized: false,
+        },
+      });
+
+      for (const request of requests) {
+        expect(request.method).toBe("GET");
+        expect(request.endpoint).not.toMatch(
+          /\/merge|auto-merge|\/dispatches|\/reruns?|\/events$|\/labels/,
+        );
+      }
+      expect(vi.mocked(run).mock.calls).toHaveLength(paidCalls);
+      expect(f.publisher.create).toHaveBeenCalledOnce();
+    } finally {
+      selected.mockRestore();
+    }
+  }, 120_000);
+  // #32 slice A: opt-in policy publication authority; controlled adapters only.
+  it.each(["off", "on", "stale", "unprotected"] as const)(
+    "publishes bounded-local work as a draft PR only with opt-in policy authority: %s",
+    async (mode) => {
+      const f = await publicationFixture(
+        "github",
+        undefined,
+        false,
+        true,
+        undefined,
+        true,
+        mode === "off" ? "off" : "on",
+      );
+      const selected = vi
+        .spyOn(nativePublisher, "createNativeChangeRequestPublisher")
+        .mockReturnValue(f.publisher);
+      try {
+        await f.pass(f.configuration);
+        const implemented = await f.pass(f.configuration);
+        const lifecycle = implemented.result!.lifecycles[0]!;
+        const proposal = f.queue
+          .list()
+          .find(
+            ({ proposal }) => proposal.id === lifecycle.proposalId,
+          )!.proposal;
+        expect(proposal.approval).toBeUndefined();
+        expect(proposal.policyDecision).toMatchObject({
+          kind: "bounded-local",
+          configurationRevision: f.configuration.revision,
+        });
+        expect(lifecycle.tasks[0]).toMatchObject({
+          implementationRecorded: true,
+          localValidation: { state: "passed" },
+        });
+        let active = f.configuration;
+        if (mode === "stale")
+          active = updateWorkspaceConfiguration(
+            f.store,
+            f.configuration.revision,
+            (current) => ({
+              ...current,
+              runtime: {
+                ...current.runtime,
+                proposalPolicy: {
+                  ...current.runtime.proposalPolicy!,
+                  rules: current.runtime.proposalPolicy!.rules.map((rule) => ({
+                    ...rule,
+                    needsInputTerms: ["unrelated fixture term"],
+                  })),
+                },
+              },
+            }),
+          );
+        const settled = await f.pass(active);
+        if (mode === "off" || mode === "stale") {
+          expect(f.publisher.create).not.toHaveBeenCalled();
+          expect(
+            settled.result!.lifecycles[0]!.tasks[0]!.pullRequest,
+          ).toBeUndefined();
+          return;
+        }
+        expect(selected).toHaveBeenCalledWith({
+          configuration: expect.objectContaining({
+            revision: f.configuration.revision,
+          }),
+          target: expect.objectContaining({
+            targetBranch: "main",
+            draft: true,
+          }),
+        });
+        expect(f.publisher.create).toHaveBeenCalledOnce();
+        const published = settled.result!.lifecycles[0]!.tasks[0]!;
+        expect(published).toMatchObject({ pullRequest: 91 });
+        const journal = new MultiProjectJournal(f.filename);
+        try {
+          const state = journal.states(lifecycle.runId)[0]!;
+          expect(
+            journal.readHostRecord(
+              publicationReadinessKey(lifecycle.runId, state.key),
+            ).value,
+          ).toMatchObject({
+            readiness: {
+              authority: "bounded-local-policy",
+              approvalDigest: digest(proposal.policyDecision),
+              backendAttested: false,
+            },
+          });
+        } finally {
+          journal.close();
+        }
+        // Policy publication authority never satisfies the human merge gate.
+        const readiness = githubReadinessHarness(
+          f,
+          lifecycle.proposalId,
+          f.requests[0]!.task.branch,
+          mode === "unprotected",
+        );
+        expect(await readiness.workerPass()).toMatchObject({
+          state: "waiting",
+          readiness: {
+            state: "pending",
+            headRevision: readiness.head,
+            humanApproval: { state: "pending", approvals: [] },
+            approvalSubstitute: false,
+            mergeAuthorized: false,
+          },
+        });
+        readiness.setReviews([
+          {
+            id: 12,
+            state: "APPROVED",
+            commit_id: readiness.head,
+            user: readiness.human,
+          },
+        ]);
+        expect(await readiness.workerPass()).toMatchObject({
+          state: "ready",
+          readiness: { state: "ready", mergeAuthorized: false },
+        });
+        for (const request of readiness.requests)
+          expect(request.method).toBe("GET");
+        if (mode === "unprotected")
+          expect(readiness.requests.map(({ endpoint }) => endpoint)).toEqual(
+            expect.arrayContaining([
+              "repos/fixture/api/branches/main/protection",
+              "repos/fixture/api/branches/main",
+            ]),
+          );
+      } finally {
+        selected.mockRestore();
+      }
+    },
+    120_000,
+  );
+  it("accepts policy publication authority only for draft trusted-local-reviewed bounded-local sources", async () => {
+    const f = await fixture("github", "execute", true, controls);
+    const rule = {
+      sourceId: "assigned",
+      targetBranch: "main",
+      draft: true,
+      publicationReadiness: "trusted-local-reviewed" as const,
+      publicationAuthority: "bounded-local-policy" as const,
+    };
+    const proposalPolicy = {
+      kind: "bounded-local" as const,
+      rules: [{ sourceId: "assigned", taskTemplateId: "template" }],
+    };
+    const parse = (
+      changeRequests: unknown[],
+      policy: typeof proposalPolicy | null = proposalPolicy,
+    ) =>
+      parseWorkspaceConfiguration({
+        ...f.configuration,
+        runtime: {
+          ...f.configuration.runtime,
+          changeRequests,
+          ...(policy ? { proposalPolicy: policy } : {}),
+        },
+      });
+    expect(parse([rule]).runtime.changeRequests![0]!.publicationAuthority).toBe(
+      "bounded-local-policy",
+    );
+    for (const [changeRequests, policy] of [
+      [[rule], null],
+      [[{ ...rule, draft: false }], proposalPolicy],
+      [[{ ...rule, publicationReadiness: undefined }], proposalPolicy],
+    ] as const)
+      expect(() => parse([...changeRequests], policy)).toThrow(
+        "bounded-local-policy publication authority",
+      );
+    const followup = (unprotectedTarget: unknown) => ({
+      sourceId: "assigned",
+      targetBranch: "main",
+      draft: true,
+      followup: {
+        pullRequests: [91],
+        reviewComments: "fix",
+        readiness: { comment: false, unprotectedTarget },
+      },
+    });
+    expect(
+      parse([followup({ repository: "fixture/api", baseRef: "main" })], null)
+        .runtime.changeRequests![0]!.followup!.readiness!.unprotectedTarget,
+    ).toEqual({ repository: "fixture/api", baseRef: "main" });
+    for (const target of [
+      { repository: "fixture/other", baseRef: "main" },
+      { repository: "fixture/api", baseRef: "release" },
+    ])
+      expect(() => parse([followup(target)], null)).toThrow(
+        "readiness.unprotectedTarget must name exactly",
+      );
+    expect(vi.mocked(run)).not.toHaveBeenCalled();
   });
   it.each([
     ["grant", "publish-pr"],

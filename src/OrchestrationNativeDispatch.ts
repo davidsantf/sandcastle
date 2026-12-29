@@ -23,7 +23,11 @@ import {
   type MultiProjectHost,
   type OrchestrationHostRunContext,
 } from "./MultiProjectOrchestrator.js";
-import { createOrchestrationChangeRequestRegistrar } from "./MultiProjectCoworkFactory.js";
+import {
+  createOrchestrationChangeRequestRegistrar,
+  createOrchestrationChangeRequestResumability,
+  type CoworkOrchestrationFactoryOptions,
+} from "./MultiProjectCoworkFactory.js";
 import {
   nativePublicationGate,
   type WorkspaceNativeLifecycleHost,
@@ -570,6 +574,22 @@ export function createWorkspaceNativeDispatcher(options: {
           rule.sourceId === proposal.source.sourceId &&
           rule.publicationReadiness === "trusted-local-reviewed",
       ) === true;
+    // Human approval, or (only on explicit opt-in) the current bounded-local
+    // policy decision; assertCurrent still checks policy/template currency.
+    const publicationDecision = () =>
+      proposal.approval
+        ? { authority: "human-approval" as const, decision: proposal.approval }
+        : proposal.policyDecision &&
+            configuration.runtime.changeRequests?.some(
+              (rule) =>
+                rule.sourceId === proposal.source.sourceId &&
+                rule.publicationAuthority === "bounded-local-policy",
+            )
+          ? {
+              authority: "bounded-local-policy" as const,
+              decision: proposal.policyDecision,
+            }
+          : undefined;
     const publicationEvidence = async (
       request: OrchestrationWorkerRequest,
       revision: string | undefined,
@@ -630,6 +650,94 @@ export function createWorkspaceNativeDispatcher(options: {
           "Publication requires current passing validation and separate clean review on the exact approved revision",
         );
       return { review, validation };
+    };
+    // One gated, re-verified publisher view for registration and its read-only
+    // resumability check. Named fences plus GitHub reconcile let the shared
+    // registrar resume an interrupted publication as reviewed publication does.
+    const gatedPublisher = async (
+      request: OrchestrationWorkerRequest,
+      abort: AbortSignal,
+    ): Promise<
+      | { evidence: string }
+      | {
+          context: OrchestrationHostRunContext;
+          publisher: CoworkOrchestrationFactoryOptions["changeRequests"];
+          target: NonNullable<
+            ReturnType<typeof nativePublicationGate>["target"]
+          >;
+        }
+    > => {
+      const gate = nativePublicationGate(configuration, proposal, task, true);
+      const context = registrationContext;
+      if (gate.missing.length || !gate.target || !context)
+        return { evidence: gate.evidence };
+      const assertPublishable = async () => {
+        await publicationEvidence(request, request.revision, abort);
+      };
+      await assertPublishable();
+      const publisher =
+        options.lifecycleHost?.publisher?.(gate.target) ??
+        createNativeChangeRequestPublisher({
+          configuration,
+          target: gate.target,
+        });
+      const reconcile =
+        gate.target.source.hub.kind === "github"
+          ? publisher.reconcile?.bind(publisher)
+          : undefined;
+      const resumable = reconcile
+        ? publisher.resumable?.bind(publisher)
+        : undefined;
+      const gated: CoworkOrchestrationFactoryOptions["changeRequests"] = {
+        async authorize(...args) {
+          await assertPublishable();
+          return publisher.authorize(...args);
+        },
+        async create(request, intent, signal, beforeEffect) {
+          await assertPublishable();
+          return publisher.create(request, intent, signal, async (effect) => {
+            await assertPublishable();
+            if (!beforeEffect)
+              throw new Error("Durable publication effect fence unavailable");
+            await beforeEffect(effect);
+          });
+        },
+        async attest(...args) {
+          await assertPublishable();
+          return publisher.attest(...args);
+        },
+        ...(reconcile
+          ? {
+              async reconcile(
+                request: OrchestrationWorkerRequest,
+                intent: string,
+                signal: AbortSignal,
+              ) {
+                await assertPublishable();
+                const receipt = await reconcile(request, intent, signal);
+                await assertPublishable();
+                return receipt;
+              },
+            }
+          : {}),
+        ...(resumable
+          ? {
+              async resumable(
+                request: OrchestrationWorkerRequest,
+                intent: string,
+                signal: AbortSignal,
+              ) {
+                await assertPublishable();
+                return resumable(request, intent, signal);
+              },
+            }
+          : {}),
+      };
+      return {
+        context,
+        publisher: gated,
+        target: gate.target,
+      };
     };
     const host: MultiProjectHost & {
       assessRecordedPhase(
@@ -737,7 +845,7 @@ export function createWorkspaceNativeDispatcher(options: {
             true,
           );
           await publicationEvidence(request, request.revision, signal);
-          return !gate.missing.length && !!proposal.approval;
+          return !gate.missing.length && !!publicationDecision();
         }
         if (request.stage !== "implement") {
           const gate = nativePublicationGate(
@@ -1136,10 +1244,11 @@ export function createWorkspaceNativeDispatcher(options: {
       async publicationReadiness(request, revision, abort) {
         if (!publicationOnly || options.lifecycleHost) return null;
         const gate = nativePublicationGate(configuration, proposal, task, true);
+        const authorized = publicationDecision();
         if (
           gate.missing.length ||
           configuration.runtime.executionTrust !== "trusted-local" ||
-          !proposal.approval
+          !authorized
         )
           return null;
         if (
@@ -1161,17 +1270,20 @@ export function createWorkspaceNativeDispatcher(options: {
           throw new Error(
             "Publication review does not bind to the original implementation request",
           );
+        const policy = authorized.authority === "bounded-local-policy";
         return {
           policy: "trusted-local-reviewed",
           trust: "trusted-local",
           backendAttested: false,
           revision,
           requestDigest: digest(request),
-          approvalDigest: digest(proposal.approval),
+          ...(policy ? { authority: authorized.authority } : {}),
+          approvalDigest: digest(authorized.decision),
           validationDigest: digest(validation),
           reviewDigest: digest(review),
-          evidence:
-            "Explicit revisioned publication-only policy; current human approval, host-run acceptance and separate clean CLI review. Trusted-local, not backend-attested; independent phase/final proof and remote checks remain required.",
+          evidence: policy
+            ? "Explicit revisioned publication-only policy with opt-in bounded-local policy authority (not a human approval); host-run acceptance and separate clean CLI review. Draft only; exact-head human PR approval remains the only merge gate. Trusted-local, not backend-attested; independent phase/final proof and remote checks remain required."
+            : "Explicit revisioned publication-only policy; current human approval, host-run acceptance and separate clean CLI review. Trusted-local, not backend-attested; independent phase/final proof and remote checks remain required.",
         };
       },
       async afterTask(registeredProject, registeredTask, state, abort) {
@@ -1216,43 +1328,23 @@ export function createWorkspaceNativeDispatcher(options: {
       },
       async registerChangeRequest(request, abort) {
         await assertCurrent();
-        const gate = nativePublicationGate(configuration, proposal, task, true);
-        if (gate.missing.length || !gate.target || !registrationContext)
-          return { state: "blocked", evidence: gate.evidence };
-        const assertPublishable = async () => {
-          await publicationEvidence(request, request.revision, abort);
-        };
-        await assertPublishable();
-        const publisher =
-          options.lifecycleHost?.publisher?.(gate.target) ??
-          createNativeChangeRequestPublisher({
-            configuration,
-            target: gate.target,
-          });
+        const publication = await gatedPublisher(request, abort);
+        if (!("publisher" in publication))
+          return { state: "blocked", evidence: publication.evidence };
         return createOrchestrationChangeRequestRegistrar(
-          registrationContext,
-          {
-            async authorize(...args) {
-              await assertPublishable();
-              return publisher.authorize(...args);
-            },
-            async create(request, intent, signal, beforeEffect) {
-              await assertPublishable();
-              return publisher.create(request, intent, signal, async () => {
-                await assertPublishable();
-                if (!beforeEffect)
-                  throw new Error(
-                    "Durable publication effect fence unavailable",
-                  );
-                await beforeEffect();
-              });
-            },
-            async attest(...args) {
-              await assertPublishable();
-              return publisher.attest(...args);
-            },
-          },
-          gate.target,
+          publication.context,
+          publication.publisher,
+          publication.target,
+        )(request, abort);
+      },
+      async resumableRegistration(request, abort) {
+        await assertCurrent();
+        const publication = await gatedPublisher(request, abort);
+        if (!("publisher" in publication)) return false;
+        return createOrchestrationChangeRequestResumability(
+          publication.context,
+          publication.publisher,
+          publication.target,
         )(request, abort);
       },
     };

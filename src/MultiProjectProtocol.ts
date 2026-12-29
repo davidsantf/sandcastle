@@ -72,6 +72,8 @@ export const publicationReadinessSchema = z.strictObject({
   backendAttested: z.literal(false),
   revision: z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/),
   requestDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  /** Absent on records written before policy authority existed: human approval. */
+  authority: z.enum(["human-approval", "bounded-local-policy"]).optional(),
   approvalDigest: z.string().regex(/^[a-f0-9]{64}$/),
   validationDigest: z.string().regex(/^[a-f0-9]{64}$/),
   reviewDigest: z.string().regex(/^[a-f0-9]{64}$/),

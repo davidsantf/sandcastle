@@ -83,6 +83,11 @@ const http: NativePublisherTransport["http"] = async (request) => {
   });
   return { status: response.status, body: await response.json() };
 };
+/** The unmodified default Git and HTTP transports, for wrappers that must still reach the real provider. */
+export const defaultNativePublisherTransport: Pick<
+  NativePublisherTransport,
+  "git" | "http"
+> = Object.freeze({ git, http });
 const sha = z.string().regex(/^[a-f0-9]{40}([a-f0-9]{24})?$/);
 const number = z.number().int().positive();
 const githubPr = z.object({
@@ -547,6 +552,19 @@ export function createNativeChangeRequestPublisher(options: {
                 "GitHub PR reconciliation readback is unavailable or malformed; preserve the reservation, do not replay",
               );
             }
+          },
+          async resumable(
+            request: OrchestrationWorkerRequest,
+            intent: string,
+            signal: AbortSignal,
+          ) {
+            if (!valid(request, intent) || !request.revision) return false;
+            const { api } = await connection(signal);
+            // Matches the branch-push resume path: create refuses any existing PR.
+            return (
+              (await githubPulls(api)).length === 0 &&
+              (await remoteHead(api)) === request.revision
+            );
           },
         }
       : {}),

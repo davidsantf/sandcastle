@@ -728,6 +728,21 @@ All existing budget, account, grant, source/configuration, branch/target,
 reservation, ownership and per-effect fences still apply. It cannot override
 a supplied lifecycle host's independent policy decision.
 
+A source that also has an
+[automatic bounded-local policy](orchestration-intake.md#automatic-bounded-local-policy)
+rule can additionally opt in with `publicationAuthority: "bounded-local-policy"`
+on the same `runtime.changeRequests` entry. Configuration rejects it unless the
+entry uses `publicationReadiness: "trusted-local-reviewed"`, `draft: true` and
+trusted-local execution, and a `proposalPolicy` rule exists for the same
+source. With it, the current revision-bound `policyDecision` stands in for the
+human proposal approval for **draft** publication only; omission keeps the
+human-approval requirement. A stale policy/template or configuration revision
+still blocks. The readiness record states `authority: "bounded-local-policy"`
+with `approvalDigest` bound to that decision; it is never described as a human
+approval. Exact-head human PR approval remains the only gate before a PR becomes
+ready or is merged, and the explicit `publish-reviewed` command still requires
+a human-approved proposal.
+
 Publication readiness is a separate durable record: `trust: "trusted-local"`,
 `backendAttested: false`, exact request/revision, approval/validation/review
 digests, and the unchanged `needs-human` independent phase policy. It is **not**
@@ -789,6 +804,29 @@ resume the same record. A stranded push that lands after an operator later
 deletes the branch can still recreate it. Missing or
 ambiguous PR evidence and legacy unnamed effect reservations remain blocked;
 ADO behavior is unchanged.
+
+`src/OrchestrationNativePublisher.live.test.ts` is an opt-in live probe of these
+GitHub recovery paths. It is skipped unless `SANDCASTLE_LIVE_GITHUB_REPO`,
+`SANDCASTLE_LIVE_GITHUB_ACCOUNT`, `SANDCASTLE_LIVE_GITHUB_ISSUE` and
+`SANDCASTLE_LIVE_GITHUB_TOKEN` are set. It drives the real publisher, registrar
+and file journal against that repository, simulates a host crash before and
+after the provider stores the branch or PR, then reopens the journal and
+recovers. Each case pushes a throwaway branch and may open a draft PR that
+references the issue; every probe PR is closed unmerged and every probe branch
+deleted, even on failure. Use it only against a repository where throwaway PRs
+are acceptable.
+
+`src/OrchestrationNativeLifecycle.live.test.ts` uses the same variables to run
+the serial lifecycle live. It observes the issue through real GET-only reads,
+plans, implements and reviews through **injected** model calls (no Copilot
+runs), runs host validation, and lets the stock publisher push a probe branch
+and open a real **draft** PR under the opt-in bounded-local publication
+authority. It then reads PR readiness live, which stays not ready because no
+human has approved the exact head. Without the opt-in, the same setup publishes
+nothing. A guard aborts any other provider write before it is sent; only its
+cleanup closes probe PRs unmerged and deletes probe branches. On a base branch
+without protection, live readiness reports human approval and required checks
+as `unknown` rather than `pending`, because the review policy cannot be read.
 
 PR registration precedes remote checks, so there is no
 finished-before-PR circular gate. Pending/missing/failed checks, final review or
@@ -1158,10 +1196,35 @@ orchestration keep reusing dirty worktrees as before.
 
 The CLI credit limit is **soft**, checked after responses, so a response can
 overshoot it. It is not a hard financial ceiling. The separate host deadline
-terminates the owned process tree (Windows `taskkill /PID ... /T /F`, or a POSIX
-process group); cancellation follows the same cleanup path. Missing termination
+terminates the owned process tree (a POSIX process group, or the Windows Job
+Object below); cancellation follows the same cleanup path. Missing termination
 support fails closed. A canceled, timed-out or unacknowledged invocation retains
 an unknown outcome and cannot be automatically replayed.
+
+On native Windows, each direct worker starts suspended inside a kill-on-close
+Job Object that permits no breakaway. The job is created by a launcher that the
+built-in Windows PowerShell 5.1 compiles with `Add-Type`; nothing is installed.
+The launcher itself runs with the host's environment, and the worker receives
+exactly its configured environment as an explicit block. As with Node, required
+system variables that are absent are filled in from the host.
+Descendants stay in the job even when their own parent has already exited. On
+every settlement (normal exit, cancellation or deadline) the host terminates any
+remaining job members and confirms that the job has no active process before it
+reports a result. A descendant that outlives a normal worker exit is terminated
+and the invocation settles as unknown. If termination cannot be confirmed, the
+run fails with `Owned process-tree termination failed`. A missing launcher host
+blocks launch. The launcher is compiled once per host process and kept in
+memory (never cached on disk, where a same-user worker could replace it). One
+idle launcher is pre-started for the next launch and discarded after 60 seconds
+unused. Launcher startup does not count against the process deadline, which
+starts once the worker exists; launcher startup has its own 60-second bound.
+Because survivors make the outcome unknown, a worker that deliberately leaves a
+background daemon running (for example a Git fsmonitor daemon) settles as unknown. Explicit `.cmd`/`.bat`
+targets are refused with `EINVAL`, as Node does. Policies
+that block `Add-Type` (for example Constrained Language Mode) fail closed. The
+job enforces containment and termination only; it sets no CPU, memory or
+process-count limits. POSIX cancellation still signals the process group and
+does not confirm that it is empty.
 
 These are CLI/tool approvals, **not an OS sandbox, revocation of previously
 saved permissions, credential isolation or network isolation**. Installed plugin

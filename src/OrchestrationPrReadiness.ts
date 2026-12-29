@@ -5,6 +5,8 @@ import {
   adoRequiredReviewersPolicyType,
   createAdoOrchestrationHub,
   createGitHubOrchestrationHub,
+  readGitHubBranchProtection,
+  type GitHubUnprotectedTarget,
   type OrchestrationHubTransport,
 } from "./MultiProjectHubs.js";
 import {
@@ -1090,19 +1092,27 @@ const rows = (value: unknown) => z.array(object).parse(value);
 
 async function readReviewRequirement(
   transport: OrchestrationHubTransport,
-  base: string,
+  repository: string,
   target: string,
   signal: AbortSignal,
+  unprotectedTarget?: GitHubUnprotectedTarget,
 ): Promise<number | null> {
   try {
-    const [protection, rules] = await Promise.all([
+    const [{ protection, verifiedUnprotected }, rules] = await Promise.all([
+      readGitHubBranchProtection(
+        transport,
+        repository,
+        target,
+        signal,
+        unprotectedTarget,
+      ),
       transport(
-        `${base}/branches/${encodeURIComponent(target)}/protection`,
+        `/repos/${repository}/rules/branches/${encodeURIComponent(target)}`,
         signal,
       ),
-      transport(`${base}/rules/branches/${encodeURIComponent(target)}`, signal),
     ]);
-    const policy = obj(protection).required_pull_request_reviews;
+    if (verifiedUnprotected && rows(rules).length) return null;
+    const policy = protection.required_pull_request_reviews;
     const counts = [
       policy ? Number(obj(policy).required_approving_review_count ?? 0) : 0,
       ...rows(rules)
@@ -1202,6 +1212,7 @@ async function readOnce(
   transport: OrchestrationHubTransport,
   project: OrchestrationProject,
   signal: AbortSignal,
+  unprotectedTarget?: GitHubUnprotectedTarget,
 ) {
   if (project.hub.kind !== "github" || !project.hub.pullRequest)
     throw new Error("GitHub PR binding required");
@@ -1230,27 +1241,30 @@ async function readOnce(
     ? { sourceBranch: pr.headRef, targetBranch: pr.baseRef }
     : undefined;
   const checks = pr
-    ? await createGitHubOrchestrationHub(async (url, signal) => {
-        const expectedRepository = headRepository;
-        if (url === `${base}/pulls/${number}`) headRepository = undefined;
-        const value = await transport(url, signal);
-        if (url === `${base}/pulls/${number}`) {
-          const raw = object.safeParse(value).data;
-          const head = object.safeParse(raw?.head).data;
-          const repository = object.safeParse(head?.repo).data;
-          const target = object.safeParse(raw?.base).data;
-          if (
-            raw?.state === "open" &&
-            raw.merged === false &&
-            head?.sha === pr?.headRevision &&
-            head?.ref === pr?.headRef &&
-            repository?.full_name === expectedRepository &&
-            target?.ref === pr?.baseRef
-          )
-            headRepository = expectedRepository;
-        }
-        return value;
-      })(project, signal, binding)
+    ? await createGitHubOrchestrationHub(
+        async (url, signal) => {
+          const expectedRepository = headRepository;
+          if (url === `${base}/pulls/${number}`) headRepository = undefined;
+          const value = await transport(url, signal);
+          if (url === `${base}/pulls/${number}`) {
+            const raw = object.safeParse(value).data;
+            const head = object.safeParse(raw?.head).data;
+            const repository = object.safeParse(head?.repo).data;
+            const target = object.safeParse(raw?.base).data;
+            if (
+              raw?.state === "open" &&
+              raw.merged === false &&
+              head?.sha === pr?.headRevision &&
+              head?.ref === pr?.headRef &&
+              repository?.full_name === expectedRepository &&
+              target?.ref === pr?.baseRef
+            )
+              headRepository = expectedRepository;
+          }
+          return value;
+        },
+        { unprotectedTarget },
+      )(project, signal, binding)
     : null;
   let reviews: unknown = null;
   if (pr)
@@ -1265,7 +1279,13 @@ async function readOnce(
       reviews = null;
     }
   const configuredCount = pr
-    ? await readReviewRequirement(transport, base, pr.baseRef, signal)
+    ? await readReviewRequirement(
+        transport,
+        project.hub.repository,
+        pr.baseRef,
+        signal,
+        unprotectedTarget,
+      )
     : null;
   const authorization: Record<number, PrReviewerAuthorization> = {};
   for (const review of (pr &&
@@ -1411,6 +1431,13 @@ export async function observeGitHubPrReadiness(options: {
   reviewerModelBinding?: false | PrReadinessEvidenceBinding;
   onReviewerModelBinding?: () => void;
   expectations?: PrReadinessExpectations;
+  /**
+   * Trusted host opt-in (#151): this exact repository and base may have no
+   * branch protection. Off by default. It requires a verified unprotected
+   * branch with no applicable rules, then one authorized human approval on
+   * the exact head; unverifiable policy stays unknown.
+   */
+  unprotectedTarget?: GitHubUnprotectedTarget;
 }): Promise<PrReadinessRecord> {
   const { project } = options;
   if (project.hub.kind !== "github" || !project.hub.pullRequest)
@@ -1434,8 +1461,18 @@ export async function observeGitHubPrReadiness(options: {
       localValidation: options.localValidation,
       observationDigest: null,
     });
-  const first = await readOnce(options.transport, project, options.signal);
-  const second = await readOnce(options.transport, project, options.signal);
+  const first = await readOnce(
+    options.transport,
+    project,
+    options.signal,
+    options.unprotectedTarget,
+  );
+  const second = await readOnce(
+    options.transport,
+    project,
+    options.signal,
+    options.unprotectedTarget,
+  );
   const modelBinding = options.reviewerModelBinding;
   const matches = ({ pr, headRepository }: typeof first) =>
     modelBinding &&

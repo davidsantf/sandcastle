@@ -83,7 +83,10 @@ export {
   createAdoReadTransport,
   githubCliTransport,
 } from "./MultiProjectHubs.js";
-export type { OrchestrationHubTransport } from "./MultiProjectHubs.js";
+export type {
+  GitHubUnprotectedTarget,
+  OrchestrationHubTransport,
+} from "./MultiProjectHubs.js";
 export {
   createSandcastleOrchestrationWorker,
   createDevsquadOrchestrationWorker,
@@ -420,6 +423,7 @@ export type {
   DevSquadCommitMetadata,
   DevSquadExecutionBounds,
   DevSquadRepoContext,
+  DevSquadReworkReferences,
   DevSquadSandcastleAgentRole,
   DevSquadSandcastleExecutionRequest,
   DevSquadSandcastleExecutionResult,
@@ -630,6 +634,7 @@ export type {
   DevSquadAdoCommentFeedbackRouteAuthorizationRequest,
   DevSquadAdoFeedbackControlEvidenceRequest,
   DevSquadAdoCommentFeedbackBinding,
+  DevSquadAdoFeedbackReworkSourceRequest,
   DevSquadAdoCommentFeedbackDependencies,
   DevSquadAdoCommentFeedbackRecoveryRequest,
   DevSquadAdoCommentFeedbackRecoveryDependencies,

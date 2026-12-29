@@ -12,8 +12,16 @@
  */
 
 import { spawn, execFile, type StdioOptions } from "node:child_process";
+import os from "node:os";
 import path from "node:path";
-import { access, lstat, realpath } from "node:fs/promises";
+import {
+  access,
+  lstat,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+} from "node:fs/promises";
 import { createInterface } from "node:readline";
 import type {
   NoSandboxProvider,
@@ -23,6 +31,13 @@ import type {
 } from "../SandboxProvider.js";
 import { BoundedTail, MAX_TAIL_CHARS } from "../boundedTail.js";
 import { assertCopilotFileScopes } from "../CopilotExecutionControls.js";
+import {
+  parseWindowsJobResult,
+  takeWindowsJobHost,
+  windowsJobHeader,
+  windowsJobHost,
+  windowsJobLauncher,
+} from "./windowsJob.js";
 
 export interface NoSandboxOptions {
   /** Environment variables injected by this provider. Merged at launch time. */
@@ -48,8 +63,14 @@ export async function assertDirectProcessSupport(): Promise<void> {
     throw new Error(
       "Bounded process-tree execution is unsupported on this platform",
     );
-  if (process.platform === "win32") await access(windowsTreeTerminator);
+  if (process.platform === "win32") {
+    await access(windowsTreeTerminator);
+    await access(windowsJobHost());
+  }
 }
+
+const terminationFailed = "Owned process-tree termination failed";
+const launcherStartupMs = 60000;
 
 /**
  * Create a no-sandbox provider.
@@ -119,7 +140,25 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
               );
           }
         }
-        opts.signal.throwIfAborted();
+        // Native Windows runs the worker inside a verified Job Object.
+        const contained = process.platform === "win32";
+        const resultDirectory = contained
+          ? await mkdtemp(path.join(os.tmpdir(), "sandcastle-job-"))
+          : undefined;
+        const resultFile =
+          resultDirectory && path.join(resultDirectory, "result");
+        let launcher: Buffer | undefined;
+        try {
+          if (contained)
+            launcher = await windowsJobLauncher().catch((error: Error) => {
+              throw new Error(`Direct process launch failed: ${error.message}`);
+            });
+          opts.signal.throwIfAborted();
+        } catch (error) {
+          if (resultDirectory)
+            await rm(resultDirectory, { recursive: true, force: true });
+          throw error;
+        }
         const controller = new AbortController();
         const abort = () => controller.abort(opts.signal.reason);
         opts.signal.addEventListener("abort", abort, { once: true });
@@ -127,17 +166,19 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
           const stdout = new BoundedTail(maxOutputTailChars, "\n");
           const stderr = new BoundedTail(maxOutputTailChars, "");
           // A separate POSIX group permits cancellation of descendants as well as the CLI.
-          const proc = spawn(file, argv, {
-            cwd,
-            env: processEnv,
-            shell: false,
-            detached: process.platform !== "win32",
-            stdio: [
-              opts.stdin === undefined ? "ignore" : "pipe",
-              "pipe",
-              "pipe",
-            ],
-          });
+          const proc = contained
+            ? takeWindowsJobHost(launcher!)
+            : spawn(file, argv, {
+                cwd,
+                env: processEnv,
+                shell: false,
+                detached: true,
+                stdio: [
+                  opts.stdin === undefined ? "ignore" : "pipe",
+                  "pipe",
+                  "pipe",
+                ],
+              });
           let canceled = false;
           let inputError: Error | undefined;
           let termination: Promise<void> | undefined;
@@ -147,22 +188,26 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
             if (proc.pid === undefined) return;
             const pid = proc.pid;
             termination = new Promise<void>((done, fail) => {
-              if (process.platform === "win32") {
-                // /PID and /T target only this owned child and its descendants.
-                execFile(
-                  windowsTreeTerminator,
-                  ["/PID", String(pid), "/T", "/F"],
-                  { windowsHide: true, timeout: 10000 },
-                  (error) => {
-                    if (
-                      error &&
-                      proc.exitCode === null &&
-                      proc.signalCode === null
-                    )
-                      fail(new Error("Owned process-tree termination failed"));
-                    else done();
-                  },
+              if (contained) {
+                // Ending the control stream makes the launcher terminate its
+                // job and verify the result. If it cannot answer, killing the
+                // launcher closes the job (kill-on-close), and the missing
+                // report leaves termination unverified at settlement.
+                const fallback = setTimeout(
+                  () =>
+                    execFile(
+                      windowsTreeTerminator,
+                      ["/PID", String(pid), "/T", "/F"],
+                      { windowsHide: true, timeout: 10000 },
+                      () => undefined,
+                    ),
+                  20000,
                 );
+                proc.once("close", () => {
+                  clearTimeout(fallback);
+                  done();
+                });
+                proc.stdin!.end();
               } else {
                 try {
                   process.kill(-pid, "SIGKILL");
@@ -187,16 +232,55 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
           controller.signal.addEventListener("abort", terminate, {
             once: true,
           });
-          const timer = setTimeout(
-            () =>
-              controller.abort(new Error("Direct process deadline exceeded")),
-            opts.timeoutMs,
-          );
+          const deadline = () =>
+            controller.abort(new Error("Direct process deadline exceeded"));
+          let timer: NodeJS.Timeout | undefined;
+          let startup: NodeJS.Timeout | undefined;
+          if (contained) {
+            // The process deadline starts when the contained worker exists, not
+            // while the launcher compiles; launcher startup has its own bound.
+            const started = Date.now();
+            const poll = () => {
+              access(`${resultFile}.started`).then(
+                () => {
+                  if (startup === undefined) return;
+                  startup = undefined;
+                  timer = setTimeout(deadline, opts.timeoutMs);
+                },
+                () => {
+                  if (startup === undefined) return;
+                  if (Date.now() - started >= launcherStartupMs)
+                    controller.abort(
+                      new Error("Direct process launcher startup exceeded"),
+                    );
+                  else startup = setTimeout(poll, 25);
+                },
+              );
+            };
+            startup = setTimeout(poll, 25);
+          } else timer = setTimeout(deadline, opts.timeoutMs);
           const cleanup = () => {
             clearTimeout(timer);
+            clearTimeout(startup);
+            startup = undefined;
             controller.signal.removeEventListener("abort", terminate);
           };
-          if (opts.stdin !== undefined) {
+          if (contained) {
+            const prompt = Buffer.from(opts.stdin ?? "", "utf8");
+            // A launcher that exits early reports through its result file.
+            proc.stdin!.on("error", () => undefined);
+            proc.stdin!.write(
+              windowsJobHeader({
+                file,
+                args: argv,
+                cwd,
+                resultFile: resultFile!,
+                stdinBytes: prompt.length,
+                env: processEnv,
+              }),
+            );
+            proc.stdin!.write(prompt);
+          } else if (opts.stdin !== undefined) {
             proc.stdin!.once("error", (error) => {
               inputError = new Error(
                 `Direct process stdin failed: ${error.message}`,
@@ -221,6 +305,36 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
             cleanup();
             try {
               await termination;
+              if (contained) {
+                proc.stdin!.destroy();
+                const report = parseWindowsJobResult(
+                  await readFile(resultFile!, "utf8").catch(() => undefined),
+                );
+                if (report.kind === "launch-failed")
+                  throw new Error(
+                    `Direct process launch failed: spawn ${file} ${report.code}`,
+                  );
+                if (report.kind === "unverified" || !report.verified)
+                  throw new Error(terminationFailed);
+                if (canceled)
+                  throw new Error(
+                    "Direct process canceled or deadline exceeded; outcome is unknown",
+                  );
+                if (report.reason === "stdin")
+                  throw new Error(
+                    "Direct process stdin failed: the worker closed its input",
+                  );
+                if (report.survivors > 0)
+                  throw new Error(
+                    "Owned descendant processes outlived the worker and were terminated; outcome is unknown",
+                  );
+                resolve({
+                  stdout: stdout.toString(),
+                  stderr: stderr.toString(),
+                  exitCode: report.exitCode,
+                });
+                return;
+              }
               if (inputError) throw inputError;
               if (canceled)
                 throw new Error(
@@ -243,6 +357,8 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
         } finally {
           opts.signal.removeEventListener("abort", abort);
           active.delete(controller);
+          if (resultDirectory)
+            await rm(resultDirectory, { recursive: true, force: true });
         }
       },
 
@@ -364,10 +480,10 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
             (result) =>
               result.status === "rejected" &&
               result.reason instanceof Error &&
-              result.reason.message === "Owned process-tree termination failed",
+              result.reason.message === terminationFailed,
           )
         )
-          throw new Error("Owned process-tree termination failed");
+          throw new Error(terminationFailed);
       },
     };
 

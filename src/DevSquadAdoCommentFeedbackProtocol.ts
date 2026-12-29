@@ -34,6 +34,7 @@ export class CommentFeedbackFault extends Error {
       | "input-limit"
       | "source-unverified"
       | "normalization-rejected"
+      | "rework-context-unverified"
       | "route-denied"
       | "dependency-failed"
       | "deadline"
@@ -182,13 +183,14 @@ function selection(
   keys(value.phase, ["kind"], ["phase"]);
   if (
     value.phase.kind !== "feedback-prepare" &&
-    value.phase.kind !== "phase-reentry"
+    value.phase.kind !== "phase-reentry" &&
+    value.phase.kind !== "continue-rework"
   )
     throw new CommentFeedbackFault("invalid-input");
   if (value.phase.kind === "feedback-prepare" && "phase" in value.phase)
     throw new CommentFeedbackFault("invalid-input");
   if (
-    value.phase.kind === "phase-reentry" &&
+    value.phase.kind !== "feedback-prepare" &&
     (!value.phase.phase || value.phase.phase.kind === undefined)
   )
     throw new CommentFeedbackFault("invalid-input");
@@ -217,6 +219,12 @@ function selection(
     failure: value.failure,
     phase,
   }).input;
+  if (
+    value.phase.kind === "continue-rework" &&
+    (normalized.phase.kind !== "implement" ||
+      normalized.phase.execution.bounds?.maxIterations !== 1)
+  )
+    throw new CommentFeedbackFault("invalid-input");
   return {
     occurrence: normalized.occurrence,
     plugin: normalized.plugin,
@@ -224,9 +232,9 @@ function selection(
     success: normalized.success,
     failure: normalized.failure,
     phase:
-      value.phase.kind === "feedback-prepare"
-        ? value.phase
-        : { kind: "phase-reentry" as const, phase: normalized.phase },
+      value.phase.kind === "phase-reentry"
+        ? { kind: "phase-reentry" as const, phase: normalized.phase }
+        : value.phase,
     authority: { ...value.authority },
     ...(value.timeoutMs === undefined ? {} : { timeoutMs: value.timeoutMs }),
   } satisfies DevSquadAdoCommentFeedbackSelection;
@@ -398,7 +406,7 @@ export function buildCommentFeedbackPhase(
     normalizedDigest,
     selectedOccurrence: selectedPhase.occurrence,
   };
-  return { selectedPhase, binding, normalizedDigest };
+  return { selectedPhase, binding, feedback, normalizedDigest };
 }
 
 export function verifyCommentFeedbackSource(

@@ -215,7 +215,14 @@ on that exact head. When the branch requires approval of the most recent push,
 that approval must come from someone other than the latest pusher. When code-owner
 review is required, each changed path needs an approval from an individual code
 owner; team- or email-owned paths and other unevaluated policies keep readiness
-`unknown`. ADO sources with
+`unknown`. A target branch without branch protection makes the review policy
+unknown, so readiness stays `unknown` by default. A trusted host may set
+`readiness.unprotectedTarget` to exactly the GitHub source repository and change
+request target branch. The protection read must still return 404, the branch
+read must report it unprotected, and the applicable-rules read must return no
+rules. Readiness then requires one authorized human approval from someone other
+than the author on the exact head; agent evidence never counts. Permission,
+transport or malformed responses still keep readiness `unknown`. ADO sources with
 Azure CLI authentication can opt into a readiness-only follow-up
 (`reviewComments: "none"`, `readiness.ado`) that validates and observes the
 exact head read-only, counting only configured approver identities, within a
@@ -351,7 +358,10 @@ publication is never replayed automatically. An explicit per-source revisioned
 `publicationReadiness: "trusted-local-reviewed"` policy permits the stock host to
 register a PR after fresh human approval, actual validation and separate clean
 review, then hold for independent proof and remote checks. It is disabled by
-default and never represents backend attestation or `finished`.
+default and never represents backend attestation or `finished`. A further opt-in,
+`publicationAuthority: "bounded-local-policy"`, lets a current bounded-local
+policy decision stand in for that human approval for **draft** PRs only;
+exact-head human PR approval is still required before readiness or merge.
 The standalone CLI still lacks
 independent execution/critic proof and completion integrations; having a publisher
 does not bypass them or gain push permission from plan approval.
@@ -2748,7 +2758,7 @@ finalization/adjudication, or a live ADO adapter.
 `runDevSquadAdoCommentFeedback()` consumes one verified terminal phase receipt
 and bounded host-observed comment/review evidence, then delegates one explicitly
 selected new occurrence to `runDevSquadAdoPhase()`. It never contacts a provider,
-parses comments as authorization, chooses phase vocabulary, resolves comments, or
+parses comments as authorization, resolves comments, or
 advances a lifecycle automatically.
 
 ```ts
@@ -2777,6 +2787,11 @@ text, reactions, watcher notifications, and normalizer output are evidence only.
 The selected phase still requires all slice-16 policy, claim/fence/lease,
 design/target, execution, validation, and terminal receipt checks.
 
+The built-in phase selector (or a host override) runs for supported workflow
+phases and statuses. An exact phase command in the original or normalized
+feedback outside those states returns `blocked` / `clarification-required`,
+without asking for a route grant. Legacy non-command re-entry is unchanged.
+
 With the optional `controls` dependency, an exact `/devsquad pause` or
 `/devsquad cancel` comment on the work item or its associated PR can route to
 human control without invoking a phase. The host resolves the immutable comment
@@ -2788,6 +2803,25 @@ nested `control` result for recorded, blocked, or pending outcomes.
 Read-only feedback recovery shares one deadline across source and selected
 receipt verification. An expired selected recovery reports `blocked` /
 `deadline`, even if its delegated timer expires just before the outer timer.
+
+For implementation rework on an existing PR, select `continue-rework` with an
+implementation phase bounded to one iteration. The host's `verifyReworkSource`
+must attest that the feedback belongs to the work item or its associated PR
+and return the exact source context. Core reads the branch, session, and opaque
+PR reference from the selected ledger revision; route and phase grants bind
+those references. Rework uses an explicit host `execution.resume` seam or a
+resumable Sandcastle profile on the current checkout. The default profile
+verifies that the sandbox sees the same worktree and branch and does not
+capture a replacement session. Rework never falls back to a fresh execution
+seam. A missing or stale context blocks, and an effect that reports a
+different branch or session cannot be recorded as completed. Retain the exact
+authorized `selectedPhase` for read-only feedback recovery.
+
+A routed `implement` command requires a host-selected implementation effect.
+The `design`, `spec`, `plan`, `review`, and `finalize` routes use content-only
+preparation; `finalize` does not update the work item or pull request. An
+explicit `phase-reentry` must already select the matching phase and effect.
+Incompatible selections require clarification before route authorization.
 
 ### Comment feedback runbook
 
