@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import {
   mkdtempSync,
   readFileSync,
@@ -294,6 +295,134 @@ describe("private authenticated local controls", () => {
       ).rejects.toThrow("owner-only");
     },
   );
+});
+
+describe("control client against an impostor listener", () => {
+  const hmac = (secret: string, value: string) =>
+    createHmac("sha256", secret).update(value).digest("hex");
+
+  async function impostor(
+    behaviour: (socket: net.Socket, secret: string) => void,
+    options: { foreignEndpoint?: boolean } = {},
+  ) {
+    const directory = folder();
+    const workspaceId = `impostor-${randomUUID()}`;
+    const secret = randomBytes(32).toString("hex");
+    const name = `${options.foreignEndpoint ? "other" : "sandcastle"}-${randomUUID()}`;
+    const endpoint =
+      process.platform === "win32"
+        ? `\\\\.\\pipe\\${name}`
+        : path.join(
+            options.foreignEndpoint ? path.dirname(directory) : directory,
+            `${name}.sock`,
+          );
+    const received: Buffer[] = [];
+    const sockets = new Set<net.Socket>();
+    let connections = 0;
+    const server = net.createServer((socket) => {
+      connections++;
+      sockets.add(socket);
+      socket.on("data", (chunk: Buffer) => received.push(chunk));
+      socket.on("error", () => undefined);
+      socket.on("close", () => sockets.delete(socket));
+      behaviour(socket, secret);
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(endpoint, () => {
+        server.removeListener("error", reject);
+        resolve();
+      });
+    });
+    channels.push({
+      close: () =>
+        new Promise<void>((resolve) => {
+          for (const socket of sockets) socket.destroy();
+          server.close(() => resolve());
+        }),
+    });
+    writeNewControlFile(
+      path.join(
+        directory,
+        `${orchestrationServiceDigest(workspaceId)}.control.json`,
+      ),
+      JSON.stringify({ endpoint, secret, ownerId: "impostor" }),
+    );
+    return {
+      options: { directory, workspaceId },
+      secret,
+      connections: () => connections,
+      received: () => Buffer.concat(received).toString("utf8"),
+      settled: () =>
+        waitForServiceCondition(() => connections > 0 && sockets.size === 0),
+    };
+  }
+
+  it("refuses a listener that cannot prove the secret and sends it nothing", async () => {
+    const fake = await impostor((socket) => {
+      const challenge = randomBytes(32).toString("hex");
+      socket.write(
+        JSON.stringify({
+          challenge,
+          proof: hmac(randomBytes(32).toString("hex"), `server:${challenge}`),
+        }) + "\n",
+      );
+    });
+    await expect(
+      sendLocalOrchestrationControl(fake.options, { action: "pause" }),
+    ).rejects.toThrow("control-server-authentication-failed");
+    await fake.settled();
+    expect(fake.received()).toBe("");
+  }, 30_000);
+
+  it("refuses a response whose proof is forged", async () => {
+    const fake = await impostor((socket, secret) => {
+      const challenge = randomBytes(32).toString("hex");
+      socket.write(
+        JSON.stringify({
+          challenge,
+          proof: hmac(secret, `server:${challenge}`),
+        }) + "\n",
+      );
+      socket.once("data", () =>
+        socket.end(
+          JSON.stringify({
+            body: JSON.stringify({ status: { state: "paused" } }),
+            proof: "0".repeat(64),
+          }) + "\n",
+        ),
+      );
+    });
+    await expect(
+      sendLocalOrchestrationControl(fake.options, { action: "pause" }),
+    ).rejects.toThrow("control-response-authentication-failed");
+    await fake.settled();
+    expect(fake.received()).toContain('"action":"pause"');
+    expect(fake.received()).not.toContain(fake.secret);
+  }, 30_000);
+
+  it("refuses a squatter that ends without a challenge and sends it nothing", async () => {
+    const fake = await impostor((socket) => socket.end());
+    await expect(
+      sendLocalOrchestrationControl(fake.options, { action: "pause" }),
+    ).rejects.toThrow("control-ended-without-response");
+    await fake.settled();
+    expect(fake.received()).toBe("");
+  }, 30_000);
+
+  it("refuses a descriptor naming a non-Sandcastle endpoint without connecting", async () => {
+    const fake = await impostor(
+      (socket) => {
+        socket.end();
+      },
+      { foreignEndpoint: true },
+    );
+    await expect(
+      sendLocalOrchestrationControl(fake.options, { action: "pause" }),
+    ).rejects.toThrow("invalid-private-control-descriptor");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(fake.connections()).toBe(0);
+  }, 30_000);
 });
 
 describe("startup preview, never registration", () => {
