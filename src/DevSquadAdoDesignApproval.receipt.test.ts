@@ -135,7 +135,19 @@ it.each([false, true])(
     expect(readDecisionPage).toHaveBeenCalledTimes(emptyPage ? 1 : 0);
     expect(await f.ledger.readRecord(137)).toMatchObject({
       ok: true,
-      value: { revision: 4, checkpoints: [{ revision: 3 }, { revision: 4 }] },
+      value: {
+        revision: 4,
+        phase: "design",
+        status: "pending-approval",
+        checkpoints: [
+          { revision: 3 },
+          {
+            revision: 4,
+            previous: { phase: "host-review", status: "waiting" },
+            resulting: { phase: "design", status: "pending-approval" },
+          },
+        ],
+      },
     });
   },
 );

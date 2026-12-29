@@ -26,6 +26,7 @@ import {
   prFollowupRecordSchema,
 } from "./OrchestrationPrFollowup.js";
 import { prWorkerKey, runWorkspacePrWorker } from "./OrchestrationPrWorker.js";
+import { capturedNativeThreadIds } from "./OrchestrationPrFeedbackEffects.js";
 import {
   prReadinessEvidenceKey,
   prReadinessKey,
@@ -2116,6 +2117,141 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             const takeover = await workerPass();
             expect(takeover.error).toBeUndefined();
             expect(gateObservations).toBe(1);
+
+            // #120: the host's own readiness comment is ignored on every
+            // watch and never admitted as reviewer feedback.
+            const sticky = "IC_hoststicky";
+            const readinessRecord = {
+              schemaVersion: 1,
+              provider: "github",
+              repository: "fixture/api",
+              pullRequest: 91,
+              headRevision: null,
+              baseRef: null,
+              observationDigest: null,
+              state: "unknown",
+              reasons: [],
+              humanApproval: {
+                state: "unknown",
+                requiredCount: 1,
+                approvals: [],
+              },
+              requiredChecks: { state: "unknown", required: [] },
+              remoteGateConflicts: [],
+              localValidation: {
+                state: "unknown",
+                revision: null,
+                commandsDigest: null,
+                evaluatedScope: 0,
+              },
+              agentEvidence: [],
+              approvalSubstitute: false,
+              mergeAuthorized: false,
+            };
+            expect(
+              f.store.compareAndSwap(
+                prReadinessKey(config.id, lifecycle.proposalId, 91),
+                0,
+                {
+                  schemaVersion: 1,
+                  pullRequest: 91,
+                  headRevision: null,
+                  previousHead: null,
+                  recordDigest: digest(readinessRecord),
+                  record: readinessRecord,
+                  comment: {
+                    state: "posted",
+                    id: 5,
+                    nodeId: sticky,
+                    bodyDigest: "e".repeat(64),
+                  },
+                },
+                { kind: "fixture-readiness", at: new Date().toISOString() },
+              ),
+            ).toBe(true);
+            const ignored: (readonly string[] | undefined)[] = [];
+            let reviewer = false;
+            const stickyObserve: NonNullable<
+              Parameters<typeof runWorkspacePrWorker>[2]
+            >["observe"] = async (request) => {
+              request.spawned(process.pid);
+              ignored.push(request.ignoredThreadIds);
+              const comments = [
+                { threadId: sticky, commentId: sticky },
+                ...(reviewer
+                  ? [{ threadId: "PRRT_reviewer", commentId: "PRRC_reviewer" }]
+                  : []),
+              ];
+              // A mixed handoff stops before admission via a moved head.
+              if (reviewer) currentHead = "f".repeat(40);
+              return {
+                schemaVersion: 1,
+                outcome: "handed_off",
+                feedback: {
+                  snapshotToken: "fixture-token",
+                  changedThreadIds: comments.map((c) => c.threadId),
+                  newComments: reviewer ? comments.slice(1) : [],
+                  // The sticky comment edited in place during the watch.
+                  editedComments: [comments[0]],
+                },
+                nativeText: `Injected #120 handoff. Thread ID: ${sticky}`,
+              };
+            };
+            const stickyPass = async () => {
+              let settled: { error?: unknown; value?: unknown } | undefined;
+              await runLocalOrchestrationPass({
+                configuration: config,
+                store: f.store,
+                tick: async (context) => {
+                  try {
+                    settled = {
+                      value: await runWorkspacePrWorker(
+                        { ...context, journalPath: f.filename },
+                        lifecycle.proposalId,
+                        { github, observe: stickyObserve },
+                      ),
+                    };
+                  } catch (error) {
+                    settled = { error };
+                  }
+                },
+              });
+              return settled!;
+            };
+            const paidBefore = vi.mocked(run).mock.calls.length;
+            const hostOnly = await stickyPass();
+            expect(hostOnly).toMatchObject({
+              value: {
+                state: "interrupted",
+                diagnostic: expect.stringContaining(
+                  "only the host's own readiness comment",
+                ),
+              },
+            });
+            expect(f.store.read(cursorKey).value).toMatchObject({
+              state: "interrupted",
+              handoff: { hostOwnedThreadIds: [sticky] },
+            });
+            reviewer = true;
+            const mixed = await stickyPass();
+            expect((mixed.error as Error).message).toContain(
+              "Source changed since native handoff",
+            );
+            currentHead = head;
+            const admitted = f.store.read(cursorKey).value as {
+              state: string;
+              handoff: Record<string, unknown>;
+            };
+            expect(admitted.state).toBe("handoff");
+            expect(capturedNativeThreadIds(admitted.handoff)).toEqual([
+              "PRRT_reviewer",
+            ]);
+            expect(ignored).toEqual([[sticky], [sticky]]);
+            expect(vi.mocked(run).mock.calls).toHaveLength(paidBefore);
+            expect(
+              issueLimitsRecordSchema.parse(f.store.read(limitsKey).value)
+                .cycles,
+            ).toHaveLength(cycles);
           }
           return;
         }

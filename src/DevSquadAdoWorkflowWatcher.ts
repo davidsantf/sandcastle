@@ -569,8 +569,10 @@ export async function runDevSquadAdoWorkflowWatchPass(
 /**
  * W039/W045 / FR-065: AND every configured predicate; values compare exactly and
  * case-sensitively without trimming, Unicode normalization or team inference.
- * State/assignment members are OR sets; tags combine all/any/none. Configured
- * sets must be nonempty and duplicate-free. At most one of each of seven slots.
+ * State/team/assigned-to members are OR sets; tags combine all/any/none. Configured
+ * sets must be nonempty and duplicate-free. At most one of each of eight slots;
+ * `assignment` aliases the `team` slot, while `assigned-to` reads only
+ * `facts.assignedTo` (`unassigned` matches a known `null`).
  * Paths are segment arrays: exact means equal length/values, subtree means a
  * complete prefix including the root itself. [] is root, never a text prefix.
  */
@@ -592,6 +594,20 @@ export type DevSquadAdoDiscoveryFilter =
       readonly values: readonly string[];
     }
   | {
+      /** Opt-in per-person `System.AssignedTo` dimension; reads only `facts.assignedTo`. */
+      readonly dimension: "assigned-to";
+      /** Match any listed host-normalized assignee identity. */
+      readonly operator: "one-of";
+      /** Nonempty duplicate-free opaque set members, within collection/value bounds. */
+      readonly values: readonly string[];
+    }
+  | {
+      /** Opt-in per-person `System.AssignedTo` dimension; reads only `facts.assignedTo`. */
+      readonly dimension: "assigned-to";
+      /** Match only a known unassigned (`null`) assignee; takes no operands. */
+      readonly operator: "unassigned";
+    }
+  | {
       /** Configured host-normalized fact dimension. */
       readonly dimension: "area" | "iteration";
       /** Exact supported comparison; unknown operators fail preflight. */
@@ -601,14 +617,14 @@ export type DevSquadAdoDiscoveryFilter =
     };
 
 /**
- * Host-versioned policy. Empty filters are unrestricted; at most seven slots.
+ * Host-versioned policy. Empty filters are unrestricted; at most eight slots.
  * Snapshot once per invocation; hosts must change version when meaning changes.
  * Version is correlation evidence, not a hash or integrity/authorization proof.
  */
 export interface DevSquadAdoDiscoveryMatchingPolicy {
   /** Nonsecret correlation label, at most 256 UTF-8 bytes. */
   readonly version: string;
-  /** AND predicates; state/assignment members are OR sets. */
+  /** AND predicates; state/team/assigned-to members are OR sets. */
   readonly filters: readonly DevSquadAdoDiscoveryFilter[];
 }
 
@@ -737,6 +753,8 @@ export interface DevSquadAdoDiscoveryFacts {
   readonly state?: DevSquadAdoDiscoveryFact<string>;
   /** Optional host-resolved team membership; no assignedTo inference. */
   readonly teams?: DevSquadAdoDiscoveryFact<readonly string[]>;
+  /** Optional host-normalized `System.AssignedTo` identity; known `null` is unassigned. */
+  readonly assignedTo?: DevSquadAdoDiscoveryFact<string | null>;
   /** Optional known opaque tag set or explicit missing fact. */
   readonly tags?: DevSquadAdoDiscoveryFact<readonly string[]>;
   /** Optional normalized area path segments; known [] is root. */
@@ -940,6 +958,7 @@ export interface DevSquadAdoDiscoveryMatchingEvidence {
     readonly predicate:
       | "state"
       | "team"
+      | "assigned-to"
       | "tags-all"
       | "tags-any"
       | "tags-none"

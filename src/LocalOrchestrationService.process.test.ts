@@ -23,14 +23,27 @@ import {
 import { waitForServiceCondition } from "./LocalOrchestrationServiceTestSupport.js";
 
 const children: ChildProcess[] = [];
+const orphans: number[] = [];
 const folders: string[] = [];
 const stores: OrchestrationWorkspaceStore[] = [];
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
 afterEach(async () => {
   for (const child of children.splice(0)) {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill("SIGKILL");
       await new Promise<void>((resolve) => child.once("exit", () => resolve()));
     }
+  }
+  for (const pid of orphans.splice(0)) {
+    if (alive(pid)) process.kill(pid);
+    await waitForServiceCondition(() => !alive(pid));
   }
   for (const store of stores.splice(0)) store.close();
   for (const folder of folders.splice(0))
@@ -273,3 +286,167 @@ describe("real subprocess ownership, controls, and restart", () => {
     expect(readFileSync(f.marker, "utf8")).toBe("effect\n");
   }, 40_000);
 });
+
+describe.runIf(process.platform === "win32")(
+  "restart during each control transition on native Windows",
+  () => {
+    const kill = async (child: ChildProcess) => {
+      child.kill("SIGKILL");
+      if (child.exitCode === null && child.signalCode === null)
+        await new Promise<void>((resolve) =>
+          child.once("exit", () => resolve()),
+        );
+    };
+    const reserved = (f: ReturnType<typeof fixture>) =>
+      readOrchestrationOperationSummary(f.store, f.configuration.id);
+    const control = (f: ReturnType<typeof fixture>) => ({
+      directory: f.controls,
+      workspaceId: f.configuration.id,
+    });
+
+    it("retires an owned non-detached worker with its killed coordinator and keeps the effect unresolved", async () => {
+      const f = fixture();
+      const first = f.start("crash-worker");
+      await first.ready();
+      await waitForServiceCondition(() =>
+        first.output().includes("effect-started"),
+      );
+      const pid = Number(/worker-pid:(\d+)/.exec(first.output())?.[1]);
+      expect(pid).toBeGreaterThan(0);
+      orphans.push(pid);
+      expect(alive(pid)).toBe(true);
+      await waitForServiceCondition(() => existsSync(`${f.marker}.worker`));
+      await kill(first.child);
+      // Workers are spawned non-detached on win32 (src/sandboxes/no-sandbox.ts),
+      // so they share the coordinator's kill-on-close job and cannot outlive it.
+      await waitForServiceCondition(() => !alive(pid), 10_000);
+      const beats = readFileSync(`${f.marker}.worker`, "utf8");
+
+      const second = f.start();
+      await second.ready();
+      await waitForServiceCondition(() =>
+        second.output().includes("pass-blocked"),
+      );
+      const status = await sendLocalOrchestrationControl(control(f), {
+        action: "status",
+      });
+      expect(status.operations).toEqual({ reserved: 1, completed: 0 });
+      expect(readFileSync(f.marker, "utf8")).toBe("effect\n");
+      expect(readFileSync(`${f.marker}.worker`, "utf8")).toBe(beats);
+
+      await sendLocalOrchestrationControl(control(f), { action: "stop" });
+      await waitForServiceCondition(() => second.child.exitCode !== null);
+      expect(second.child.exitCode).toBe(0);
+      expect(reserved(f)).toEqual({ reserved: 1, completed: 0 });
+    }, 90_000);
+
+    it("reports stopping, never stopped, while an admitted effect has not settled, and never replays it after a kill", async () => {
+      const f = fixture();
+      const first = f.start("crash");
+      await first.ready();
+      await waitForServiceCondition(() =>
+        first.output().includes("effect-started"),
+      );
+      const stop = sendLocalOrchestrationControl(control(f), {
+        action: "stop",
+      }).catch(() => undefined);
+      await waitForServiceCondition(
+        async () =>
+          (
+            await sendLocalOrchestrationControl(control(f), {
+              action: "status",
+            })
+          ).state === "stopping",
+        40_000,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(
+        (await sendLocalOrchestrationControl(control(f), { action: "status" }))
+          .state,
+      ).toBe("stopping");
+      expect(first.child.exitCode).toBeNull();
+      await kill(first.child);
+      await stop;
+
+      const second = f.start();
+      await second.ready();
+      await waitForServiceCondition(() =>
+        second.output().includes("pass-blocked"),
+      );
+      expect(readFileSync(f.marker, "utf8")).toBe("effect\n");
+      expect(reserved(f)).toEqual({ reserved: 1, completed: 0 });
+      await sendLocalOrchestrationControl(control(f), { action: "stop" });
+      await waitForServiceCondition(() => second.child.exitCode !== null);
+      expect(second.child.exitCode).toBe(0);
+    }, 90_000);
+
+    it("restarts paused after a kill during pause drain without replay or new dispatch", async () => {
+      const f = fixture();
+      const first = f.start("crash");
+      await first.ready();
+      await waitForServiceCondition(() =>
+        first.output().includes("effect-started"),
+      );
+      const paused = await sendLocalOrchestrationControl(control(f), {
+        action: "pause",
+      });
+      expect(paused.state).toBe("paused");
+      await kill(first.child);
+
+      const second = f.start();
+      await second.ready();
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const status = await sendLocalOrchestrationControl(control(f), {
+        action: "status",
+      });
+      expect(status.state).toBe("paused");
+      expect(status.passes).toBe(0);
+      expect(second.output()).not.toContain("pass-");
+      expect(readFileSync(f.marker, "utf8")).toBe("effect\n");
+      expect(reserved(f)).toEqual({ reserved: 1, completed: 0 });
+      await sendLocalOrchestrationControl(control(f), { action: "stop" });
+      await waitForServiceCondition(() => second.child.exitCode !== null);
+      expect(second.child.exitCode).toBe(0);
+    }, 90_000);
+
+    it("restarts resumed after a kill following resume without repeating a settled effect", async () => {
+      const f = fixture();
+      const first = f.start();
+      await first.ready();
+      await waitForServiceCondition(() =>
+        first.output().includes("pass-ready"),
+      );
+      await sendLocalOrchestrationControl(control(f), { action: "pause" });
+      await sendLocalOrchestrationControl(control(f), { action: "resume" });
+      await kill(first.child);
+
+      const second = f.start();
+      await second.ready();
+      await waitForServiceCondition(() => second.output().includes("pass-"));
+      const status = await sendLocalOrchestrationControl(control(f), {
+        action: "status",
+      });
+      expect(status.state).not.toBe("paused");
+      expect(readFileSync(f.marker, "utf8")).toBe("effect\n");
+      expect(reserved(f).reserved).toBe(0);
+      await sendLocalOrchestrationControl(control(f), { action: "stop" });
+      await waitForServiceCondition(() => second.child.exitCode !== null);
+      expect(second.child.exitCode).toBe(0);
+    }, 90_000);
+
+    it("does not report idle when resumed while an admitted pass is still draining", async () => {
+      const f = fixture();
+      const first = f.start("crash");
+      await first.ready();
+      await waitForServiceCondition(() =>
+        first.output().includes("effect-started"),
+      );
+      await sendLocalOrchestrationControl(control(f), { action: "pause" });
+      const resumed = await sendLocalOrchestrationControl(control(f), {
+        action: "resume",
+      });
+      expect(resumed.state).toBe("running");
+      expect(reserved(f)).toEqual({ reserved: 1, completed: 0 });
+    }, 60_000);
+  },
+);

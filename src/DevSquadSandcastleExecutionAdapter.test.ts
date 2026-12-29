@@ -2,7 +2,9 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { pi } from "./AgentProvider.js";
 import { run } from "./run.js";
+import { noSandbox } from "./sandboxes/no-sandbox.js";
 import {
   buildDevSquadSandcastleImplementationPrompt,
   defaultDevSquadSandcastleExecutionSeam,
@@ -483,6 +485,70 @@ describe("runDevSquadSandcastleExecution", () => {
         branchStrategy: undefined,
       }),
     );
+  });
+
+  it("uses a single non-fork resume in the same checked-out worktree", async () => {
+    const branch = request().branch.sourceBranch;
+    const rework = {
+      branch,
+      sessionId: "retained-session",
+      pullRequest: { id: "opaque", url: null },
+    };
+    vi.mocked(run).mockResolvedValueOnce({
+      branch,
+      commits: [],
+      stdout: "done",
+      iterations: [{ sessionId: rework.sessionId }],
+    } as Awaited<ReturnType<typeof run>>);
+    const input = request({
+      rework,
+      sandcastle: { agent: pi("test-model"), sandbox: noSandbox() },
+    });
+    const runValidationCommand = vi.fn(async () => ({ exitCode: 0 }));
+    expect(
+      await runDevSquadSandcastleExecution(input, { runValidationCommand }),
+    ).toMatchObject({
+      status: "completed",
+      branch,
+      logs: { sessionId: rework.sessionId },
+    });
+    expect(run).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cwd: input.repo.worktreePath,
+        branchStrategy: { type: "head" },
+        expectedHeadBranch: branch,
+        maxIterations: 1,
+        resumeSession: rework.sessionId,
+        forkSession: false,
+      }),
+    );
+  });
+
+  it("rejects a different branch reported by the default runner", async () => {
+    vi.mocked(run).mockResolvedValueOnce({
+      branch: "other-branch",
+      commits: [],
+      stdout: "done",
+      iterations: [{ sessionId: "retained-session" }],
+    } as Awaited<ReturnType<typeof run>>);
+    const runValidationCommand = vi.fn(async () => ({ exitCode: 0 }));
+    const input = request({
+      rework: {
+        branch: request().branch.sourceBranch,
+        sessionId: "retained-session",
+        pullRequest: { id: "opaque", url: null },
+      },
+      sandcastle: { agent: pi("test-model"), sandbox: noSandbox() },
+    });
+    expect(
+      await runDevSquadSandcastleExecution(input, { runValidationCommand }),
+    ).toMatchObject({
+      status: "execution-failed",
+      failure: {
+        message: expect.stringContaining("retained branch and session"),
+      },
+    });
+    expect(runValidationCommand).not.toHaveBeenCalled();
   });
 
   it("returns execution-failed and skips validation when execution seam throws", async () => {

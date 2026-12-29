@@ -3,7 +3,11 @@ import {
   copyTargetRequest,
   verifyGateTarget,
 } from "./DevSquadAdoDesignApprovalTarget.js";
-import { gateRevisions } from "./DevSquadAdoDesignApprovalHistory.js";
+import {
+  designPendingApproval,
+  gateRevisions,
+  isDesignPendingApproval,
+} from "./DevSquadAdoDesignApprovalHistory.js";
 import { resolveGateDecision } from "./DevSquadAdoDesignApprovalDecision.js";
 import type {
   DevSquadAdoClaimAuthorityInput,
@@ -296,6 +300,11 @@ export const sameGrant = (
   }
 };
 
+const publicationStateBlocked = (state: { phase: string; status: string }) =>
+  isDesignPendingApproval(state) ||
+  state.status === "paused" ||
+  state.status === "cancelled";
+
 /** W050: invocation-local fresh reservation permission is consumed before publishOnce. */
 export async function startGatePublication(
   request: DevSquadAdoDesignStartRequest,
@@ -446,6 +455,7 @@ export async function startGatePublication(
       }).then(finish);
     }
     if (mode === "reconcile") return result;
+    if (publicationStateBlocked(record)) throw new GateFault("state-conflict");
     if (!authority) throw new GateFault("authority-required");
     const claim = record.activeClaim;
     const checkAuthority = () => {
@@ -794,6 +804,7 @@ async function confirmGatePublication(
       return now;
     };
     checkAuthority();
+    if (publicationStateBlocked(before)) throw new GateFault("state-conflict");
     const event = ["p", G, D, X];
     const mutation: DevSquadAdoDesignMutationRequest = {
       workItemId: W,
@@ -803,7 +814,7 @@ async function confirmGatePublication(
         phase: before.phase,
         status: before.status,
       },
-      patch: { phase: before.phase, status: before.status },
+      patch: { ...designPendingApproval },
     };
     const grant = await lifecycle.call("mutation", (signal) =>
       authorize(structuredClone(mutation), signal),
@@ -822,8 +833,8 @@ async function confirmGatePublication(
       before.revision,
       before.phase,
       before.status,
-      before.phase,
-      before.status,
+      mutation.patch.phase,
+      mutation.patch.status,
       authority.ownerId,
       authority.fencingValue,
     ]);

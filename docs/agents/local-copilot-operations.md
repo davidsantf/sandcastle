@@ -74,6 +74,8 @@ Admission deduplication:
 
 - **Attached service:** send SIGINT or SIGTERM (Ctrl+C) to `start`, which aborts its controller (`src/OrchestrationWorkspaceServiceCli.ts:176-177`). Alternatively, use `stop`.
 - **Worker processes:** on deadline or caller cancellation, they are killed as an owned process tree. Windows uses `taskkill /PID <pid> /T /F`; POSIX kills the process group (`src/sandboxes/no-sandbox.ts:149-178`). Windows behavior is covered by `src/CopilotExecutionControls.test.ts`; the POSIX path is **unverified locally**.
+- **Coordinator killed mid-pass (Windows):** workers are spawned non-detached on Windows, so a direct worker is retired with its coordinator. A restart does not replay the effect and keeps its reservation unresolved (`src/LocalOrchestrationService.process.test.ts`, "restart during each control transition on native Windows"). Descendants that break away from the coordinator's job are not covered.
+- **Stop requested vs confirmed:** while an admitted effect has not settled, status reports `stopping`, never `stopped`.
 - **Outcome:** a cancelled invocation becomes `unknown` and is never repeated automatically ([retained lifecycle recovery](orchestration-workspace.md#retained-lifecycle-recovery)).
 
 ## Plan approval and PR approval

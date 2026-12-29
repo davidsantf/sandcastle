@@ -198,7 +198,7 @@ const projectConfiguration = (
     filters: () =>
       policyBudget.array(
         rawPolicy.filters,
-        7,
+        8,
         (input): DevSquadAdoDiscoveryFilter => {
           const raw = record(input);
           const dimension = raw.dimension;
@@ -211,6 +211,8 @@ const projectConfiguration = (
                 dimension === "team" ||
                 dimension === "assignment") &&
                 operator === "one-of") ||
+              (dimension === "assigned-to" &&
+                (operator === "one-of" || operator === "unassigned")) ||
               (dimension === "tags" &&
                 (operator === "all" ||
                   operator === "any" ||
@@ -226,6 +228,11 @@ const projectConfiguration = (
                 : (dimension as string);
           if (slots.has(slot)) throw new Error("duplicate slot");
           slots.add(slot);
+          if (operator === "unassigned")
+            return policyBudget.object({
+              dimension: () => policyBudget.scalar("assigned-to" as const),
+              operator: () => policyBudget.scalar(operator),
+            });
           const values = (): readonly string[] => {
             const seen = new Set<string>();
             return policyBudget.array(
@@ -508,6 +515,7 @@ export const prepareDiscoveryPage = (
               for (const dimension of [
                 "state",
                 "teams",
+                "assignedTo",
                 "tags",
                 "area",
                 "iteration",
@@ -517,7 +525,9 @@ export const prepareDiscoveryPage = (
                     (f) =>
                       (f.dimension === "team" || f.dimension === "assignment"
                         ? "teams"
-                        : f.dimension) === dimension,
+                        : f.dimension === "assigned-to"
+                          ? "assignedTo"
+                          : f.dimension) === dimension,
                   )
                 )
                   continue;
@@ -531,27 +541,28 @@ export const prepareDiscoveryPage = (
                   if (kind !== "known") throw Error("fact");
                   return budget.object({
                     kind: () => budget.scalar(kind),
-                    value: (): string | readonly string[] =>
-                      dimension === "state"
-                        ? budget.scalar(
-                            discoveryText(
-                              fact.value,
-                              limits.maxOpaqueValueBytes,
-                            ),
-                          )
-                        : budget.array(
-                            fact.value,
-                            dimension === "area" || dimension === "iteration"
-                              ? limits.maxPathSegments
-                              : limits.maxCollectionValues,
-                            (value) =>
-                              budget.scalar(
-                                discoveryText(
-                                  value,
-                                  limits.maxOpaqueValueBytes,
+                    value: (): string | null | readonly string[] => {
+                      const value = fact.value;
+                      return dimension === "assignedTo" && value === null
+                        ? budget.scalar(null)
+                        : dimension === "state" || dimension === "assignedTo"
+                          ? budget.scalar(
+                              discoveryText(value, limits.maxOpaqueValueBytes),
+                            )
+                          : budget.array(
+                              value,
+                              dimension === "area" || dimension === "iteration"
+                                ? limits.maxPathSegments
+                                : limits.maxCollectionValues,
+                              (entry) =>
+                                budget.scalar(
+                                  discoveryText(
+                                    entry,
+                                    limits.maxOpaqueValueBytes,
+                                  ),
                                 ),
-                              ),
-                          ),
+                            );
+                    },
                   });
                 };
               }

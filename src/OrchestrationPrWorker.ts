@@ -25,6 +25,7 @@ import { createGithubAccountEnvironment } from "./OrchestrationGithubAccount.js"
 import {
   capturedNativeThreadIds,
   readNativePrThreadPlan,
+  referencedNativeThreadIds,
   settleNativePrFeedback,
 } from "./OrchestrationPrFeedbackEffects.js";
 import { checkNativePrFeedback } from "./OrchestrationPrFollowup.js";
@@ -40,8 +41,10 @@ import { reviewerModelFamilyReadinessEvidence } from "./OrchestrationPrReadiness
 import {
   adoReadinessTransport,
   produceFailBeforeFixReadinessEvidence,
+  readHostReadinessCommentIds,
   runNativeAdoPrReadinessStep,
   runNativePrReadinessStep,
+  settleHostReadinessCommentIds,
   writePrReadinessEvidence,
 } from "./OrchestrationPrReadinessWorker.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
@@ -294,6 +297,8 @@ export type NativePrObserver = (request: {
   signal: AbortSignal;
   environment: NodeJS.ProcessEnv;
   acknowledgment?: Record<string, unknown>;
+  /** Host-owned comment node IDs the watch must never hand off (#120). */
+  ignoredThreadIds?: readonly string[];
   spawned(pid: number): void;
 }) => Promise<ReturnType<typeof decodeNativePrObservation>>;
 
@@ -325,6 +330,11 @@ export const observeNativePr: NativePrObserver = async (request) => {
     "fix",
     "--full-instructions",
   ];
+  for (const thread of request.ignoredThreadIds ?? []) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_=+/-]{3,199}$/.test(thread))
+      throw new Error("Invalid ignored native thread ID");
+    args.push("--ignored-thread", thread);
+  }
   if (request.acknowledgment) {
     const ack = z
       .object({
@@ -917,6 +927,13 @@ export async function runWorkspacePrWorker(
               context.signal,
             ),
         acknowledgment: watch.pendingAcknowledgment,
+        // #120: the host's own readiness comment is never reviewer feedback.
+        ignoredThreadIds: readHostReadinessCommentIds(
+          store,
+          config.id,
+          proposalId,
+          pullRequest,
+        ),
         spawned(pid) {
           watch = { ...watch, childPid: pid, observerHostname: os.hostname() };
           write();
@@ -950,15 +967,62 @@ export async function runWorkspacePrWorker(
         const { pendingAcknowledgment: _, ...settled } = watch;
         watch = settled;
       }
+      let hostOwnedThreadIds = readHostReadinessCommentIds(
+        store,
+        config.id,
+        proposalId,
+        pullRequest,
+      );
+      let hostOnly: string | undefined;
+      if (
+        result.outcome === "handed_off" &&
+        referencedNativeThreadIds(result).length
+      ) {
+        try {
+          // GET-only, and only when a lost create receipt or node ID is unsettled.
+          hostOwnedThreadIds = await settleHostReadinessCommentIds({
+            store,
+            namespace: config.id,
+            proposalId,
+            repository: source.hub.repository,
+            pullRequest,
+            api,
+            account: authentication,
+            signal,
+          });
+          if (
+            referencedNativeThreadIds(result).every((id) =>
+              hostOwnedThreadIds.includes(id),
+            )
+          )
+            hostOnly =
+              "Native handoff referenced only the host's own readiness comment; not admitted as feedback";
+        } catch {
+          signal.throwIfAborted();
+          hostOnly =
+            "Host readiness comment identity could not be settled; handoff not admitted, re-observed next pass";
+        }
+      }
       const {
         repairLocalHead: _repairHead,
         repairReason: _repairReason,
         ...settledWatch
       } = watch;
+      if (hostOnly) {
+        // No repair, reply, resolution or acknowledgment; the next watch ignores it.
+        watch = {
+          ...settledWatch,
+          state: "interrupted",
+          handoff: { ...result, hostOwnedThreadIds },
+          diagnostic: hostOnly,
+        };
+        write();
+        return { state: "interrupted" as const, diagnostic: hostOnly };
+      }
       watch = {
         ...settledWatch,
         state: result.outcome === "handed_off" ? "handoff" : "interrupted",
-        handoff: result,
+        handoff: { ...result, hostOwnedThreadIds },
         ...(result.outcome === "handed_off"
           ? { operationId: randomUUID() }
           : {}),

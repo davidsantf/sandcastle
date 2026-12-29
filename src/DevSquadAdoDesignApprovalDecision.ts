@@ -1,4 +1,7 @@
-import { gateRevisions } from "./DevSquadAdoDesignApprovalHistory.js";
+import {
+  designDecisionWorkflowState,
+  gateRevisions,
+} from "./DevSquadAdoDesignApprovalHistory.js";
 import type { DevSquadAdoDesignApprovalResult } from "./DevSquadAdoDesignApproval.js";
 import type {
   DevSquadAdoDesignScope,
@@ -505,7 +508,11 @@ export async function resolveGateDecision(
         phase: before.phase,
         status: before.status,
       },
-      patch: { phase: before.phase, status: before.status },
+      patch: designDecisionWorkflowState(
+        before,
+        history.gate,
+        history.pendingOwner,
+      ),
     };
     const grant = await lifecycle.call("mutation", (signal) =>
       c.authorize(structuredClone(mutation), signal),
@@ -524,8 +531,8 @@ export async function resolveGateDecision(
       before.revision,
       before.phase,
       before.status,
-      before.phase,
-      before.status,
+      mutation.patch.phase,
+      mutation.patch.status,
       authority.ownerId,
       authority.fencingValue,
     ]);

@@ -9,6 +9,7 @@ export type DevSquadAdoRoutePhase =
   | "finalize";
 
 export type DevSquadAdoRouteAuthority = "phase-only";
+export type DevSquadAdoFeedbackControl = "pause" | "cancel";
 
 export type DevSquadAdoFeedbackSourceContext =
   | {
@@ -35,8 +36,8 @@ export type DevSquadAdoFeedbackSourceContext =
     };
 
 export interface DevSquadAdoLedgerRouteState {
-  readonly phase: DevSquadAdoRoutePhase;
-  readonly status: "ready" | "failed" | "paused" | "blocked" | "unknown";
+  readonly phase: string;
+  readonly status: string;
 }
 
 export interface DevSquadAdoFeedbackRouteInput {
@@ -68,6 +69,7 @@ export interface DevSquadAdoFeedbackRouteDecision {
     readonly authority: DevSquadAdoRouteAuthority;
     readonly context: DevSquadAdoFeedbackSourceContext;
   } | null;
+  readonly control?: DevSquadAdoFeedbackControl;
 }
 
 const transitionTable: Readonly<
@@ -80,6 +82,12 @@ const transitionTable: Readonly<
   review: ["plan", "implement", "review", "finalize"],
   finalize: ["review", "finalize"],
 };
+
+export function isFeedbackRoutePhase(
+  value: string,
+): value is DevSquadAdoRoutePhase {
+  return Object.prototype.hasOwnProperty.call(transitionTable, value);
+}
 
 const slashVocabulary: Readonly<Record<string, DevSquadAdoRoutePhase>> = {
   "/devsquad design": "design",
@@ -111,10 +119,28 @@ const freeformVocabulary: ReadonlyArray<{
 const prohibitedAuthorityPattern =
   /\b(merge|auto-merge|close (?:pr|pull request|issue|work item)|ship now)\b/i;
 
-function parseSlash(text: string): DevSquadAdoRoutePhase | null {
+export function parseFeedbackPhaseCommand(
+  text: string,
+): DevSquadAdoRoutePhase | null {
   const command = text.trim().toLowerCase();
   if (!command.startsWith("/devsquad")) return null;
   return slashVocabulary[command] ?? null;
+}
+
+export function exactFeedbackControl(
+  text: string,
+): DevSquadAdoFeedbackControl | undefined {
+  if (text === "/devsquad pause") return "pause";
+  if (text === "/devsquad cancel") return "cancel";
+}
+
+export function feedbackControlStatusAllowed(
+  control: DevSquadAdoFeedbackControl,
+  status: string,
+): boolean {
+  return (
+    status !== "cancelled" && (status !== "paused" || control === "cancel")
+  );
 }
 
 function parseFreeform(text: string): DevSquadAdoRoutePhase | null {
@@ -130,7 +156,9 @@ function parseFreeformMatches(text: string): readonly DevSquadAdoRoutePhase[] {
   return [...phases];
 }
 
-function validContext(context: DevSquadAdoFeedbackSourceContext): boolean {
+export function validFeedbackRouteContext(
+  context: DevSquadAdoFeedbackSourceContext,
+): boolean {
   if (
     context.kind === "pull-request" &&
     phaseText(context.repository, 200) &&
@@ -166,8 +194,7 @@ export function routeDevSquadAdoFeedbackPhase(
   if (
     typeof input.text !== "string" ||
     !input.text.trim() ||
-    !validContext(input.context) ||
-    !transitionTable[input.ledger.phase]
+    !validFeedbackRouteContext(input.context)
   )
     return { state: "blocked", reason: "unsupported-command", route: null };
   if (input.replay === "replay")
@@ -178,10 +205,18 @@ export function routeDevSquadAdoFeedbackPhase(
     return { state: "blocked", reason: "route-denied", route: null };
   if (input.routeAuthorization === "stale")
     return { state: "blocked", reason: "route-stale", route: null };
+  const control = exactFeedbackControl(input.text);
+  if (control !== undefined) {
+    if (!feedbackControlStatusAllowed(control, input.ledger.status))
+      return { state: "blocked", reason: "status-illegal", route: null };
+    return { state: "routed", reason: "routed", route: null, control };
+  }
+  if (!isFeedbackRoutePhase(input.ledger.phase))
+    return { state: "blocked", reason: "unsupported-command", route: null };
   if (input.ledger.status !== "ready")
     return { state: "blocked", reason: "status-illegal", route: null };
 
-  const slash = parseSlash(input.text);
+  const slash = parseFeedbackPhaseCommand(input.text);
   if (slash !== null) {
     if (!transitionTable[input.ledger.phase].includes(slash))
       return { state: "blocked", reason: "transition-illegal", route: null };

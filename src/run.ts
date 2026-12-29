@@ -384,6 +384,8 @@ export interface RunOptions<A extends AgentProvider = AgentProvider> {
   /** Branch strategy — controls how the agent's changes relate to branches.
    * Defaults to { type: "head" } for bind-mount providers and { type: "merge-to-head" } for isolated providers. */
   readonly branchStrategy?: BranchStrategy;
+  /** Require this branch in the original head-mode worktree and verify any non-fork resume before capture. */
+  readonly expectedHeadBranch?: string;
   /** Resume a prior Claude Code session by ID. The session JSONL must exist on the host. Incompatible with maxIterations > 1. */
   readonly resumeSession?: string;
   /**
@@ -511,6 +513,17 @@ export async function run(
       ? { type: "merge-to-head" }
       : { type: "head" });
   const effectiveBranchType = branchStrategy.type;
+  const expectedHeadBranch = options.expectedHeadBranch;
+  if (
+    expectedHeadBranch !== undefined &&
+    (effectiveBranchType !== "head" ||
+      typeof expectedHeadBranch !== "string" ||
+      !expectedHeadBranch ||
+      expectedHeadBranch === "HEAD")
+  )
+    throw new Error(
+      "expectedHeadBranch requires a named branch and head strategy",
+    );
 
   // Validate: head strategy is not supported with isolated providers
   if (effectiveBranchType === "head" && options.sandbox.tag === "isolated") {
@@ -624,12 +637,31 @@ export async function run(
     agentProviderEnv: provider.env,
     sandboxProviderEnv: options.sandbox.env,
   });
+  if (expectedHeadBranch !== undefined) {
+    const redirect = [...Object.keys(process.env), ...Object.keys(env)].find(
+      (key) =>
+        /^(GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_NAMESPACE)$/i.test(
+          key,
+        ),
+    );
+    if (redirect)
+      throw new Error(
+        `expectedHeadBranch cannot be used with a Git context override (${redirect})`,
+      );
+  }
 
   // Always capture the host's current branch for the TARGET_BRANCH built-in
   // prompt argument. When using a temp branch, it also prefixes the log filename.
   const currentHostBranch = await Effect.runPromise(
     getCurrentBranch(hostRepoDir),
   );
+  if (
+    expectedHeadBranch !== undefined &&
+    currentHostBranch !== expectedHeadBranch
+  )
+    throw new Error(
+      "The requested branch is not checked out in the host worktree",
+    );
 
   // When in merge-to-head mode, generate a temporary branch name.
   // In head mode, use the host's current branch directly (no worktree).
@@ -744,6 +776,7 @@ export async function run(
       hooks,
       prompt: resolvedPrompt,
       branch: orchestrateBranch,
+      expectedHeadBranch,
       provider,
       completionSignal: options.completionSignal,
       idleTimeoutSeconds: options.idleTimeoutSeconds,

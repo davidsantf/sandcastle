@@ -10,6 +10,7 @@ import {
 } from "./OrchestrationWorkspace.js";
 import {
   capturedNativeThreadIds,
+  referencedNativeThreadIds,
   settleNativePrFeedback,
 } from "./OrchestrationPrFeedbackEffects.js";
 import type { WorkspaceNativeTickContext } from "./OrchestrationNativeDispatch.js";
@@ -1398,6 +1399,20 @@ describe("worker-owned native PR feedback effects (injected provider)", () => {
         }),
       );
       expect(capturedNativeThreadIds(complete)).toEqual([
+        "PRRT_original",
+        "PRRT_unchanged",
+      ]);
+      // #120: the host's own sticky comment is referenced but never captured.
+      const mixed = {
+        ...complete,
+        feedback: {
+          ...complete.feedback,
+          editedComments: [{ threadId: "IC_sticky", commentId: "IC_sticky" }],
+        },
+        hostOwnedThreadIds: ["IC_sticky"],
+      };
+      expect(referencedNativeThreadIds(mixed)).toContain("IC_sticky");
+      expect(capturedNativeThreadIds(mixed)).toEqual([
         "PRRT_original",
         "PRRT_unchanged",
       ]);

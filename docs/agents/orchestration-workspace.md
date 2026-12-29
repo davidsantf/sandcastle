@@ -269,6 +269,21 @@ comment shows it when `comment` is `true`. The tier refreshes after the next
 readiness observation, never changes the readiness `state` and is never
 agent evidence. It does not skip or weaken approval, review or validation.
 
+**Own readiness comment (#120).** The sticky readiness comment is never
+reviewer feedback. The worker records its GitHub node ID with the comment and
+passes it as `--ignored-thread` to every native watch. If a create receipt was
+lost or an older record lacks the node ID, the next handoff settles it with
+GitHub GETs only. The match is on the comment's marker, author and body digest.
+A handoff that references only that comment is not admitted. It starts no
+repair and spends no cycle, and the watch is re-observed on the next pass. In a
+mixed handoff the comment is listed in `hostOwnedThreadIds` and left out of the
+repair plan. Other comments by the same account are handled as before. If later
+writes stop because a write's evidence mismatches, the verified node ID stays
+ignored. A comment deleted on GitHub, or one whose create could not be confirmed
+(`unknown` without a recorded ID), cannot be ignored. If its identity cannot be
+settled, the handoff stays unadmitted, with a diagnostic, until a later pass
+settles it.
+
 When the base branch requires approval of the most recent push, readiness reads
 the latest push to the PR head ref from the head repository's GitHub activity.
 That push must land exactly on the head, and an authorized human other than the
@@ -774,6 +789,17 @@ resume the same record. A stranded push that lands after an operator later
 deletes the branch can still recreate it. Missing or
 ambiguous PR evidence and legacy unnamed effect reservations remain blocked;
 ADO behavior is unchanged.
+
+`src/OrchestrationNativePublisher.live.test.ts` is an opt-in live probe of these
+GitHub recovery paths. It is skipped unless `SANDCASTLE_LIVE_GITHUB_REPO`,
+`SANDCASTLE_LIVE_GITHUB_ACCOUNT`, `SANDCASTLE_LIVE_GITHUB_ISSUE` and
+`SANDCASTLE_LIVE_GITHUB_TOKEN` are set. It drives the real publisher, registrar
+and file journal against that repository, simulates a host crash before and
+after the provider stores the branch or PR, then reopens the journal and
+recovers. Each case pushes a throwaway branch and may open a draft PR that
+references the issue; every probe PR is closed unmerged and every probe branch
+deleted, even on failure. Use it only against a repository where throwaway PRs
+are acceptable.
 
 PR registration precedes remote checks, so there is no
 finished-before-PR circular gate. Pending/missing/failed checks, final review or
