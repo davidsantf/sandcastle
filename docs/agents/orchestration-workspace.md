@@ -256,7 +256,20 @@ earlier approval of the same commit never count. Missing,
 inaccessible or mismatched push activity keeps readiness `unknown`. Repository
 policies readiness does not evaluate, such as code-owner reviews, conversation
 resolution, linear history or unrecognized ruleset types, keep it `unknown` and
-are named in its reasons. ADO pull requests are reported as `unknown`.
+are named in its reasons.
+
+The worker observes GitHub pull requests only; an ADO pull request it is pointed
+at is still reported as `unknown`. The internal readiness contract can also
+evaluate an ADO human gate, ready for a future ADO observer. ADO votes carry no commit, so
+they count only when every blocking minimum-reviewer policy resets votes on push
+and the latest iteration is the head; "require a vote on the last iteration"
+alone does not bind them. Group, creator, service-identity, declined and
+unauthorized votes, and the last pusher's vote when the policy blocks it, never
+count. A -10 or -5 vote blocks. Required reviewers must each approve, and group
+or file-filtered required-reviewer policies are `unknown`. A future observer must
+supply reviewer authorization by identity id, and unknown authorization keeps the
+result `unknown`. The ADO hub names reviewer policies `ado-human-gate:<id>` so
+readiness judges them only through this human gate.
 
 With `comment: true`, the host maintains one marked PR comment and edits it in
 place when the result changes, including naming the superseded head after a push.

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { OrchestrationProject } from "./MultiProjectProtocol.js";
 import {
+  classifyAdoPrHumanApproval,
   classifyPrHumanApproval,
   classifyPrLastPushApproval,
   evaluatePrReadiness,
@@ -582,5 +583,285 @@ describe("latest-push approval and named unknown policies", () => {
         approvals,
       }).state,
     ).toBe("unknown");
+  });
+});
+
+describe("ADO human-gate readiness (pure)", () => {
+  const guid = (n: number) =>
+    `00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
+  const creator = guid(1);
+  const reviewer = guid(2);
+  const second = guid(3);
+  const person = (id: string, vote: number, extra = {}) => ({
+    id,
+    vote,
+    uniqueName: `${id}@example.com`,
+    descriptor: `aad.${id}`,
+    ...extra,
+  });
+  const minimum = (settings: Record<string, unknown> = {}) => ({
+    id: 4,
+    isEnabled: true,
+    isBlocking: true,
+    type: { id: "fa4e907d-c16b-4a4c-9dfa-4906e5d171dd" },
+    settings: { minimumApproverCount: 1, resetOnSourcePush: true, ...settings },
+  });
+  const requiredPolicy = (settings: Record<string, unknown>) => ({
+    id: 5,
+    isEnabled: true,
+    isBlocking: true,
+    type: { id: "fd2167ab-b0be-447a-8ec8-39368250530e" },
+    settings,
+  });
+  const classify = (
+    overrides: {
+      reviewers?: unknown[];
+      policies?: unknown[];
+      iterationCommit?: string;
+      pusher?: string | null;
+      authorization?: Record<string, "authorized" | "unauthorized" | "unknown">;
+    } = {},
+  ) =>
+    classifyAdoPrHumanApproval({
+      pullRequest: {
+        status: "active",
+        createdBy: { id: creator },
+        lastMergeSourceCommit: { commitId: head },
+        reviewers: overrides.reviewers ?? [person(reviewer, 10)],
+      },
+      latestIteration: {
+        sourceRefCommit: { commitId: overrides.iterationCommit ?? head },
+        author:
+          overrides.pusher === null
+            ? null
+            : { id: overrides.pusher ?? creator },
+      },
+      policies: overrides.policies ?? [minimum()],
+      headRevision: head,
+      authorization: overrides.authorization ?? {
+        [reviewer]: "authorized",
+        [second]: "authorized",
+        [creator]: "authorized",
+      },
+    });
+
+  it("approves only an authorized human vote bound to the head by reset-on-push", () => {
+    expect(classify()).toMatchObject({
+      state: "approved",
+      requiredCount: 1,
+      approvals: [{ id: reviewer, commitId: head }],
+    });
+    expect(classify({ reviewers: [person(reviewer, 5)] }).state).toBe(
+      "approved",
+    );
+  });
+
+  it.each([
+    ["no minimum-reviewer policy", { policies: [] }],
+    [
+      "votes not reset on push",
+      { policies: [minimum({ resetOnSourcePush: false })] },
+    ],
+    [
+      "only a last-iteration vote requirement",
+      {
+        policies: [
+          minimum({
+            resetOnSourcePush: false,
+            requireVoteOnLastIteration: true,
+          }),
+        ],
+      },
+    ],
+    ["a latest iteration that is not the head", { iterationCommit: stale }],
+    ["unknown reviewer authorization", { authorization: {} }],
+    [
+      "a blocked last pusher that is unobservable",
+      { policies: [minimum({ blockLastPusherVote: true })], pusher: null },
+    ],
+    [
+      "a required reviewer group",
+      {
+        reviewers: [
+          person(reviewer, 10),
+          person(second, 10, { isContainer: true }),
+        ],
+        policies: [
+          minimum(),
+          requiredPolicy({ requiredReviewerIds: [second] }),
+        ],
+      },
+    ],
+    [
+      "a file-filtered required-reviewer policy",
+      {
+        policies: [
+          minimum(),
+          requiredPolicy({
+            requiredReviewerIds: [reviewer],
+            filenamePatterns: ["/src/*"],
+          }),
+        ],
+      },
+    ],
+  ])("is unknown with %s", (_, overrides) => {
+    expect(classify(overrides).state).toBe("unknown");
+  });
+
+  it.each([
+    ["the creator", [person(creator, 10)]],
+    ["a group", [person(reviewer, 10, { isContainer: true })]],
+    ["a service identity", [person(reviewer, 10, { descriptor: "svc.build" })]],
+    ["a declined reviewer", [person(reviewer, 10, { hasDeclined: true })]],
+    ["no vote", [person(reviewer, 0)]],
+  ])("never counts %s", (_, reviewers) => {
+    expect(classify({ reviewers })).toMatchObject({
+      state: "pending",
+      approvals: [],
+    });
+  });
+
+  it("never counts an unauthorized reviewer or the blocked last pusher", () => {
+    expect(
+      classify({ authorization: { [reviewer]: "unauthorized" } }).state,
+    ).toBe("pending");
+    expect(
+      classify({
+        policies: [minimum({ blockLastPusherVote: true })],
+        pusher: reviewer,
+      }).state,
+    ).toBe("pending");
+  });
+
+  it.each([-10, -5])("treats a %i vote as changes requested", (vote) => {
+    expect(
+      classify({ reviewers: [person(reviewer, 10), person(second, vote)] })
+        .state,
+    ).toBe("changes-requested");
+  });
+
+  it("requires every required reviewer and the minimum count", () => {
+    const policies = [
+      minimum({ minimumApproverCount: 2 }),
+      requiredPolicy({ requiredReviewerIds: [second] }),
+    ];
+    expect(
+      classify({
+        reviewers: [person(reviewer, 10), person(second, 0)],
+        policies,
+      }),
+    ).toMatchObject({ state: "pending", requiredCount: 2 });
+    expect(
+      classify({
+        reviewers: [person(reviewer, 10), person(second, 10)],
+        policies,
+      }).state,
+    ).toBe("approved");
+  });
+
+  const adoHub = (unknownPolicies: string[]) => ({
+    revision: head,
+    policiesKnown: false,
+    required: ["policy:4", "policy:6"],
+    checks: [
+      { name: "policy:4", state: "unknown" as const },
+      { name: "policy:6", state: "passed" as const },
+    ],
+    labels: [],
+    unknownPolicies,
+  });
+  const adoReadiness = (
+    humanApproval: ReturnType<typeof classifyAdoPrHumanApproval>,
+    unknownPolicies = ["ado-human-gate:4"],
+    agentEvidence: unknown[] = [],
+  ) =>
+    evaluatePrReadiness({
+      provider: "ado",
+      repository: "org/project/repo",
+      pullRequest: 9,
+      pr: {
+        state: "open",
+        merged: false,
+        headRevision: head,
+        headRef: "work/one",
+        baseRef: "main",
+        authorId: creator,
+      },
+      checks: adoHub(unknownPolicies),
+      humanApproval,
+      localValidation: validation(),
+      agentEvidence,
+      observationDigest: "e".repeat(64),
+    });
+
+  it("evaluates ADO reviewer policies only through the human gate", () => {
+    const record = adoReadiness(classify());
+    expect(record).toMatchObject({
+      provider: "ado",
+      state: "ready",
+      requiredChecks: { state: "passed", required: ["policy:6"] },
+      humanApproval: { approvals: [{ id: reviewer }] },
+      approvalSubstitute: false,
+      mergeAuthorized: false,
+    });
+    expect(prReadinessRecordSchema.safeParse(record).success).toBe(true);
+  });
+
+  it("keeps other unknown ADO policies unknown and never lets agent evidence approve", () => {
+    expect(
+      adoReadiness(classify(), ["ado-human-gate:4", "ado-policy:6"]),
+    ).toMatchObject({
+      state: "unknown",
+      reasons: ["repository policy not evaluated: ado-policy:6"],
+    });
+    const proof = failBeforeFixReadinessEvidence(
+      notAssessedFailBeforeFixProof({
+        headRevision: head,
+        reason: "feature task",
+      }),
+    );
+    expect(
+      adoReadiness(classify({ reviewers: [] }), undefined, [proof]).state,
+    ).toBe("pending");
+  });
+
+  it("names ADO reviewer policies in the hub without changing other policies", async () => {
+    const { createAdoOrchestrationHub } = await import("./MultiProjectHubs.js");
+    const transport = vi.fn(async (url: string) => {
+      if (url.includes("/configurations?"))
+        return {
+          value: [{ ...minimum(), isEnabled: true, isBlocking: true }],
+        };
+      if (url.includes("/evaluations?"))
+        return { value: [{ configuration: { id: 4 }, status: "approved" }] };
+      if (url.includes("/statuses?") || url.includes("/labels?"))
+        return { value: [] };
+      if (url.includes("/iterations?")) return { value: [] };
+      return {
+        status: "active",
+        lastMergeSourceCommit: { commitId: head },
+        repository: { id: "repo-id", project: { id: "project-id" } },
+        sourceRefName: "refs/heads/work/one",
+        targetRefName: "refs/heads/main",
+      };
+    });
+    const evidence = await createAdoOrchestrationHub(transport)(
+      {
+        ...project,
+        hub: {
+          kind: "ado",
+          organization: "org",
+          project: "project",
+          repository: "repo",
+          pullRequest: 9,
+        },
+      },
+      signal(),
+    );
+    expect(evidence).toMatchObject({
+      policiesKnown: false,
+      required: ["policy:4"],
+      unknownPolicies: ["ado-human-gate:4"],
+    });
   });
 });
