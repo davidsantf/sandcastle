@@ -2807,6 +2807,12 @@ seam. A missing or stale context blocks, and an effect that reports a
 different branch or session cannot be recorded as completed. Retain the exact
 authorized `selectedPhase` for read-only feedback recovery.
 
+A routed `implement` command requires a host-selected implementation effect.
+The `design`, `spec`, `plan`, `review`, and `finalize` routes use content-only
+preparation; `finalize` does not update the work item or pull request. An
+explicit `phase-reentry` must already select the matching phase and effect.
+Incompatible selections require clarification before route authorization.
+
 ### Comment feedback runbook
 
 | Condition                                                         | Safe host action                                                                                                    |

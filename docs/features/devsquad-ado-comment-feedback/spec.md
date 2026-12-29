@@ -45,6 +45,15 @@ not the phase runner, with the current workflow revision and claim; human
 verification and policy are independently required. A normalized command not
 present in the original evidence cannot execute a control.
 
+For a fresh routed decision, `design`, `spec`, `plan`, `review`, and `finalize`
+use content-only `prepare`. `finalize` never updates the work item or pull
+request. `implement` requires the existing host-supplied implementation
+effect and its design and target authorization. A route may assign a phase
+to `feedback-prepare`; an exact `phase-reentry` must already name the same
+phase and effect. Incompatible selections require clarification before the
+route grant or any dispatch. This rule also applies to host selectors but
+does not reinterpret historical inputs during read-only recovery.
+
 An explicit `continue-rework` selection is a one-iteration implementation
 effect, not a phase label or ordinary re-entry. Read the branch, current
 session and opaque PR reference at the selected ledger revision. The host

@@ -33,6 +33,7 @@ import {
   routeDevSquadAdoFeedbackPhase,
   validFeedbackRouteContext,
   type DevSquadAdoFeedbackRouteInput,
+  type DevSquadAdoRoutePhase,
 } from "./DevSquadAdoFeedbackRouting.js";
 import type {
   DevSquadAdoCommentFeedbackDependencies,
@@ -44,9 +45,23 @@ import type {
   DevSquadAdoFeedbackReworkSourceRequest,
   RunDevSquadAdoCommentFeedbackRequest,
 } from "./DevSquadAdoCommentFeedbackTypes.js";
-import type { DevSquadAdoPhaseDependencies } from "./DevSquadAdoPhaseTypes.js";
+import type {
+  DevSquadAdoPhaseDependencies,
+  DevSquadAdoPhaseInput,
+} from "./DevSquadAdoPhaseTypes.js";
 
 export type * from "./DevSquadAdoCommentFeedbackTypes.js";
+
+const routeEffects: Readonly<
+  Record<DevSquadAdoRoutePhase, DevSquadAdoPhaseInput["phase"]["kind"]>
+> = {
+  design: "prepare",
+  spec: "prepare",
+  plan: "prepare",
+  implement: "implement",
+  review: "prepare",
+  finalize: "prepare",
+};
 
 function failure(error: unknown): DevSquadAdoCommentFeedbackResult["reason"] {
   if (error instanceof CommentFeedbackFault) return error.reason;
@@ -539,14 +554,39 @@ export async function runDevSquadAdoCommentFeedback(
           control,
         };
       }
-      if (routeDecision.state === "routed" && routeDecision.route !== null)
-        selectedPhase = phaseCopy({
-          ...prepared.selectedPhase,
-          success: {
-            ...prepared.selectedPhase.success,
-            phase: routeDecision.route.phase,
-          },
-        });
+      if (routeDecision.state === "routed") {
+        const route = routeDecision.route;
+        if (
+          !route ||
+          !isFeedbackRoutePhase(route.phase) ||
+          route.authority !== "phase-only" ||
+          (route.mode !== "slash" && route.mode !== "freeform") ||
+          !route.context ||
+          !validFeedbackRouteContext(route.context)
+        )
+          throw new CommentFeedbackFault("route-denied");
+        const exactReentry = input.selection.phase.kind === "phase-reentry";
+        if (
+          selectedPhase.phase.kind !== routeEffects[route.phase] ||
+          (exactReentry && selectedPhase.success.phase !== route.phase)
+        )
+          return {
+            state: "blocked",
+            reason: "clarification-required",
+            binding,
+            phase: null,
+          };
+        if (!exactReentry)
+          selectedPhase = phaseInput({
+            ...selectedPhase,
+            success: { ...selectedPhase.success, phase: route.phase },
+          }).input;
+      } else if (
+        routeDecision.state !== "ignored" ||
+        routeDecision.route !== null
+      ) {
+        throw new CommentFeedbackFault("route-denied");
+      }
     }
     if (rawControl || pendingDesign || exactFeedbackControl(normalized.content))
       throw new CommentFeedbackFault("route-denied");
