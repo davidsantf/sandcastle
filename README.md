@@ -208,6 +208,11 @@ It uses the **same** issue-cycle ledger, stops repeated failures, and never merg
 the PR or enables auto-merge. Native finish-pr is its single polling component;
 durable cursors retain exact snapshots, acknowledgments and uncertain effects.
 `workspace pr-followup` remains the trusted host primitive, not a separate watcher.
+An opt-in `followup.readiness` setting makes the worker observe exact-head
+readiness once nothing is left to fix, and can maintain one evidence comment on
+the PR. `ready` requires an authorized human approval and passed local validation
+on that exact head. The comment is evidence only, and nothing is approved, merged
+or closed.
 Explicit uncapped read-only-plan quarantine retains unknown usage and nonreplay
 history; a separately counted candidate recovery reruns acceptance and review.
 Post-PR reviewers receive a strict version-1 host evidence binding for the exact

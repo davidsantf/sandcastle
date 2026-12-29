@@ -30,7 +30,7 @@ import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
 
 export type GithubWorkflowTransport = (
   endpoint: string,
-  method: "GET" | "POST" | "DELETE",
+  method: "GET" | "POST" | "PATCH" | "DELETE",
   body: unknown,
   signal: AbortSignal,
   authentication?: GithubAccountAuthentication,
