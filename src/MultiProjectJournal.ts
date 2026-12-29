@@ -119,6 +119,13 @@ const hostJson = (value: unknown): string => {
   return json;
 };
 
+/** Exact reason `recover()` records for a reservation whose process died mid-step. */
+export const RECOVERED_RESERVATION_REASON =
+  "reserved invocation has unknown external outcome";
+/** Exact reason a step's own catch records when its reservation is interrupted in-process (e.g. cancelled). */
+export const INTERRUPTED_INVOCATION_REASON =
+  "invocation interrupted; external outcome unknown";
+
 /** Owner-controlled local SQLite, not the private-file ADO ledger boundary. */
 export class MultiProjectJournal {
   private readonly db: DatabaseSync;
@@ -752,7 +759,7 @@ export class MultiProjectJournal {
           {
             ...state,
             status: "unknown",
-            reason: "reserved invocation has unknown external outcome",
+            reason: RECOVERED_RESERVATION_REASON,
           },
           `recover:${run}:${state.key}:${state.invocation}`,
           "unknown",

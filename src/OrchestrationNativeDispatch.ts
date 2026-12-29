@@ -23,7 +23,11 @@ import {
   type MultiProjectHost,
   type OrchestrationHostRunContext,
 } from "./MultiProjectOrchestrator.js";
-import { createOrchestrationChangeRequestRegistrar } from "./MultiProjectCoworkFactory.js";
+import {
+  createOrchestrationChangeRequestRegistrar,
+  createOrchestrationChangeRequestResumability,
+  type CoworkOrchestrationFactoryOptions,
+} from "./MultiProjectCoworkFactory.js";
 import {
   nativePublicationGate,
   type WorkspaceNativeLifecycleHost,
@@ -647,6 +651,94 @@ export function createWorkspaceNativeDispatcher(options: {
         );
       return { review, validation };
     };
+    // One gated, re-verified publisher view for registration and its read-only
+    // resumability check. Named fences plus GitHub reconcile let the shared
+    // registrar resume an interrupted publication as reviewed publication does.
+    const gatedPublisher = async (
+      request: OrchestrationWorkerRequest,
+      abort: AbortSignal,
+    ): Promise<
+      | { evidence: string }
+      | {
+          context: OrchestrationHostRunContext;
+          publisher: CoworkOrchestrationFactoryOptions["changeRequests"];
+          target: NonNullable<
+            ReturnType<typeof nativePublicationGate>["target"]
+          >;
+        }
+    > => {
+      const gate = nativePublicationGate(configuration, proposal, task, true);
+      const context = registrationContext;
+      if (gate.missing.length || !gate.target || !context)
+        return { evidence: gate.evidence };
+      const assertPublishable = async () => {
+        await publicationEvidence(request, request.revision, abort);
+      };
+      await assertPublishable();
+      const publisher =
+        options.lifecycleHost?.publisher?.(gate.target) ??
+        createNativeChangeRequestPublisher({
+          configuration,
+          target: gate.target,
+        });
+      const reconcile =
+        gate.target.source.hub.kind === "github"
+          ? publisher.reconcile?.bind(publisher)
+          : undefined;
+      const resumable = reconcile
+        ? publisher.resumable?.bind(publisher)
+        : undefined;
+      const gated: CoworkOrchestrationFactoryOptions["changeRequests"] = {
+        async authorize(...args) {
+          await assertPublishable();
+          return publisher.authorize(...args);
+        },
+        async create(request, intent, signal, beforeEffect) {
+          await assertPublishable();
+          return publisher.create(request, intent, signal, async (effect) => {
+            await assertPublishable();
+            if (!beforeEffect)
+              throw new Error("Durable publication effect fence unavailable");
+            await beforeEffect(effect);
+          });
+        },
+        async attest(...args) {
+          await assertPublishable();
+          return publisher.attest(...args);
+        },
+        ...(reconcile
+          ? {
+              async reconcile(
+                request: OrchestrationWorkerRequest,
+                intent: string,
+                signal: AbortSignal,
+              ) {
+                await assertPublishable();
+                const receipt = await reconcile(request, intent, signal);
+                await assertPublishable();
+                return receipt;
+              },
+            }
+          : {}),
+        ...(resumable
+          ? {
+              async resumable(
+                request: OrchestrationWorkerRequest,
+                intent: string,
+                signal: AbortSignal,
+              ) {
+                await assertPublishable();
+                return resumable(request, intent, signal);
+              },
+            }
+          : {}),
+      };
+      return {
+        context,
+        publisher: gated,
+        target: gate.target,
+      };
+    };
     const host: MultiProjectHost & {
       assessRecordedPhase(
         request: OrchestrationWorkerRequest,
@@ -1236,43 +1328,23 @@ export function createWorkspaceNativeDispatcher(options: {
       },
       async registerChangeRequest(request, abort) {
         await assertCurrent();
-        const gate = nativePublicationGate(configuration, proposal, task, true);
-        if (gate.missing.length || !gate.target || !registrationContext)
-          return { state: "blocked", evidence: gate.evidence };
-        const assertPublishable = async () => {
-          await publicationEvidence(request, request.revision, abort);
-        };
-        await assertPublishable();
-        const publisher =
-          options.lifecycleHost?.publisher?.(gate.target) ??
-          createNativeChangeRequestPublisher({
-            configuration,
-            target: gate.target,
-          });
+        const publication = await gatedPublisher(request, abort);
+        if (!("publisher" in publication))
+          return { state: "blocked", evidence: publication.evidence };
         return createOrchestrationChangeRequestRegistrar(
-          registrationContext,
-          {
-            async authorize(...args) {
-              await assertPublishable();
-              return publisher.authorize(...args);
-            },
-            async create(request, intent, signal, beforeEffect) {
-              await assertPublishable();
-              return publisher.create(request, intent, signal, async () => {
-                await assertPublishable();
-                if (!beforeEffect)
-                  throw new Error(
-                    "Durable publication effect fence unavailable",
-                  );
-                await beforeEffect();
-              });
-            },
-            async attest(...args) {
-              await assertPublishable();
-              return publisher.attest(...args);
-            },
-          },
-          gate.target,
+          publication.context,
+          publication.publisher,
+          publication.target,
+        )(request, abort);
+      },
+      async resumableRegistration(request, abort) {
+        await assertCurrent();
+        const publication = await gatedPublisher(request, abort);
+        if (!("publisher" in publication)) return false;
+        return createOrchestrationChangeRequestResumability(
+          publication.context,
+          publication.publisher,
+          publication.target,
         )(request, abort);
       },
     };
