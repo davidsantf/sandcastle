@@ -157,7 +157,10 @@ export const mapAdoFeedbackLoopToDevSquadEvidence = (
     throw new Error(
       `DevSquad ADO feedback evidence is limited to ${MAX_EVIDENCE} comments`,
     );
-  if (!Number.isSafeInteger(provenance.firstOrdinal + comments.length))
+  if (
+    comments.length > 0 &&
+    provenance.firstOrdinal > Number.MAX_SAFE_INTEGER - (comments.length - 1)
+  )
     throw new Error(
       "DevSquad ADO feedback evidence ordinals exceed safe range",
     );

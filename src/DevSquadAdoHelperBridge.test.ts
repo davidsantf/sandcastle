@@ -172,10 +172,16 @@ describe("mapAdoFeedbackLoopToDevSquadEvidence", () => {
         immutableEvidenceId: () => "same",
       }),
     ).toThrow(/unique immutable/);
-    expect(() =>
+    expect(
       mapAdoFeedbackLoopToDevSquadEvidence(ok, "pr-42", {
         ...provenance,
         firstOrdinal: Number.MAX_SAFE_INTEGER - 1,
+      }).at(-1)!.ordinal,
+    ).toBe(Number.MAX_SAFE_INTEGER);
+    expect(() =>
+      mapAdoFeedbackLoopToDevSquadEvidence(ok, "pr-42", {
+        ...provenance,
+        firstOrdinal: Number.MAX_SAFE_INTEGER,
       }),
     ).toThrow(/safe range/);
     expect(() =>
