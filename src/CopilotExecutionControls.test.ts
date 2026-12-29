@@ -272,6 +272,8 @@ describe("host-owned native execution controls", () => {
         await handle.close();
       }
     },
+    // Each Windows launch compiles the Job Object launcher before the worker starts.
+    20000,
   );
   it("reports closed stdin without an unhandled pipe error or retained process", async () => {
     const handle = await noSandbox().create({
@@ -289,7 +291,7 @@ describe("host-owned native execution controls", () => {
     } finally {
       await handle.close();
     }
-  });
+  }, 20000);
   it("kills the owned process tree on an actual deadline", async () => {
     const cwd = folder();
     const childPid = path.join(cwd, "child.pid");
@@ -425,6 +427,170 @@ describe("host-owned native execution controls", () => {
       }
     }
   }, 30_000);
+  describe.skipIf(process.platform !== "win32")(
+    "Windows Job Object containment",
+    () => {
+      const alive = (pid: number) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            "code" in error &&
+            error.code === "ESRCH"
+          )
+            return false;
+          throw error;
+        }
+      };
+      const spawnDetached = (pidFile: string) =>
+        `const c=require("node:child_process").spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore",detached:true});c.unref();require("node:fs").writeFileSync(${JSON.stringify(pidFile)},String(c.pid));`;
+      const killRecorded = (pidFile: string) => {
+        if (!fs.existsSync(pidFile)) return;
+        const pid = Number(fs.readFileSync(pidFile, "utf8"));
+        try {
+          if (alive(pid)) process.kill(pid, "SIGKILL");
+        } catch {
+          // Best effort cleanup only after a failed assertion.
+        }
+      };
+
+      it("preserves the worker exit code when no descendant survives", async () => {
+        const handle = await noSandbox().create({
+          worktreePath: folder(),
+          env: {},
+        });
+        try {
+          const result = await handle.execFile!(
+            process.execPath,
+            ["-e", "process.exit(7)"],
+            { signal: new AbortController().signal, timeoutMs: 10000 },
+          );
+          expect(result.exitCode).toBe(7);
+        } finally {
+          await handle.close();
+        }
+      }, 20000);
+
+      it("terminates and reports a descendant that outlives a normal worker exit", async () => {
+        const cwd = folder();
+        const pidFile = path.join(cwd, "survivor.pid");
+        const handle = await noSandbox().create({ worktreePath: cwd, env: {} });
+        try {
+          await expect(
+            handle.execFile!(process.execPath, ["-e", spawnDetached(pidFile)], {
+              signal: new AbortController().signal,
+              timeoutMs: 10000,
+            }),
+          ).rejects.toThrow(/outlived the worker.*outcome is unknown/);
+          // Verified before settlement, not eventually.
+          expect(alive(Number(fs.readFileSync(pidFile, "utf8")))).toBe(false);
+        } finally {
+          killRecorded(pidFile);
+          await handle.close();
+        }
+      }, 20000);
+
+      it("terminates an orphan whose intermediate parent already exited", async () => {
+        const cwd = folder();
+        const pidFile = path.join(cwd, "orphan.pid");
+        const handle = await noSandbox().create({ worktreePath: cwd, env: {} });
+        const controller = new AbortController();
+        const script = `const i=require("node:child_process").spawn(process.execPath,["-e",${JSON.stringify(spawnDetached(pidFile))}],{stdio:"ignore"});i.on("exit",()=>{console.log("ready");setInterval(()=>{},1000)});`;
+        try {
+          await expect(
+            handle.execFile!(process.execPath, ["-e", script], {
+              signal: controller.signal,
+              timeoutMs: 20000,
+              onLine: (line) => {
+                if (line === "ready") controller.abort();
+              },
+            }),
+          ).rejects.toThrow(/canceled/);
+          expect(alive(Number(fs.readFileSync(pidFile, "utf8")))).toBe(false);
+        } finally {
+          killRecorded(pidFile);
+          await handle.close();
+        }
+      }, 30000);
+
+      it("runs under a scrubbed environment and gives the worker exactly that environment", async () => {
+        const env = Object.fromEntries(
+          Object.keys(process.env).map((name) => [name, ""]),
+        );
+        for (const name of ["PATH", "Path", "SystemRoot", "TEMP", "TMP"])
+          if (process.env[name] !== undefined) env[name] = process.env[name]!;
+        env.SANDCASTLE_FIXTURE_MARK = "a=b c";
+        const handle = await noSandbox().create({
+          worktreePath: folder(),
+          env,
+        });
+        try {
+          const result = await handle.execFile!(
+            process.execPath,
+            [
+              "-e",
+              "console.log(JSON.stringify([process.env.USERPROFILE,process.env.SANDCASTLE_FIXTURE_MARK,process.env.SystemRoot]))",
+            ],
+            { signal: new AbortController().signal, timeoutMs: 10000 },
+          );
+          expect(result.exitCode, result.stderr).toBe(0);
+          expect(JSON.parse(result.stdout)).toEqual([
+            "",
+            "a=b c",
+            process.env.SystemRoot,
+          ]);
+        } finally {
+          await handle.close();
+        }
+      }, 20000);
+
+      it("refuses batch targets like Node instead of running them through cmd.exe", async () => {
+        const cwd = folder();
+        const marker = path.join(cwd, "injected");
+        const tool = path.join(cwd, "tool.cmd");
+        fs.writeFileSync(tool, `@echo off\r\necho ran> "${marker}"\r\n`);
+        const handle = await noSandbox().create({ worktreePath: cwd, env: {} });
+        try {
+          await expect(
+            handle.execFile!(tool, ["x & echo injected"], {
+              signal: new AbortController().signal,
+              timeoutMs: 5000,
+            }),
+          ).rejects.toThrow(/EINVAL/);
+          expect(fs.existsSync(marker)).toBe(false);
+        } finally {
+          await handle.close();
+        }
+      }, 20000);
+
+      it("fails closed before launch when the containment host is missing", async () => {
+        const cwd = folder();
+        const marker = path.join(cwd, "must-not-run");
+        const handle = await noSandbox().create({ worktreePath: cwd, env: {} });
+        const systemRoot = process.env.SystemRoot;
+        vi.stubEnv("SystemRoot", folder());
+        try {
+          await expect(
+            handle.execFile!(
+              process.execPath,
+              [
+                "-e",
+                `require("node:fs").writeFileSync(${JSON.stringify(marker)},"")`,
+              ],
+              { signal: new AbortController().signal, timeoutMs: 5000 },
+            ),
+          ).rejects.toThrow(/ENOENT/);
+          expect(fs.existsSync(marker)).toBe(false);
+        } finally {
+          vi.unstubAllEnvs();
+          expect(process.env.SystemRoot).toBe(systemRoot);
+          await handle.close();
+        }
+      });
+    },
+  );
   it("rejects unrepresentable root approvals before spawning", async () => {
     const cwd = path.join(folder(), "root (not a literal rule)");
     fs.mkdirSync(cwd);

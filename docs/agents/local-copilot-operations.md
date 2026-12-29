@@ -73,7 +73,7 @@ Admission deduplication:
 **Cancel.** There is no separate `cancel` command.
 
 - **Attached service:** send SIGINT or SIGTERM (Ctrl+C) to `start`, which aborts its controller (`src/OrchestrationWorkspaceServiceCli.ts:176-177`). Alternatively, use `stop`.
-- **Worker processes:** on deadline or caller cancellation, they are killed as an owned process tree. Windows uses `taskkill /PID <pid> /T /F`; POSIX kills the process group (`src/sandboxes/no-sandbox.ts:149-178`). Windows behavior is covered by `src/CopilotExecutionControls.test.ts`; the POSIX path is **unverified locally**.
+- **Worker processes:** on Windows every direct worker runs in a kill-on-close Job Object. On normal exit, deadline or cancellation the host terminates the remaining job members and confirms that none is still active before it settles. A survivor of a normal exit is terminated and makes the outcome unknown. Termination that cannot be confirmed fails with `Owned process-tree termination failed` (`src/sandboxes/windowsJob.ts`, [bounded local-file execution](orchestration-workspace.md#bounded-local-file-execution)). POSIX kills the process group without confirming that it is empty. Windows behavior is covered by `src/CopilotExecutionControls.test.ts`; the POSIX path is **unverified locally**.
 - **Outcome:** a cancelled invocation becomes `unknown` and is never repeated automatically ([retained lifecycle recovery](orchestration-workspace.md#retained-lifecycle-recovery)).
 
 ## Plan approval and PR approval
