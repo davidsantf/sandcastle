@@ -215,7 +215,10 @@ on that exact head. The initially published head can also show the retained
 reviewer/implementer model-family relationship. If model telemetry is missing or
 ambiguous, the optional comment says `unknown` without retaining an evidence
 item. The relationship does not affect readiness or carry forward to later
-heads. The comment is evidence only, and nothing is approved, merged or closed.
+heads. Adding `failBeforeFix` declares the followed PRs as bug fixes. The host then
+shows whether the PR's changed tests fail on the merge-base and pass on the
+head, as one display-only line. The comment is evidence only, and nothing is
+approved, merged or closed.
 Explicit uncapped read-only-plan quarantine retains unknown usage and nonreplay
 history; a separately counted candidate recovery reruns acceptance and review.
 Post-PR reviewers receive a strict version-1 host evidence binding for the exact

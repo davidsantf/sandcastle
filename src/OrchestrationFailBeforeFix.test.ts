@@ -148,6 +148,36 @@ describe(
       });
     });
 
+    it("selects only head-changed proof tests by suffix and records unknown when none match", async () => {
+      const f = fixture({ value: "fixed" });
+      expect(
+        await runFailBeforeFixProof({
+          ...f.options,
+          proofTestFiles: { suffixes: ["proof.txt"] },
+        }),
+      ).toMatchObject({
+        outcome: "proved",
+        testFiles: [{ path: "tests/proof.txt" }],
+      });
+      expect(
+        await runFailBeforeFixProof({
+          ...f.options,
+          proofTestFiles: { suffixes: [".test.ts"] },
+        }),
+      ).toMatchObject({
+        outcome: "unknown",
+        reason: "no changed proof test files",
+        runs: [],
+      });
+      await expect(
+        runFailBeforeFixProof({
+          ...f.options,
+          proofTestFiles: { suffixes: ["*.txt"] },
+        }),
+      ).rejects.toThrow("declared test files");
+      expect(f.worktrees()).toBe(1);
+    });
+
     it("records unknown when a declared test file is not changed by the head", async () => {
       const f = fixture({ value: "fixed" });
       expect(

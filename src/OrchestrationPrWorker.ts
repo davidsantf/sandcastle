@@ -38,6 +38,7 @@ import {
 import { runNativeLocalValidation } from "./OrchestrationNativeValidation.js";
 import { reviewerModelFamilyReadinessEvidence } from "./OrchestrationPrReadiness.js";
 import {
+  produceFailBeforeFixReadinessEvidence,
   runNativePrReadinessStep,
   writePrReadinessEvidence,
 } from "./OrchestrationPrReadinessWorker.js";
@@ -855,6 +856,63 @@ export async function runWorkspacePrWorker(
               );
             }
           }
+          if (readinessPolicy.failBeforeFix)
+            // Display-only evidence; it cannot change readiness state.
+            await produceFailBeforeFixReadinessEvidence({
+              store,
+              namespace: config.id,
+              proposalId,
+              policy: readinessPolicy.failBeforeFix,
+              checks: (config.runtime.localValidation ?? []).filter(
+                (check) => check.projectId === project.id,
+              ),
+              repositoryRoot: project.repositoryRoot,
+              targetRevision: z
+                .object({ base: z.object({ sha: z.string() }).optional() })
+                .parse(raw).base?.sha,
+              headRevision: head.sha,
+              signal,
+              assertHead: async () => {
+                if ((await current()).head.sha !== head.sha)
+                  throw new Error(
+                    "PR head changed during fail-before-fix proof",
+                  );
+              },
+              ensureRevisions: async (revisions) => {
+                const git = (
+                  args: string[],
+                  env: NodeJS.ProcessEnv = process.env,
+                ) =>
+                  new Promise<void>((resolve, reject) =>
+                    execFile(
+                      "git",
+                      ["-C", project.repositoryRoot, ...args],
+                      { env, signal, windowsHide: true, timeout: 120000 },
+                      (error) => (error ? reject(error) : resolve()),
+                    ),
+                  );
+                const missing: string[] = [];
+                for (const revision of revisions)
+                  await git(["cat-file", "-e", `${revision}^{commit}`]).catch(
+                    () => missing.push(revision),
+                  );
+                if (!missing.length) return;
+                // Same account-bound, credential-isolated fetch as conflict repair.
+                await git(
+                  [
+                    "-c",
+                    "credential.helper=",
+                    "-c",
+                    "credential.helper=!gh auth git-credential",
+                    "fetch",
+                    "--no-tags",
+                    `https://github.com/${source.hub.repository}.git`,
+                    ...missing,
+                  ],
+                  await createGithubAccountEnvironment(authentication)(signal),
+                );
+              },
+            });
           const step = await runNativePrReadinessStep({
             store,
             namespace: config.id,

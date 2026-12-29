@@ -5,6 +5,7 @@ import type { GithubAccountAuthentication } from "./OrchestrationGithubAccount.j
 import type { GithubWorkflowTransport } from "./OrchestrationGithubWorkflow.js";
 import type { OrchestrationIntakeStore } from "./OrchestrationProposal.js";
 import {
+  failBeforeFixReadinessEvidence,
   observeGitHubPrReadiness,
   prReadinessAgentEvidenceSchema,
   prReadinessRecordSchema,
@@ -13,6 +14,15 @@ import {
   type PrReadinessEvidenceBinding,
   type PrReadinessRecord,
 } from "./OrchestrationPrReadiness.js";
+import {
+  runFailBeforeFixProof,
+  unknownFailBeforeFixProof,
+  type FailBeforeFixProof,
+} from "./OrchestrationFailBeforeFix.js";
+import type {
+  failBeforeFixPolicySchema,
+  workspaceLocalValidationSchema,
+} from "./OrchestrationWorkspaceContract.js";
 
 /**
  * Native post-PR readiness wiring (#35 slice 2). Observes exact-head readiness,
@@ -65,6 +75,109 @@ export function writePrReadinessEvidence(
     })
   )
     throw new Error("Readiness evidence write conflict");
+}
+
+/**
+ * #90 producer for opted-in (host-declared bug-fix) PRs: runs the host proof
+ * once per exact head and retains it as display-only readiness evidence. A
+ * filled slot is never rerun, so a retained `unknown` stays retained. A head
+ * that moves during the run discards the proof; an abort writes nothing.
+ */
+export async function produceFailBeforeFixReadinessEvidence(options: {
+  store: OrchestrationIntakeStore;
+  namespace: string;
+  proposalId: string;
+  policy: z.infer<typeof failBeforeFixPolicySchema>;
+  /** The project's registered `runtime.localValidation` entries. */
+  checks: readonly z.infer<typeof workspaceLocalValidationSchema>[];
+  repositoryRoot: string;
+  targetRevision: string | undefined;
+  headRevision: string;
+  /** Throws when the PR head is no longer `headRevision`. */
+  assertHead(): Promise<unknown>;
+  /**
+   * Makes both exact revisions available locally. A failure records nothing,
+   * so a transient local gap is retried on the next pass, not kept as unknown.
+   */
+  ensureRevisions?(revisions: readonly string[]): Promise<unknown>;
+  signal: AbortSignal;
+  run?: typeof runFailBeforeFixProof;
+}): Promise<"skipped" | "retained" | "recorded" | "discarded"> {
+  const { store, namespace, proposalId, headRevision, signal } = options;
+  if (!sha.safeParse(headRevision).success) return "skipped";
+  const key = prReadinessEvidenceKey(
+    namespace,
+    proposalId,
+    headRevision,
+    "fail-before-fix",
+  );
+  if (store.read(key).value !== null) return "retained";
+  const find = (labels: readonly string[]) =>
+    labels.map((label) =>
+      options.checks.find((check) => check.label === label),
+    );
+  const target = find(options.policy.targetChecks);
+  const protectedChecks = find(options.policy.protectedChecks ?? []);
+  let proof: FailBeforeFixProof;
+  if ([...target, ...protectedChecks].some((check) => !check))
+    proof = unknownFailBeforeFixProof({
+      headRevision,
+      reason: "proof check is not registered for the project",
+    });
+  else if (
+    !options.targetRevision ||
+    !sha.safeParse(options.targetRevision).success
+  )
+    proof = unknownFailBeforeFixProof({
+      headRevision,
+      reason: "pull request base revision is unavailable",
+    });
+  else {
+    const targetRevision = options.targetRevision;
+    try {
+      await options.ensureRevisions?.([targetRevision, headRevision]);
+    } catch {
+      signal.throwIfAborted();
+      return "skipped";
+    }
+    try {
+      proof = await (options.run ?? runFailBeforeFixProof)({
+        repositoryRoot: options.repositoryRoot,
+        targetRevision,
+        headRevision,
+        proofTestFiles: { suffixes: options.policy.testFileSuffixes },
+        targetChecks: target.map((check) => check!),
+        protectedChecks: protectedChecks.map((check) => check!),
+        signal,
+      });
+    } catch {
+      signal.throwIfAborted();
+      proof = unknownFailBeforeFixProof({
+        headRevision,
+        reason: "proof run failed; outcome unknown",
+      });
+    }
+  }
+  signal.throwIfAborted();
+  try {
+    await options.assertHead();
+  } catch {
+    signal.throwIfAborted();
+    return "discarded";
+  }
+  try {
+    writePrReadinessEvidence(
+      store,
+      namespace,
+      proposalId,
+      failBeforeFixReadinessEvidence(proof),
+    );
+  } catch (error) {
+    // A concurrent producer already retained this head's proof; keep it.
+    if (store.read(key).value !== null) return "retained";
+    throw error;
+  }
+  return "recorded";
 }
 
 /** Reads only the current head's slots. Model telemetry is optional. */
