@@ -816,6 +816,18 @@ references the issue; every probe PR is closed unmerged and every probe branch
 deleted, even on failure. Use it only against a repository where throwaway PRs
 are acceptable.
 
+`src/OrchestrationNativeLifecycle.live.test.ts` uses the same variables to run
+the serial lifecycle live. It observes the issue through real GET-only reads,
+plans, implements and reviews through **injected** model calls (no Copilot
+runs), runs host validation, and lets the stock publisher push a probe branch
+and open a real **draft** PR under the opt-in bounded-local publication
+authority. It then reads PR readiness live, which stays not ready because no
+human has approved the exact head. Without the opt-in, the same setup publishes
+nothing. A guard aborts any other provider write before it is sent; only its
+cleanup closes probe PRs unmerged and deletes probe branches. On a base branch
+without protection, live readiness reports human approval and required checks
+as `unknown` rather than `pending`, because the review policy cannot be read.
+
 PR registration precedes remote checks, so there is no
 finished-before-PR circular gate. Pending/missing/failed checks, final review or
 final policy still prevent completion. Publication does not authorize merge,
