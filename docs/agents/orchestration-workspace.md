@@ -728,6 +728,21 @@ All existing budget, account, grant, source/configuration, branch/target,
 reservation, ownership and per-effect fences still apply. It cannot override
 a supplied lifecycle host's independent policy decision.
 
+A source that also has an
+[automatic bounded-local policy](orchestration-intake.md#automatic-bounded-local-policy)
+rule can additionally opt in with `publicationAuthority: "bounded-local-policy"`
+on the same `runtime.changeRequests` entry. Configuration rejects it unless the
+entry uses `publicationReadiness: "trusted-local-reviewed"`, `draft: true` and
+trusted-local execution, and a `proposalPolicy` rule exists for the same
+source. With it, the current revision-bound `policyDecision` stands in for the
+human proposal approval for **draft** publication only; omission keeps the
+human-approval requirement. A stale policy/template or configuration revision
+still blocks. The readiness record states `authority: "bounded-local-policy"`
+with `approvalDigest` bound to that decision; it is never described as a human
+approval. Exact-head human PR approval remains the only gate before a PR becomes
+ready or is merged, and the explicit `publish-reviewed` command still requires
+a human-approved proposal.
+
 Publication readiness is a separate durable record: `trust: "trusted-local"`,
 `backendAttested: false`, exact request/revision, approval/validation/review
 digests, and the unchanged `needs-human` independent phase policy. It is **not**

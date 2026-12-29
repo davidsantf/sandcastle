@@ -554,6 +554,9 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     publicationOnly = false,
     failure?: "validation" | "review",
     reviewBeforePublication = false,
+    // Plan through the real bounded-local policy instead of a human approval;
+    // "on" also opts the change-request rule into policy publication authority.
+    boundedLocal?: "off" | "on",
   ) {
     const f = await fixture(provider, "execute", true, controls);
     const implementation = vi.mocked(run).getMockImplementation()!;
@@ -582,7 +585,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           "fixture review repair",
         );
       } else {
-        expect(["review", "plan"]).toContain(request.stage);
+        expect(["review", "plan", "specify"]).toContain(request.stage);
         if (failure === "review")
           throw new Error("Fixture reviewer transport interrupted");
         if (request.stage === "review") reviewed++;
@@ -671,6 +674,14 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             ? { reviewLoop: { maxIterations: 10 } }
             : {}),
           localValidation: [check],
+          ...(boundedLocal
+            ? {
+                proposalPolicy: {
+                  kind: "bounded-local" as const,
+                  rules: [{ sourceId: "assigned", taskTemplateId: "template" }],
+                },
+              }
+            : {}),
           ...(missing === "target"
             ? {}
             : {
@@ -685,33 +696,40 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                             "trusted-local-reviewed" as const,
                         }
                       : {}),
+                    ...(boundedLocal === "on"
+                      ? {
+                          publicationAuthority: "bounded-local-policy" as const,
+                        }
+                      : {}),
                   },
                 ],
               }),
         },
       }),
     );
-    const observed = f.queue.ingest(f.item, configuration.revision);
-    const planned = await f.queue.plan(
-      observed.id,
-      async () => ({
-        ...artifacts,
-        acceptance: [
-          {
-            criterion: "Trusted host check regression must pass",
-            verification: `Run configured host check: ${configuration.taskTemplates[0]!.acceptance[0]!.command}`,
-          },
-        ],
-      }),
-      signal(),
-    );
-    f.queue.review({
-      proposalId: planned.id,
-      proposalDigest: planned.digest!,
-      sourceRevision: planned.sourceRevision,
-      configurationRevision: configuration.revision,
-      decision: "approve",
-    });
+    if (!boundedLocal) {
+      const observed = f.queue.ingest(f.item, configuration.revision);
+      const planned = await f.queue.plan(
+        observed.id,
+        async () => ({
+          ...artifacts,
+          acceptance: [
+            {
+              criterion: "Trusted host check regression must pass",
+              verification: `Run configured host check: ${configuration.taskTemplates[0]!.acceptance[0]!.command}`,
+            },
+          ],
+        }),
+        signal(),
+      );
+      f.queue.review({
+        proposalId: planned.id,
+        proposalDigest: planned.digest!,
+        sourceRevision: planned.sourceRevision,
+        configurationRevision: configuration.revision,
+        decision: "approve",
+      });
+    }
     const calls: string[] = [];
     const publisher = {
       authorize: vi.fn(async () => {
@@ -4310,6 +4328,104 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       selected.mockRestore();
     }
   });
+  // Controlled GET-only GitHub readiness for fixture PR 91; never a live hub.
+  function githubReadinessHarness(
+    f: Awaited<ReturnType<typeof publicationFixture>>,
+    proposalId: string,
+    branch: string,
+  ) {
+    const config = updateWorkspaceConfiguration(
+      f.store,
+      f.configuration.revision,
+      (current) => ({
+        ...current,
+        runtime: {
+          ...current.runtime,
+          changeRequests: current.runtime.changeRequests!.map((rule) => ({
+            ...rule,
+            followup: {
+              pullRequests: [91],
+              reviewComments: "fix" as const,
+              readiness: { comment: false },
+            },
+          })),
+        },
+      }),
+    );
+    const head = git(f.repositoryRoot, "rev-parse", branch);
+    const target = git(f.repositoryRoot, "rev-parse", "main");
+    const author = { login: "fixture-author", id: 9, type: "User" };
+    const human = { login: "maintainer", id: 2, type: "User" };
+    const agent = { login: "copilot[bot]", id: 4, type: "Bot" };
+    let reviews: unknown[] = [];
+    const requests: { endpoint: string; method: string }[] = [];
+    const github: NonNullable<
+      NonNullable<Parameters<typeof runWorkspacePrWorker>[2]>["github"]
+    > = async (endpoint, method) => {
+      requests.push({ endpoint, method });
+      expect(method).toBe("GET");
+      if (endpoint === "repos/fixture/api/pulls/91")
+        return {
+          state: "open",
+          merged: false,
+          draft: true,
+          mergeable: true,
+          head: {
+            ref: branch,
+            sha: head,
+            repo: { full_name: "fixture/api" },
+          },
+          base: { ref: "main", sha: target },
+          user: author,
+        };
+      if (endpoint.includes("/protection"))
+        return { required_status_checks: { contexts: [], checks: [] } };
+      if (endpoint.includes("/rules/")) return [];
+      if (endpoint.includes("/check-runs"))
+        return { total_count: 0, check_runs: [] };
+      if (endpoint.includes("/status?")) return { statuses: [] };
+      if (endpoint.endsWith("/issues/91")) return { labels: [] };
+      if (endpoint.includes("/reviews?")) return reviews;
+      if (endpoint.includes("/issues/91/comments?")) return [];
+      if (endpoint.includes("/collaborators/maintainer/permission"))
+        return { role_name: "maintain", user: human };
+      throw new Error(`Unexpected fixture GitHub ${method} ${endpoint}`);
+    };
+    const workerPass = async () => {
+      let value: unknown;
+      await runLocalOrchestrationPass({
+        configuration: config,
+        store: f.store,
+        tick: async (context) => {
+          value = await runWorkspacePrWorker(
+            { ...context, journalPath: f.filename },
+            proposalId,
+            {
+              github,
+              observe: async () => ({
+                schemaVersion: 1,
+                outcome: "waiting",
+                feedback: {},
+                nativeText: "Injected observation; no live PR effects.",
+              }),
+            },
+          );
+        },
+      });
+      return value;
+    };
+    return {
+      head,
+      target,
+      human,
+      agent,
+      requests,
+      workerPass,
+      setReviews(value: unknown[]) {
+        reviews = value;
+      },
+    };
+  }
   // #32 serial happy path on controlled adapters only; not live evidence.
   it("delivers one admitted issue serially to a draft PR that is ready only after an exact-head human approval", async () => {
     const f = await publicationFixture(
@@ -4386,86 +4502,8 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       expect(f.publisher.create).toHaveBeenCalledOnce();
       expect(vi.mocked(run).mock.calls).toHaveLength(paidCalls);
 
-      const config = updateWorkspaceConfiguration(
-        f.store,
-        f.configuration.revision,
-        (current) => ({
-          ...current,
-          runtime: {
-            ...current.runtime,
-            changeRequests: current.runtime.changeRequests!.map((rule) => ({
-              ...rule,
-              followup: {
-                pullRequests: [91],
-                reviewComments: "fix" as const,
-                readiness: { comment: false },
-              },
-            })),
-          },
-        }),
-      );
-      const head = git(f.repositoryRoot, "rev-parse", branch);
-      const target = git(f.repositoryRoot, "rev-parse", "main");
-      const author = { login: "fixture-author", id: 9, type: "User" };
-      const human = { login: "maintainer", id: 2, type: "User" };
-      const agent = { login: "copilot[bot]", id: 4, type: "Bot" };
-      let reviews: unknown[] = [];
-      const requests: { endpoint: string; method: string }[] = [];
-      const github: NonNullable<
-        NonNullable<Parameters<typeof runWorkspacePrWorker>[2]>["github"]
-      > = async (endpoint, method) => {
-        requests.push({ endpoint, method });
-        expect(method).toBe("GET");
-        if (endpoint === "repos/fixture/api/pulls/91")
-          return {
-            state: "open",
-            merged: false,
-            draft: true,
-            mergeable: true,
-            head: {
-              ref: branch,
-              sha: head,
-              repo: { full_name: "fixture/api" },
-            },
-            base: { ref: "main", sha: target },
-            user: author,
-          };
-        if (endpoint.includes("/protection"))
-          return { required_status_checks: { contexts: [], checks: [] } };
-        if (endpoint.includes("/rules/")) return [];
-        if (endpoint.includes("/check-runs"))
-          return { total_count: 0, check_runs: [] };
-        if (endpoint.includes("/status?")) return { statuses: [] };
-        if (endpoint.endsWith("/issues/91")) return { labels: [] };
-        if (endpoint.includes("/reviews?")) return reviews;
-        if (endpoint.includes("/issues/91/comments?")) return [];
-        if (endpoint.includes("/collaborators/maintainer/permission"))
-          return { role_name: "maintain", user: human };
-        throw new Error(`Unexpected fixture GitHub ${method} ${endpoint}`);
-      };
-      const workerPass = async () => {
-        let value: unknown;
-        await runLocalOrchestrationPass({
-          configuration: config,
-          store: f.store,
-          tick: async (context) => {
-            value = await runWorkspacePrWorker(
-              { ...context, journalPath: f.filename },
-              lifecycle.proposalId,
-              {
-                github,
-                observe: async () => ({
-                  schemaVersion: 1,
-                  outcome: "waiting",
-                  feedback: {},
-                  nativeText: "Injected observation; no live PR effects.",
-                }),
-              },
-            );
-          },
-        });
-        return value;
-      };
+      const readiness = githubReadinessHarness(f, lifecycle.proposalId, branch);
+      const { head, target, human, agent, requests, workerPass } = readiness;
 
       expect(await workerPass()).toMatchObject({
         state: "waiting",
@@ -4482,13 +4520,15 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         { id: 10, state: "APPROVED", commit_id: head, user: agent },
         { id: 11, state: "APPROVED", commit_id: target, user: human },
       ]) {
-        reviews = [approval];
+        readiness.setReviews([approval]);
         expect(await workerPass()).toMatchObject({
           state: "waiting",
           readiness: { state: "pending", mergeAuthorized: false },
         });
       }
-      reviews = [{ id: 12, state: "APPROVED", commit_id: head, user: human }];
+      readiness.setReviews([
+        { id: 12, state: "APPROVED", commit_id: head, user: human },
+      ]);
       expect(await workerPass()).toMatchObject({
         state: "ready",
         readinessComment: "disabled",
@@ -4518,6 +4558,170 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       selected.mockRestore();
     }
   }, 120_000);
+  // #32 slice A: opt-in policy publication authority; controlled adapters only.
+  it.each(["off", "on", "stale"] as const)(
+    "publishes bounded-local work as a draft PR only with opt-in policy authority: %s",
+    async (mode) => {
+      const f = await publicationFixture(
+        "github",
+        undefined,
+        false,
+        true,
+        undefined,
+        true,
+        mode === "off" ? "off" : "on",
+      );
+      const selected = vi
+        .spyOn(nativePublisher, "createNativeChangeRequestPublisher")
+        .mockReturnValue(f.publisher);
+      try {
+        await f.pass(f.configuration);
+        const implemented = await f.pass(f.configuration);
+        const lifecycle = implemented.result!.lifecycles[0]!;
+        const proposal = f.queue
+          .list()
+          .find(
+            ({ proposal }) => proposal.id === lifecycle.proposalId,
+          )!.proposal;
+        expect(proposal.approval).toBeUndefined();
+        expect(proposal.policyDecision).toMatchObject({
+          kind: "bounded-local",
+          configurationRevision: f.configuration.revision,
+        });
+        expect(lifecycle.tasks[0]).toMatchObject({
+          implementationRecorded: true,
+          localValidation: { state: "passed" },
+        });
+        let active = f.configuration;
+        if (mode === "stale")
+          active = updateWorkspaceConfiguration(
+            f.store,
+            f.configuration.revision,
+            (current) => ({
+              ...current,
+              runtime: {
+                ...current.runtime,
+                proposalPolicy: {
+                  ...current.runtime.proposalPolicy!,
+                  rules: current.runtime.proposalPolicy!.rules.map((rule) => ({
+                    ...rule,
+                    needsInputTerms: ["unrelated fixture term"],
+                  })),
+                },
+              },
+            }),
+          );
+        const settled = await f.pass(active);
+        if (mode !== "on") {
+          expect(f.publisher.create).not.toHaveBeenCalled();
+          expect(
+            settled.result!.lifecycles[0]!.tasks[0]!.pullRequest,
+          ).toBeUndefined();
+          return;
+        }
+        expect(selected).toHaveBeenCalledWith({
+          configuration: expect.objectContaining({
+            revision: f.configuration.revision,
+          }),
+          target: expect.objectContaining({
+            targetBranch: "main",
+            draft: true,
+          }),
+        });
+        expect(f.publisher.create).toHaveBeenCalledOnce();
+        const published = settled.result!.lifecycles[0]!.tasks[0]!;
+        expect(published).toMatchObject({ pullRequest: 91 });
+        const journal = new MultiProjectJournal(f.filename);
+        try {
+          const state = journal.states(lifecycle.runId)[0]!;
+          expect(
+            journal.readHostRecord(
+              publicationReadinessKey(lifecycle.runId, state.key),
+            ).value,
+          ).toMatchObject({
+            readiness: {
+              authority: "bounded-local-policy",
+              approvalDigest: digest(proposal.policyDecision),
+              backendAttested: false,
+            },
+          });
+        } finally {
+          journal.close();
+        }
+        // Policy publication authority never satisfies the human merge gate.
+        const readiness = githubReadinessHarness(
+          f,
+          lifecycle.proposalId,
+          f.requests[0]!.task.branch,
+        );
+        expect(await readiness.workerPass()).toMatchObject({
+          state: "waiting",
+          readiness: {
+            state: "pending",
+            headRevision: readiness.head,
+            humanApproval: { state: "pending", approvals: [] },
+            approvalSubstitute: false,
+            mergeAuthorized: false,
+          },
+        });
+        readiness.setReviews([
+          {
+            id: 12,
+            state: "APPROVED",
+            commit_id: readiness.head,
+            user: readiness.human,
+          },
+        ]);
+        expect(await readiness.workerPass()).toMatchObject({
+          state: "ready",
+          readiness: { state: "ready", mergeAuthorized: false },
+        });
+        for (const request of readiness.requests)
+          expect(request.method).toBe("GET");
+      } finally {
+        selected.mockRestore();
+      }
+    },
+    120_000,
+  );
+  it("accepts policy publication authority only for draft trusted-local-reviewed bounded-local sources", async () => {
+    const f = await fixture("github", "execute", true, controls);
+    const rule = {
+      sourceId: "assigned",
+      targetBranch: "main",
+      draft: true,
+      publicationReadiness: "trusted-local-reviewed" as const,
+      publicationAuthority: "bounded-local-policy" as const,
+    };
+    const proposalPolicy = {
+      kind: "bounded-local" as const,
+      rules: [{ sourceId: "assigned", taskTemplateId: "template" }],
+    };
+    const parse = (
+      changeRequests: unknown[],
+      policy: typeof proposalPolicy | null = proposalPolicy,
+    ) =>
+      parseWorkspaceConfiguration({
+        ...f.configuration,
+        runtime: {
+          ...f.configuration.runtime,
+          changeRequests,
+          ...(policy ? { proposalPolicy: policy } : {}),
+        },
+      });
+    expect(parse([rule]).runtime.changeRequests![0]!.publicationAuthority).toBe(
+      "bounded-local-policy",
+    );
+    for (const [changeRequests, policy] of [
+      [[rule], null],
+      [[{ ...rule, draft: false }], proposalPolicy],
+      [[{ ...rule, publicationReadiness: undefined }], proposalPolicy],
+    ] as const)
+      expect(() => parse([...changeRequests], policy)).toThrow(
+        "bounded-local-policy publication authority",
+      );
+    expect(vi.mocked(run)).not.toHaveBeenCalled();
+  });
   it.each([
     ["grant", "publish-pr"],
     ["account", "account"],

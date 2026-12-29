@@ -570,6 +570,22 @@ export function createWorkspaceNativeDispatcher(options: {
           rule.sourceId === proposal.source.sourceId &&
           rule.publicationReadiness === "trusted-local-reviewed",
       ) === true;
+    // Human approval, or (only on explicit opt-in) the current bounded-local
+    // policy decision; assertCurrent still checks policy/template currency.
+    const publicationDecision = () =>
+      proposal.approval
+        ? { authority: "human-approval" as const, decision: proposal.approval }
+        : proposal.policyDecision &&
+            configuration.runtime.changeRequests?.some(
+              (rule) =>
+                rule.sourceId === proposal.source.sourceId &&
+                rule.publicationAuthority === "bounded-local-policy",
+            )
+          ? {
+              authority: "bounded-local-policy" as const,
+              decision: proposal.policyDecision,
+            }
+          : undefined;
     const publicationEvidence = async (
       request: OrchestrationWorkerRequest,
       revision: string | undefined,
@@ -737,7 +753,7 @@ export function createWorkspaceNativeDispatcher(options: {
             true,
           );
           await publicationEvidence(request, request.revision, signal);
-          return !gate.missing.length && !!proposal.approval;
+          return !gate.missing.length && !!publicationDecision();
         }
         if (request.stage !== "implement") {
           const gate = nativePublicationGate(
@@ -1136,10 +1152,11 @@ export function createWorkspaceNativeDispatcher(options: {
       async publicationReadiness(request, revision, abort) {
         if (!publicationOnly || options.lifecycleHost) return null;
         const gate = nativePublicationGate(configuration, proposal, task, true);
+        const authorized = publicationDecision();
         if (
           gate.missing.length ||
           configuration.runtime.executionTrust !== "trusted-local" ||
-          !proposal.approval
+          !authorized
         )
           return null;
         if (
@@ -1161,17 +1178,20 @@ export function createWorkspaceNativeDispatcher(options: {
           throw new Error(
             "Publication review does not bind to the original implementation request",
           );
+        const policy = authorized.authority === "bounded-local-policy";
         return {
           policy: "trusted-local-reviewed",
           trust: "trusted-local",
           backendAttested: false,
           revision,
           requestDigest: digest(request),
-          approvalDigest: digest(proposal.approval),
+          ...(policy ? { authority: authorized.authority } : {}),
+          approvalDigest: digest(authorized.decision),
           validationDigest: digest(validation),
           reviewDigest: digest(review),
-          evidence:
-            "Explicit revisioned publication-only policy; current human approval, host-run acceptance and separate clean CLI review. Trusted-local, not backend-attested; independent phase/final proof and remote checks remain required.",
+          evidence: policy
+            ? "Explicit revisioned publication-only policy with opt-in bounded-local policy authority (not a human approval); host-run acceptance and separate clean CLI review. Draft only; exact-head human PR approval remains the only merge gate. Trusted-local, not backend-attested; independent phase/final proof and remote checks remain required."
+            : "Explicit revisioned publication-only policy; current human approval, host-run acceptance and separate clean CLI review. Trusted-local, not backend-attested; independent phase/final proof and remote checks remain required.",
         };
       },
       async afterTask(registeredProject, registeredTask, state, abort) {

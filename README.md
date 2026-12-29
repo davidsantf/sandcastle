@@ -351,7 +351,10 @@ publication is never replayed automatically. An explicit per-source revisioned
 `publicationReadiness: "trusted-local-reviewed"` policy permits the stock host to
 register a PR after fresh human approval, actual validation and separate clean
 review, then hold for independent proof and remote checks. It is disabled by
-default and never represents backend attestation or `finished`.
+default and never represents backend attestation or `finished`. A further opt-in,
+`publicationAuthority: "bounded-local-policy"`, lets a current bounded-local
+policy decision stand in for that human approval for **draft** PRs only;
+exact-head human PR approval is still required before readiness or merge.
 The standalone CLI still lacks
 independent execution/critic proof and completion integrations; having a publisher
 does not bypass them or gain push permission from plan approval.
