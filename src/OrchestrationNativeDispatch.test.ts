@@ -2230,6 +2230,69 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           await expect(
             runWorkspacePrFollowup(f.filename, recovery, { github }),
           ).rejects.toThrow("remains alive");
+          {
+            const ownerKey = `service-owner/${digest(config.id)}`;
+            const original = f.store.read(ownerKey).value!;
+            const setOwner = (value: Record<string, unknown>) =>
+              f.store.compareAndSwap(
+                ownerKey,
+                f.store.read(ownerKey).version,
+                { ...original, ...value },
+                { kind: "fixture-r1k-owner", at: new Date().toISOString() },
+              );
+            const durable = () => [
+              f.store.read(begun.key),
+              f.store.read(limitsKey),
+              f.store.read(launchKey),
+            ];
+            const before = durable();
+            const refused = async (expected: object) => {
+              await expect(
+                runWorkspacePrFollowup(f.filename, recovery, { github }),
+              ).rejects.toMatchObject(expected);
+              expect(durable()).toEqual(before);
+              expect(vi.mocked(run).mock.calls).toHaveLength(calls);
+            };
+            const probedPid = 987654320;
+            const kill = process.kill.bind(process);
+            const probe = (code: string) =>
+              vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+                if (pid === probedPid)
+                  throw Object.assign(new Error(`Fixture owner ${code}`), {
+                    code,
+                  });
+                return kill(pid, signal);
+              });
+            for (const code of ["EPERM", "EACCES"]) {
+              const spy = probe(code);
+              setOwner({ pid: probedPid });
+              await refused({ code });
+              spy.mockRestore();
+            }
+            let nativeDenied = false;
+            if (process.platform === "win32")
+              try {
+                process.kill(4, 0);
+              } catch (error) {
+                nativeDenied =
+                  error instanceof Error &&
+                  "code" in error &&
+                  error.code === "EPERM";
+              }
+            if (nativeDenied) {
+              setOwner({ pid: 4 });
+              await refused({ code: "EPERM" });
+            }
+            const gone = probe("ESRCH");
+            setOwner({ pid: probedPid, hostname: "r1k-foreign-host" });
+            await refused({ name: "ZodError" });
+            setOwner({ pid: probedPid, state: "running" });
+            await refused({
+              message: "Stop and release native service before PR follow-up",
+            });
+            gone.mockRestore();
+            setOwner({});
+          }
           const ownerKey = `service-owner/${digest(config.id)}`;
           const owner = f.store.read(ownerKey);
           f.store.compareAndSwap(
