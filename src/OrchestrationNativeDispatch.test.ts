@@ -2182,7 +2182,14 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             at: new Date().toISOString(),
           });
           const sessionId = randomUUID();
-          const home = path.join(f.repositoryRoot, "quarantine-home");
+          const home = path.join(
+            f.repositoryRoot,
+            "quarantine-home",
+            ...Array.from(
+              { length: 5 },
+              (_, index) => `long-home-${index}-${"h".repeat(40)}`,
+            ),
+          );
           const directory = path.join(
             home,
             ".copilot",
@@ -2218,6 +2225,9 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
               .map((v) => JSON.stringify(v))
               .join("\n") + "\n";
           fs.writeFileSync(path.join(directory, "events.jsonl"), content);
+          expect(path.join(directory, "events.jsonl").length).toBeGreaterThan(
+            260,
+          );
           const recovery = {
             action: "quarantine-plan",
             proposalId: command.proposalId,
