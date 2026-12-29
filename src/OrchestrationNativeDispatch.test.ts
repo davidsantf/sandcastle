@@ -2197,7 +2197,11 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             sessionId,
           );
           fs.mkdirSync(directory, { recursive: true });
-          vi.spyOn(os, "homedir").mockReturnValue(home);
+          vi.spyOn(os, "homedir").mockReturnValue(
+            mode === "quarantine-resolved" && process.platform === "win32"
+              ? `\\\\?\\${home}`
+              : home,
+          );
           const cwd = path.join(
             f.repositoryRoot,
             ".sandcastle",
@@ -2329,6 +2333,51 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
               { github },
             ),
           ).rejects.toThrow("evidence changed");
+          {
+            const prefixedId = randomUUID();
+            const prefixedDirectory = path.join(
+              home,
+              ".copilot",
+              "session-state",
+              prefixedId,
+            );
+            fs.mkdirSync(prefixedDirectory, { recursive: true });
+            const prefixed = content.replaceAll(sessionId, prefixedId).replace(
+              JSON.stringify({ cwd, gitRoot: cwd }).slice(1, -1),
+              JSON.stringify({
+                cwd: `\\\\?\\${path.resolve(cwd)}`,
+                gitRoot: cwd,
+              }).slice(1, -1),
+            );
+            expect(prefixed).toContain(JSON.stringify(`\\\\?\\`).slice(1, -1));
+            fs.writeFileSync(
+              path.join(prefixedDirectory, "events.jsonl"),
+              prefixed,
+            );
+            const durable = () => [
+              f.store.read(begun.key),
+              f.store.read(limitsKey),
+              f.store.read(launchKey),
+            ];
+            const before = durable();
+            await expect(
+              runWorkspacePrFollowup(
+                f.filename,
+                {
+                  ...recovery,
+                  sessionId: prefixedId,
+                  sessionDigest: createHash("sha256")
+                    .update(prefixed)
+                    .digest("hex"),
+                },
+                { github },
+              ),
+            ).rejects.toThrow(
+              "Exact incomplete read-only native session/request binding required",
+            );
+            expect(durable()).toEqual(before);
+            expect(vi.mocked(run).mock.calls).toHaveLength(calls);
+          }
           const fault = new DatabaseSync(f.filename);
           try {
             fault.exec(`CREATE TRIGGER fixture_crash BEFORE UPDATE ON workspace_records
