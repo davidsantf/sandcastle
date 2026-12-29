@@ -54,6 +54,8 @@ const folders: string[] = [];
 const blocked: string[] = [];
 const probeBranches: string[] = [];
 const publisherCreates: string[] = [];
+const probePushes: string[] = [];
+let afterProbePush: ((branch: string) => void) | undefined;
 
 // Copilot CLI probes are answered locally; the model runner is never reached.
 vi.mock("./run.js", () => ({
@@ -149,14 +151,19 @@ const guardedPublisherTransport: Pick<
   nativePublisher.NativePublisherTransport,
   "git" | "http"
 > = {
-  git: (command) => {
+  git: async (command) => {
     const [verb] = command.args.filter(
       (arg, index, all) => !arg.startsWith("-") && all[index - 1] !== "-c",
     );
     if (verb === "push") {
       const destination = command.args.at(-1) ?? "";
-      if (!isProbe(destination.split(":refs/heads/")[1]))
-        reject(`push ${destination}`);
+      const branch = destination.split(":refs/heads/")[1];
+      if (!isProbe(branch)) reject(`push ${destination}`);
+      probePushes.push(branch!);
+      const output =
+        await nativePublisher.defaultNativePublisherTransport.git(command);
+      afterProbePush?.(branch!);
+      return output;
     } else if (
       !["check-ref-format", "ls-remote", "config", "rev-parse"].includes(
         verb ?? "",
@@ -280,7 +287,7 @@ afterAll(async () => {
   expect(failures).toEqual([]);
 }, 180_000);
 
-async function liveWorkspace(scenario: "on" | "off") {
+async function liveWorkspace(scenario: "on" | "off" | "restart" | "cancel") {
   const directory = fs.realpathSync.native(
     fs.mkdtempSync(path.join(os.tmpdir(), "native-lifecycle-live-")),
   );
@@ -300,7 +307,7 @@ async function liveWorkspace(scenario: "on" | "off") {
     { env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, stdio: "ignore" },
   );
   const filename = path.join(directory, "workspace.sqlite");
-  const store = new OrchestrationWorkspaceStore(filename);
+  let store = new OrchestrationWorkspaceStore(filename);
   initializeWorkspace(store);
   const phaseDefinitions = (
     ["specify", "plan", "decompose", "implement", "review", "fix"] as const
@@ -403,7 +410,7 @@ async function liveWorkspace(scenario: "on" | "off") {
           targetBranch: "main",
           draft: true,
           publicationReadiness: "trusted-local-reviewed",
-          ...(scenario === "on"
+          ...(scenario !== "off"
             ? { publicationAuthority: "bounded-local-policy" as const }
             : {}),
         },
@@ -492,13 +499,14 @@ async function liveWorkspace(scenario: "on" | "off") {
         }
       : response;
   };
-  const pass = async () => {
+  const pass = async (signal?: AbortSignal) => {
     let result:
       | Awaited<ReturnType<ReturnType<typeof createWorkspaceNativeTick>>>
       | undefined;
     const status = await runLocalOrchestrationPass({
       configuration,
       store,
+      signal,
       tick: async (context) => {
         result = await createWorkspaceNativeTick({
           transport: () => transport,
@@ -514,7 +522,14 @@ async function liveWorkspace(scenario: "on" | "off") {
   return {
     repositoryRoot,
     filename,
-    store,
+    get store() {
+      return store;
+    },
+    /** Closes and reopens the durable workspace file, as a restarted process would. */
+    reopen() {
+      store.close();
+      store = new OrchestrationWorkspaceStore(filename);
+    },
     configuration,
     requests,
     invoke,
@@ -755,4 +770,171 @@ describe.skipIf(!enabled)("live serial lifecycle (issue 32)", () => {
       w.store.close();
     }
   }, 900_000);
+
+  describe("recovery deltas (issue 39)", () => {
+    type Published = NonNullable<
+      Awaited<
+        ReturnType<Awaited<ReturnType<typeof liveWorkspace>>["pass"]>
+      >["result"]
+    >["lifecycles"][number];
+    const publishedIn = (
+      result: Awaited<
+        ReturnType<Awaited<ReturnType<typeof liveWorkspace>>["pass"]>
+      >["result"],
+    ): Published | undefined =>
+      result?.lifecycles.find((lifecycle) =>
+        lifecycle.tasks.some((task) => task.pullRequest),
+      );
+    const branchPulls = async (branch: string) =>
+      (await probePulls()).filter((pr) => pr.head.ref === branch);
+    const branchRefs = async (branch: string) =>
+      (await probeRefs()).filter((ref) => ref.branch === branch);
+    const expectSingleDraft = async (
+      branch: string,
+      head: string,
+      pullRequest: number,
+    ) => {
+      const pulls = await branchPulls(branch);
+      expect(pulls.map((pr) => pr.number)).toEqual([pullRequest]);
+      const live = await api(`/pulls/${pullRequest}`);
+      expect(live.status).toBe(200);
+      const pr = live.body as Pull;
+      expect(pr).toMatchObject({
+        state: "open",
+        draft: true,
+        merged_at: null,
+        user: { login: account },
+        head: { ref: branch, sha: head },
+        base: { ref: "main" },
+      });
+      expect(pr.body).toContain(
+        `Refs https://github.com/${repository}/issues/${issue}`,
+      );
+      expect(pr.body).not.toMatch(
+        /\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\s+(#|https:\/\/github\.com\/\S+\/issues\/)\d+/i,
+      );
+      expect(await branchRefs(branch)).toEqual([{ branch, sha: head }]);
+    };
+
+    it("restart: a reopened workspace re-delivers the same admission without a second effect", async () => {
+      const w = await liveWorkspace("restart");
+      try {
+        let published: Published | undefined;
+        for (let i = 0; i < 6 && !published; i++)
+          published = publishedIn((await w.pass()).result);
+        expect(published).toBeDefined();
+        const pullRequest = published!.tasks[0]!.pullRequest!;
+        const branch = w.requests.find((r) => r.stage === "implement")!.task
+          .branch;
+        const head = git(w.repositoryRoot, "rev-parse", branch);
+        const invoked = w.invoke.mock.calls.length;
+        const creates = publisherCreates.filter((b) => b === branch).length;
+        const pushes = probePushes.filter((b) => b === branch).length;
+        expect(creates).toBe(1);
+        expect(pushes).toBe(1);
+
+        // Two process restarts, each re-delivering the persisted admission.
+        const redelivered: (number | undefined)[] = [];
+        for (let restart = 0; restart < 2; restart++) {
+          w.reopen();
+          for (let i = 0; i < 2; i++) {
+            const again = publishedIn((await w.pass()).result);
+            redelivered.push(again?.tasks[0]?.pullRequest);
+          }
+        }
+        expect(
+          redelivered.filter((entry) => entry !== undefined),
+        ).not.toHaveLength(0);
+        expect(
+          redelivered.every(
+            (entry) => entry === undefined || entry === pullRequest,
+          ),
+        ).toBe(true);
+        expect(w.invoke.mock.calls).toHaveLength(invoked);
+        expect(
+          w.requests.filter((request) => request.stage === "implement"),
+        ).toHaveLength(1);
+        expect(publisherCreates.filter((b) => b === branch)).toHaveLength(
+          creates,
+        );
+        expect(probePushes.filter((b) => b === branch)).toHaveLength(pushes);
+        await expectSingleDraft(branch, head, pullRequest);
+        expect(blocked).toEqual([]);
+        console.log(
+          `LIVE-RESTART ${JSON.stringify({ pullRequest, head, branch, redelivered, invoked, creates, pushes })}`,
+        );
+      } finally {
+        w.store.close();
+      }
+    }, 900_000);
+
+    // Evidence of safe cancellation, not of automatic recovery: an interrupted
+    // publication is held as `unknown` for inspection and never replayed.
+    // Automatic recovery of a pushed branch without a PR is tracked in #157.
+    it("cancel: aborting after the branch push holds the task fail-closed across a restart", async () => {
+      const w = await liveWorkspace("cancel");
+      const controller = new AbortController();
+      let abortedAfter: string | undefined;
+      afterProbePush = (branch) => {
+        if (
+          !branch.startsWith(`${probePrefix}-cancel/`) ||
+          controller.signal.aborted
+        )
+          return;
+        abortedAfter = branch;
+        controller.abort(new Error("Injected cancellation after branch push"));
+      };
+      try {
+        const cancelled: string[] = [];
+        for (let i = 0; i < 6 && !controller.signal.aborted; i++) {
+          const { result, status } = await w.pass(controller.signal);
+          cancelled.push(
+            `${status.state}:${status.lastFailure?.classification ?? "-"}`,
+          );
+          expect(publishedIn(result)).toBeUndefined();
+        }
+        afterProbePush = undefined;
+        expect(abortedAfter).toBeDefined();
+        const branch = abortedAfter!;
+        const head = git(w.repositoryRoot, "rev-parse", branch);
+        // The cancelled pass pushed the branch but must not have opened a PR.
+        expect(await branchPulls(branch)).toEqual([]);
+        expect(await branchRefs(branch)).toEqual([{ branch, sha: head }]);
+        const invoked = w.invoke.mock.calls.length;
+        const creates = publisherCreates.filter((b) => b === branch).length;
+        expect(
+          w.requests.filter((request) => request.stage === "implement"),
+        ).toHaveLength(1);
+
+        // A restarted process holds the interrupted publication; it does not replay it.
+        w.reopen();
+        const held: string[] = [];
+        for (let i = 0; i < 3; i++) {
+          const { result } = await w.pass();
+          expect(publishedIn(result)).toBeUndefined();
+          const tasks = result?.lifecycles.flatMap((l) => l.tasks) ?? [];
+          expect(tasks.map((task) => task.status)).toEqual(["unknown"]);
+          held.push(`${tasks[0]!.status}:${tasks[0]!.stage}`);
+        }
+        expect(await branchPulls(branch)).toEqual([]);
+        expect(await branchRefs(branch)).toEqual([{ branch, sha: head }]);
+        expect(git(w.repositoryRoot, "rev-parse", branch)).toBe(head);
+        expect(probePushes.filter((b) => b === branch)).toHaveLength(1);
+        expect(publisherCreates.filter((b) => b === branch)).toHaveLength(
+          creates,
+        );
+        expect(w.invoke.mock.calls).toHaveLength(invoked);
+        expect(
+          w.requests.filter((request) => request.stage === "implement"),
+        ).toHaveLength(1);
+        expect(blocked).toEqual([]);
+        console.log(
+          `LIVE-CANCEL ${JSON.stringify({ head, branch, cancelled, held, creates, pushes: 1 })}`,
+        );
+      } finally {
+        afterProbePush = undefined;
+        w.store.close();
+      }
+    }, 900_000);
+  });
 });
