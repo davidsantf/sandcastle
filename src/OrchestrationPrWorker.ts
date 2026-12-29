@@ -2,7 +2,12 @@ import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import os from "node:os";
 import { z } from "zod";
-import { digest } from "./MultiProjectProtocol.js";
+import {
+  digest,
+  publicationReadinessKey,
+  publicationReadinessSchema,
+  taskKey,
+} from "./MultiProjectProtocol.js";
 import {
   readNativeDispatchBinding,
   type WorkspaceNativeTickContext,
@@ -23,8 +28,18 @@ import {
   settleNativePrFeedback,
 } from "./OrchestrationPrFeedbackEffects.js";
 import { checkNativePrFeedback } from "./OrchestrationPrFollowup.js";
+import {
+  hasCleanInitialReviewEvidence,
+  nativeReviewKey,
+  readNativeReviewModelDiversity,
+  readNativeReviewRecord,
+} from "./OrchestrationNativeReview.js";
 import { runNativeLocalValidation } from "./OrchestrationNativeValidation.js";
-import { runNativePrReadinessStep } from "./OrchestrationPrReadinessWorker.js";
+import { reviewerModelFamilyReadinessEvidence } from "./OrchestrationPrReadiness.js";
+import {
+  runNativePrReadinessStep,
+  writePrReadinessEvidence,
+} from "./OrchestrationPrReadinessWorker.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
 import type { run } from "./run.js";
 
@@ -67,6 +82,115 @@ const watchSchema = z.object({
 });
 export const prWorkerKey = (namespace: string, proposalId: string) =>
   `native-pr-worker/${digest([namespace, proposalId])}`;
+
+function initialReviewerModelEvidence(
+  context: WorkspaceNativeTickContext,
+  { proposal, task, catalog }: ReturnType<typeof readNativeDispatchBinding>,
+  registrationKey: string,
+  repository: string,
+  pullRequest: number,
+  head: string,
+) {
+  const { store, configuration } = context;
+  const journal = new MultiProjectJournal(context.journalPath!);
+  try {
+    const publication = z
+      .object({
+        state: z.literal("completed"),
+        intent: z.string().regex(/^[a-f0-9]{64}$/),
+        receipt: z.object({
+          revision: z.literal(head),
+          pullRequest: z.literal(pullRequest),
+          intent: z.string(),
+          url: z.literal(
+            `https://github.com/${repository}/pull/${pullRequest}`,
+          ),
+        }),
+      })
+      .safeParse(journal.readHostRecord(registrationKey).value);
+    if (
+      !publication.success ||
+      publication.data.intent !== publication.data.receipt.intent
+    )
+      return;
+    const proof = z
+      .object({ readiness: publicationReadinessSchema })
+      .safeParse(
+        journal.readHostRecord(
+          publicationReadinessKey(catalog.id, taskKey(task)),
+        ).value,
+      );
+    if (!proof.success || proof.data.readiness.revision !== head) return;
+    const { source } = proposal;
+    const review = readNativeReviewRecord(
+      store,
+      nativeReviewKey(
+        configuration.id,
+        `${source.sourceId}/${source.projectId}/${source.id}`,
+      ),
+    );
+    const entry = review?.history.at(-1);
+    if (
+      review?.state !== "clean" ||
+      review.revision !== head ||
+      review.binding.proposalId !== proposal.id ||
+      review.binding.proposalDigest !== proposal.digest ||
+      review.binding.sourceRevision !== proposal.sourceRevision ||
+      review.binding.configurationRevision !== proposal.configurationRevision ||
+      review.binding.originalRequestDigest !==
+        proof.data.readiness.requestDigest ||
+      digest(review) !== proof.data.readiness.reviewDigest ||
+      entry?.stage !== "review" ||
+      entry.state !== "completed" ||
+      entry.revision !== head ||
+      entry.resultingRevision !== head ||
+      entry.bindingDigest !== review.bindingDigest ||
+      !hasCleanInitialReviewEvidence(review)
+    )
+      return;
+    const binding = {
+      publicationIntent: publication.data.intent,
+      reviewDigest: proof.data.readiness.reviewDigest,
+      invocation: entry.invocation,
+    };
+    const unknown = () =>
+      reviewerModelFamilyReadinessEvidence({
+        revision: head,
+        relationship: "unknown",
+        evidenceDigest: digest(binding),
+      });
+    try {
+      const models = readNativeReviewModelDiversity(store, entry);
+      const { implementer, reviewer } = models;
+      if (
+        !models.implementerInvocation ||
+        !implementer ||
+        !reviewer ||
+        implementer.family === "unknown" ||
+        reviewer.family === "unknown" ||
+        implementer.sessionId === reviewer.sessionId
+      )
+        return unknown();
+      const relationship =
+        implementer.family === reviewer.family
+          ? "same-family"
+          : "different-family";
+      if (models.relationship !== relationship) return unknown();
+      return reviewerModelFamilyReadinessEvidence({
+        revision: head,
+        relationship,
+        evidenceDigest: digest({ ...binding, models }),
+      });
+    } catch {
+      process.emitWarning(
+        "Optional native reviewer model evidence could not be read",
+      );
+      return unknown();
+    }
+  } finally {
+    journal.close();
+  }
+}
 
 export function decodeNativePrObservation(stdout: string) {
   for (const match of stdout.matchAll(/^\s*\{/gm)) {
@@ -250,11 +374,8 @@ export async function runWorkspacePrWorker(
       digest(current.value) !== controlGuard.valueDigest
     );
   };
-  const { proposal, task, catalog } = readNativeDispatchBinding(
-    store,
-    config.id,
-    proposalId,
-  );
+  const binding = readNativeDispatchBinding(store, config.id, proposalId);
+  const { proposal, task, catalog } = binding;
   const source = config.discovery.find(
     (value) => value.id === proposal.source.sourceId,
   );
@@ -272,16 +393,15 @@ export async function runWorkspacePrWorker(
   const api = options.github ?? githubWorkflowTransport;
   const endpoint = `repos/${source.hub.repository}`;
   const journal = new MultiProjectJournal(context.journalPath);
-  let pullRequest: number | undefined;
+  let taskState;
   try {
-    pullRequest = journal
+    taskState = journal
       .states(catalog.id)
-      .find(
-        (state) => state.key === `${task.projectId}:${task.id}`,
-      )?.pullRequest;
+      .find((state) => state.key === taskKey(task));
   } finally {
     journal.close();
   }
+  const pullRequest = taskState?.pullRequest;
   if (!pullRequest || !rule?.followup?.pullRequests.includes(pullRequest))
     return { state: "disabled" as const };
   const key = prWorkerKey(config.id, proposalId);
@@ -320,33 +440,32 @@ export async function runWorkspacePrWorker(
       throw new Error("Worker PR cursor ownership changed");
     version++;
   };
-  const current = async () =>
-    z
-      .object({
-        state: z.literal("open"),
-        merged: z.literal(false),
-        draft: z.boolean(),
-        mergeable: z.boolean().nullable(),
-        head: z.object({
-          sha: z.string(),
-          ref: z.literal(task.branch),
-          repo: z.object({
-            full_name: z.literal(
-              source.hub.kind === "github" ? source.hub.repository : "",
-            ),
-          }),
-        }),
-        base: z.object({ sha: z.string(), ref: z.literal(rule.targetBranch) }),
-      })
-      .parse(
-        await api(
-          `${endpoint}/pulls/${pullRequest}`,
-          "GET",
-          undefined,
-          signal,
-          authentication,
+  const currentPrSchema = z.object({
+    state: z.literal("open"),
+    merged: z.literal(false),
+    draft: z.boolean(),
+    mergeable: z.boolean().nullable(),
+    head: z.object({
+      sha: z.string(),
+      ref: z.literal(task.branch),
+      repo: z.object({
+        full_name: z.literal(
+          source.hub.kind === "github" ? source.hub.repository : "",
         ),
-      );
+      }),
+    }),
+    base: z.object({ sha: z.string(), ref: z.literal(rule.targetBranch) }),
+  });
+  const current = async () =>
+    currentPrSchema.parse(
+      await api(
+        `${endpoint}/pulls/${pullRequest}`,
+        "GET",
+        undefined,
+        signal,
+        authentication,
+      ),
+    );
   const command = (input: Record<string, unknown>) =>
     runWorkspacePrFollowup(
       context.journalPath!,
@@ -612,17 +731,45 @@ export async function runWorkspacePrWorker(
           );
           if (!project || source.hub.kind !== "github")
             throw new Error("Readiness requires the exact bound project");
-          const raw = z
+          const raw = await api(
+            `${endpoint}/pulls/${pullRequest}`,
+            "GET",
+            undefined,
+            signal,
+            authentication,
+          );
+          const { head } = z
             .object({ head: z.object({ sha: z.string() }) })
-            .parse(
-              await api(
-                `${endpoint}/pulls/${pullRequest}`,
-                "GET",
-                undefined,
-                signal,
-                authentication,
-              ),
-            );
+            .parse(raw);
+          let unknownReviewerModelEvidenceDigest: string | undefined;
+          if (
+            taskState?.changeRequestEvidence &&
+            currentPrSchema.safeParse(raw).success
+          ) {
+            try {
+              const evidence = initialReviewerModelEvidence(
+                context,
+                binding,
+                taskState.changeRequestEvidence,
+                source.hub.repository,
+                pullRequest,
+                head.sha,
+              );
+              if (evidence?.outcome === "unknown")
+                unknownReviewerModelEvidenceDigest = evidence.digest;
+              else if (evidence)
+                writePrReadinessEvidence(
+                  store,
+                  config.id,
+                  proposalId,
+                  evidence,
+                );
+            } catch {
+              process.emitWarning(
+                "Optional native reviewer model readiness evidence could not be attached",
+              );
+            }
+          }
           const step = await runNativePrReadinessStep({
             store,
             namespace: config.id,
@@ -637,7 +784,8 @@ export async function runWorkspacePrWorker(
             },
             api,
             account: authentication,
-            headRevision: raw.head.sha,
+            headRevision: head.sha,
+            unknownReviewerModelEvidenceDigest,
             comment: readinessPolicy.comment,
             signal,
             validate: (revision) =>

@@ -211,8 +211,11 @@ durable cursors retain exact snapshots, acknowledgments and uncertain effects.
 An opt-in `followup.readiness` setting makes the worker observe exact-head
 readiness once nothing is left to fix, and can maintain one evidence comment on
 the PR. `ready` requires an authorized human approval and passed local validation
-on that exact head. The comment is evidence only, and nothing is approved, merged
-or closed.
+on that exact head. The initially published head can also show the retained
+reviewer/implementer model-family relationship. Missing or ambiguous model
+telemetry is shown as `unknown`; it does not affect readiness or carry forward
+to later heads. The comment is evidence only, and nothing is approved, merged or
+closed.
 Explicit uncapped read-only-plan quarantine retains unknown usage and nonreplay
 history; a separately counted candidate recovery reruns acceptance and review.
 Post-PR reviewers receive a strict version-1 host evidence binding for the exact

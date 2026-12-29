@@ -9,6 +9,7 @@ import {
   prReadinessAgentEvidenceSchema,
   prReadinessRecordSchema,
   renderPrReadinessLines,
+  reviewerModelFamilyReadinessEvidence,
   type PrReadinessAgentEvidence,
   type PrReadinessRecord,
 } from "./OrchestrationPrReadiness.js";
@@ -66,7 +67,7 @@ export function writePrReadinessEvidence(
     throw new Error("Readiness evidence write conflict");
 }
 
-/** Reads only the current head's slots; malformed items stay visible as unknown. */
+/** Reads only the current head's slots. Model telemetry is optional. */
 export function readPrReadinessEvidence(
   store: Pick<OrchestrationIntakeStore, "read">,
   namespace: string,
@@ -74,9 +75,33 @@ export function readPrReadinessEvidence(
   headRevision: string,
 ): unknown[] {
   return kinds.flatMap((kind) => {
-    const value = store.read(
-      prReadinessEvidenceKey(namespace, proposalId, headRevision, kind),
-    ).value;
+    const read = () =>
+      store.read(
+        prReadinessEvidenceKey(namespace, proposalId, headRevision, kind),
+      ).value;
+    if (kind === "reviewer-model-family") {
+      try {
+        const value = read();
+        if (value === null) return [];
+        const item = prReadinessAgentEvidenceSchema.safeParse(value);
+        if (
+          item.success &&
+          item.data.kind === kind &&
+          item.data.revision === headRevision &&
+          ["same-family", "different-family", "unknown"].includes(
+            item.data.outcome,
+          )
+        )
+          return [item.data];
+      } catch {
+        // An optional slot cannot make the readiness observation fail.
+      }
+      process.emitWarning(
+        "Optional native reviewer model readiness slot is unavailable or invalid",
+      );
+      return [];
+    }
+    const value = read();
     return value === null ? [] : [value];
   });
 }
@@ -150,6 +175,8 @@ export interface NativePrReadinessStepOptions {
   account: GithubAccountAuthentication;
   /** Host-read PR head before validation; readiness re-reads and binds it. */
   headRevision: string;
+  /** Proven initial review with unconfirmed model telemetry; display only. */
+  unknownReviewerModelEvidenceDigest?: string;
   /** Host-registered exact-head local validation; a throw is never success. */
   validate(headRevision: string): Promise<unknown>;
   comment: boolean;
@@ -198,7 +225,7 @@ export async function runNativePrReadinessStep(
     // Present but undecodable: the evaluator reports unknown, never passed.
     localValidation = { invalid: true };
   }
-  const readiness = await observeGitHubPrReadiness({
+  const observed = await observeGitHubPrReadiness({
     transport: githubReadinessTransport(api, account),
     project,
     signal,
@@ -212,20 +239,39 @@ export async function runNativePrReadinessStep(
     expectations: { headRevision: options.headRevision },
   });
   const previousHead =
-    retained?.headRevision && retained.headRevision !== readiness.headRevision
+    retained?.headRevision && retained.headRevision !== observed.headRevision
       ? retained.headRevision
       : (retained?.previousHead ?? null);
   let next: PrReadinessRetained = {
     schemaVersion: 1,
     pullRequest,
-    headRevision: readiness.headRevision,
+    headRevision: observed.headRevision,
     previousHead,
-    recordDigest: digest(readiness),
-    record: readiness,
+    recordDigest: digest(observed),
+    record: observed,
     ...(retained?.comment ? { comment: retained.comment } : {}),
   };
   if (digest(next) !== digest(retained))
-    persist(next, `native-pr-readiness-${readiness.state}`);
+    persist(next, `native-pr-readiness-${observed.state}`);
+  const readiness =
+    options.unknownReviewerModelEvidenceDigest &&
+    observed.headRevision === options.headRevision &&
+    observed.state !== "stale" &&
+    !observed.agentEvidence.some(
+      (item) => item.kind === "reviewer-model-family",
+    )
+      ? {
+          ...observed,
+          agentEvidence: [
+            ...observed.agentEvidence,
+            reviewerModelFamilyReadinessEvidence({
+              revision: options.headRevision,
+              relationship: "unknown",
+              evidenceDigest: options.unknownReviewerModelEvidenceDigest,
+            }),
+          ],
+        }
+      : observed;
   if (!options.comment) return { readiness, comment: "disabled" };
 
   const endpoint = `repos/${repository}/issues`;

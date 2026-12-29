@@ -3,6 +3,7 @@ import type { OrchestrationProject } from "./MultiProjectProtocol.js";
 import type { GithubWorkflowTransport } from "./OrchestrationGithubWorkflow.js";
 import { reviewerModelFamilyReadinessEvidence } from "./OrchestrationPrReadiness.js";
 import {
+  prReadinessEvidenceKey,
   prReadinessKey,
   prReadinessRetainedSchema,
   runNativePrReadinessStep,
@@ -117,7 +118,12 @@ const fixture = () => {
   );
   const store = memoryStore();
   const validate = vi.fn(async (revision: string) => validation(revision));
-  const step = (extra: { comment?: boolean; headRevision?: string } = {}) =>
+  const step = (
+    extra: Pick<
+      Partial<Parameters<typeof runNativePrReadinessStep>[0]>,
+      "comment" | "headRevision" | "unknownReviewerModelEvidenceDigest"
+    > = {},
+  ) =>
     runNativePrReadinessStep({
       store,
       namespace: "ws",
@@ -126,6 +132,8 @@ const fixture = () => {
       api,
       account,
       headRevision: extra.headRevision ?? world.head,
+      unknownReviewerModelEvidenceDigest:
+        extra.unknownReviewerModelEvidenceDigest,
       validate,
       comment: extra.comment ?? true,
       signal: new AbortController().signal,
@@ -330,5 +338,76 @@ describe("native PR readiness step", () => {
         }),
       ),
     ).toThrow("Different readiness evidence");
+  });
+
+  it.each([true, false])(
+    "shows unconfirmed telemetry without retaining it or changing readiness (human approval: %s)",
+    async (hasApproval) => {
+      const f = fixture();
+      if (!hasApproval) f.world.reviews = [];
+      const baseline = await f.step({ comment: false });
+      const unknown = { unknownReviewerModelEvidenceDigest: "e".repeat(64) };
+      const initial = await f.step(unknown);
+      expect(initial.readiness).toEqual({
+        ...baseline.readiness,
+        agentEvidence: [
+          expect.objectContaining({ revision: head, outcome: "unknown" }),
+        ],
+      });
+      expect(f.retained().record).toEqual(baseline.readiness);
+      const slot = prReadinessEvidenceKey(
+        "ws",
+        "p1",
+        head,
+        "reviewer-model-family",
+      );
+      expect(f.store.read(slot).version).toBe(0);
+      expect(f.world.comments[0]!.body).toContain(
+        "Reviewer/implementer model family: unknown (evidence, not approval)",
+      );
+      expect((await f.step(unknown)).comment).toBe("current");
+
+      const known = reviewerModelFamilyReadinessEvidence({
+        revision: head,
+        relationship: "same-family",
+        evidenceDigest: "f".repeat(64),
+      });
+      for (let i = 0; i < 2; i++)
+        writePrReadinessEvidence(f.store, "ws", "p1", known);
+      expect(f.store.read(slot).version).toBe(1);
+      const confirmed = await f.step(unknown);
+      expect(confirmed.readiness).toEqual({
+        ...baseline.readiness,
+        agentEvidence: [known],
+      });
+      expect(confirmed.comment).toBe("updated");
+
+      f.world.head = pushed;
+      const changed = await f.step({ ...unknown, headRevision: head });
+      expect(changed.readiness).toMatchObject({
+        state: "stale",
+        headRevision: pushed,
+        agentEvidence: [],
+      });
+      expect(f.world.comments).toHaveLength(1);
+      expect(f.world.comments[0]!.body).not.toContain(
+        "Reviewer/implementer model family:",
+      );
+    },
+  );
+
+  it("ignores a malformed optional model slot without changing readiness", async () => {
+    const f = fixture();
+    const slot = prReadinessEvidenceKey(
+      "ws",
+      "p1",
+      head,
+      "reviewer-model-family",
+    );
+    f.store.compareAndSwap(slot, 0, { invalid: true });
+    expect(await f.step({ comment: false })).toMatchObject({
+      readiness: { state: "ready", agentEvidence: [] },
+    });
+    expect(f.store.read(slot).value).toEqual({ invalid: true });
   });
 });
