@@ -1,5 +1,8 @@
 import { z } from "zod";
 import {
+  adoHumanGatePrefix,
+  adoMinimumReviewersPolicyType,
+  adoRequiredReviewersPolicyType,
   createGitHubOrchestrationHub,
   type OrchestrationHubTransport,
 } from "./MultiProjectHubs.js";
@@ -44,16 +47,20 @@ export type PrReadinessAgentEvidence = z.infer<
   typeof prReadinessAgentEvidenceSchema
 >;
 
+const adoId = z
+  .string()
+  .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
 const approvalSchema = z.strictObject({
   login: z.string().min(1),
-  id: z.number().int().positive(),
+  // GitHub user id, or an ADO identity GUID.
+  id: z.union([z.number().int().positive(), adoId]),
   commitId: sha,
 });
 
 export const prReadinessRecordSchema = z
   .strictObject({
     schemaVersion: z.literal(1),
-    provider: z.literal("github"),
+    provider: z.enum(["github", "ado"]),
     repository: z.string().min(1),
     pullRequest: z.number().int().positive(),
     headRevision: sha.nullable(),
@@ -97,6 +104,11 @@ export const prReadinessRecordSchema = z
         value.humanApproval.state !== "approved" ||
         value.humanApproval.approvals.length <
           value.humanApproval.requiredCount ||
+        new Set(
+          value.humanApproval.approvals.map((approval) =>
+            String(approval.id).toLowerCase(),
+          ),
+        ).size !== value.humanApproval.approvals.length ||
         value.humanApproval.approvals.some(
           (approval) => approval.commitId !== value.headRevision,
         ) ||
@@ -145,7 +157,7 @@ function latestDecisiveReviews(reviews: readonly Review[]) {
 /** Reviews that could count as a human approval, before authorization. */
 export function prApprovalCandidates(
   reviews: unknown,
-  context: { headRevision: string; authorId: number },
+  context: { headRevision: string; authorId: number | string },
 ) {
   const parsed = z.array(reviewSchema).safeParse(reviews);
   if (!parsed.success) return null;
@@ -166,7 +178,7 @@ export function prApprovalCandidates(
 export function classifyPrHumanApproval(input: {
   reviews: unknown;
   headRevision: string;
-  authorId: number;
+  authorId: number | string;
   configuredCount: number | null;
   authorization: Readonly<Record<number, PrReviewerAuthorization>>;
 }): {
@@ -249,7 +261,7 @@ export function classifyPrLastPushApproval(input: {
   activity: unknown;
   headRevision: string;
   approvals: readonly {
-    id: number;
+    id: number | string;
     commitId: string;
     submittedAt?: string | null;
   }[];
@@ -295,7 +307,185 @@ export function classifyPrLastPushApproval(input: {
 }
 
 /** Hub policies readiness evaluates itself rather than reporting unknown. */
-const readinessEvaluatedPolicies = new Set(["last-push-approval"]);
+const readinessEvaluatesPolicy = (
+  provider: PrReadinessRecord["provider"],
+  name: string,
+) =>
+  provider === "ado"
+    ? name.startsWith(adoHumanGatePrefix)
+    : name === "last-push-approval";
+
+const adoReviewerSchema = z.object({
+  id: adoId,
+  vote: z.union([
+    z.literal(10),
+    z.literal(5),
+    z.literal(0),
+    z.literal(-5),
+    z.literal(-10),
+  ]),
+  displayName: z.string().optional(),
+  uniqueName: z.string().optional(),
+  descriptor: z.string().optional(),
+  isContainer: z.boolean().optional(),
+  isRequired: z.boolean().optional(),
+  hasDeclined: z.boolean().optional(),
+});
+const adoPullRequestSchema = z.object({
+  status: z.string(),
+  createdBy: z.object({ id: adoId }),
+  lastMergeSourceCommit: z.object({ commitId: z.string() }),
+  reviewers: z.array(adoReviewerSchema).max(1_000).default([]),
+});
+const adoIterationSchema = z.object({
+  sourceRefCommit: z.object({ commitId: z.string() }),
+  author: z.object({ id: adoId }).nullable().optional(),
+});
+const adoPolicySchema = z.object({
+  id: z.number().int(),
+  isEnabled: z.boolean(),
+  isBlocking: z.boolean(),
+  type: z.object({ id: z.string() }),
+  settings: z.record(z.string(), z.unknown()).default({}),
+});
+// Only user identities can approve; service, build and group identities never count.
+const adoUserDescriptor = /^(aad|msa)\./;
+
+/**
+ * ADO human gate. Votes carry no commit, so they bind to the head only when
+ * every blocking minimum-reviewer policy resets votes on push and the latest
+ * iteration is the head. "Require a vote on the last iteration" guarantees one
+ * fresh approval, not that every counted vote is fresh, so it does not bind.
+ * Group, creator, service, declined, unauthorized and blocked-pusher votes
+ * never count; any gap in the evidence is unknown.
+ */
+export function classifyAdoPrHumanApproval(input: {
+  pullRequest: unknown;
+  latestIteration: unknown;
+  policies: unknown;
+  headRevision: string;
+  authorization: Readonly<Record<string, PrReviewerAuthorization>>;
+}): ReturnType<typeof classifyPrHumanApproval> {
+  const unknown = (reason: string, requiredCount = 1) => ({
+    state: "unknown" as const,
+    requiredCount,
+    approvals: [],
+    reason,
+  });
+  const pr = adoPullRequestSchema.safeParse(input.pullRequest);
+  const iteration = adoIterationSchema.safeParse(input.latestIteration);
+  const policies = z.array(adoPolicySchema).safeParse(input.policies);
+  if (!pr.success || !iteration.success || !policies.success)
+    return unknown("ADO review evidence unavailable or malformed");
+  if (
+    pr.data.lastMergeSourceCommit.commitId !== input.headRevision ||
+    iteration.data.sourceRefCommit.commitId !== input.headRevision
+  )
+    return unknown("ADO latest iteration is not the head");
+  const blocking = policies.data.filter((p) => p.isEnabled && p.isBlocking);
+  const minimum = blocking.filter(
+    (p) => p.type.id === adoMinimumReviewersPolicyType,
+  );
+  const counts = minimum.map((p) => p.settings.minimumApproverCount ?? 1);
+  if (counts.some((c) => !Number.isSafeInteger(c) || (c as number) < 1))
+    return unknown("ADO minimum reviewer count unknown");
+  const requiredCount = Math.max(1, ...(counts as number[]));
+  if (
+    !minimum.length ||
+    minimum.some((p) => p.settings.resetOnSourcePush !== true)
+  )
+    return unknown(
+      "ADO votes are not reset on push, so not bound to the head",
+      requiredCount,
+    );
+  const blockPusher = minimum.some(
+    (p) => p.settings.blockLastPusherVote === true,
+  );
+  const pusher = iteration.data.author?.id?.toLowerCase();
+  if (blockPusher && !pusher)
+    return unknown("ADO last pusher unobservable", requiredCount);
+
+  const ids = pr.data.reviewers.map((r) => r.id.toLowerCase());
+  // One identity listed twice must never count as two approvals.
+  if (new Set(ids).size !== ids.length)
+    return unknown("ADO reviewer listed more than once", requiredCount);
+  const people = pr.data.reviewers.filter((r) => r.isContainer !== true);
+  if (people.some((r) => r.vote < 0))
+    return {
+      state: "changes-requested",
+      requiredCount,
+      approvals: [],
+      reason: "an ADO reviewer rejected or is waiting for the author",
+    };
+  const requiredIds: string[] = [];
+  for (const policy of blocking.filter(
+    (p) => p.type.id === adoRequiredReviewersPolicyType,
+  )) {
+    const ids = z.array(adoId).safeParse(policy.settings.requiredReviewerIds);
+    const patterns = policy.settings.filenamePatterns;
+    if (
+      !ids.success ||
+      (patterns !== undefined &&
+        (!Array.isArray(patterns) || patterns.length > 0))
+    )
+      return unknown(
+        "ADO required-reviewer policy not evaluable",
+        requiredCount,
+      );
+    requiredIds.push(...ids.data.map((id) => id.toLowerCase()));
+  }
+  const creator = pr.data.createdBy.id.toLowerCase();
+  const candidates = people.filter(
+    (r) =>
+      r.vote >= 5 &&
+      r.id.toLowerCase() !== creator &&
+      r.hasDeclined !== true &&
+      adoUserDescriptor.test(r.descriptor ?? "") &&
+      !(blockPusher && r.id.toLowerCase() === pusher),
+  );
+  for (const id of requiredIds) {
+    const reviewer = pr.data.reviewers.find((r) => r.id.toLowerCase() === id);
+    // A required group cannot be resolved to its members here.
+    if (!reviewer || reviewer.isContainer === true)
+      return unknown("ADO required reviewer unresolved", requiredCount);
+  }
+  const authorized = candidates.filter(
+    (r) => input.authorization[r.id.toLowerCase()] === "authorized",
+  );
+  const approvals = authorized.map((r) => ({
+    login: r.uniqueName || r.displayName || r.id,
+    id: r.id.toLowerCase(),
+    commitId: input.headRevision,
+  }));
+  const missingRequired = requiredIds.filter(
+    (id) => !authorized.some((r) => r.id.toLowerCase() === id),
+  );
+  if (approvals.length >= requiredCount && !missingRequired.length)
+    return { state: "approved", requiredCount, approvals };
+  const unresolved = candidates.filter(
+    (r) => (input.authorization[r.id.toLowerCase()] ?? "unknown") === "unknown",
+  );
+  if (
+    approvals.length + unresolved.length >= requiredCount &&
+    missingRequired.every((id) =>
+      unresolved.some((r) => r.id.toLowerCase() === id),
+    )
+  )
+    return {
+      state: "unknown",
+      requiredCount,
+      approvals,
+      reason: "ADO reviewer authorization unavailable",
+    };
+  return {
+    state: "pending",
+    requiredCount,
+    approvals,
+    reason: missingRequired.length
+      ? "ADO required reviewer has not approved"
+      : `authorized human approvals on head ${approvals.length}/${requiredCount}`,
+  };
+}
 
 const localValidationSchema = z.object({
   revision: z.string(),
@@ -362,6 +552,8 @@ export interface PrReadinessExpectations {
 }
 
 export interface PrReadinessInput {
+  /** Defaults to `github`. */
+  provider?: PrReadinessRecord["provider"];
   repository: string;
   pullRequest: number;
   pr: {
@@ -370,7 +562,7 @@ export interface PrReadinessInput {
     headRevision: string;
     headRef: string;
     baseRef: string;
-    authorId: number;
+    authorId: number | string;
   } | null;
   checks: OrchestrationHubEvidence | null;
   humanApproval: ReturnType<typeof classifyPrHumanApproval>;
@@ -393,6 +585,7 @@ const sanitize = (text: string) =>
 export function evaluatePrReadiness(
   input: PrReadinessInput,
 ): PrReadinessRecord {
+  const provider = input.provider ?? "github";
   const reasons = {
     stale: [],
     blocked: [],
@@ -436,7 +629,7 @@ export function evaluatePrReadiness(
     ? []
     : (hub?.unknownPolicies ?? []);
   const unevaluated = unknownPolicies.filter(
-    (name) => !readinessEvaluatedPolicies.has(name),
+    (name) => !readinessEvaluatesPolicy(provider, name),
   );
   if (
     !hub ||
@@ -467,7 +660,14 @@ export function evaluatePrReadiness(
     if (humanStop(hub.labels))
       reasons.blocked.push("hub requires human intervention");
     // The human gate is evaluated above; never reuse the hub's weaker review count.
-    required = hub.required.filter((name) => name !== "policy:reviews");
+    const humanGateChecks = new Set(
+      provider === "ado"
+        ? unknownPolicies
+            .filter((name) => name.startsWith(adoHumanGatePrefix))
+            .map((name) => `policy:${name.slice(adoHumanGatePrefix.length)}`)
+        : ["policy:reviews"],
+    );
+    required = hub.required.filter((name) => !humanGateChecks.has(name));
     if (!required.length) checksState = "none";
     else {
       const result = evaluateOrchestrationChecks(
@@ -476,7 +676,9 @@ export function evaluatePrReadiness(
           // Every named unknown policy was evaluated above.
           policiesKnown: true,
           required,
-          checks: hub.checks.filter((check) => check.name !== "policy:reviews"),
+          checks: hub.checks.filter(
+            (check) => !humanGateChecks.has(check.name),
+          ),
         },
         head,
       );
@@ -538,7 +740,7 @@ export function evaluatePrReadiness(
           : "ready";
   return prReadinessRecordSchema.parse({
     schemaVersion: 1,
-    provider: "github",
+    provider,
     repository: input.repository,
     pullRequest: input.pullRequest,
     headRevision: head,

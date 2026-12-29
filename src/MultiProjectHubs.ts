@@ -160,6 +160,17 @@ const summarize = (state: unknown): OrchestrationCheck["state"] => {
         : "unknown";
 };
 
+/** ADO hub name for a reviewer policy judged only through the human gate. */
+export const adoHumanGatePrefix = "ado-human-gate:";
+export const adoMinimumReviewersPolicyType =
+  "fa4e907d-c16b-4a4c-9dfa-4906e5d171dd";
+export const adoRequiredReviewersPolicyType =
+  "fd2167ab-b0be-447a-8ec8-39368250530e";
+const adoHumanGatePolicyTypes = new Set([
+  adoMinimumReviewersPolicyType,
+  adoRequiredReviewersPolicyType,
+]);
+
 export function createGitHubOrchestrationHub(
   transport: OrchestrationHubTransport = githubCliTransport,
 ) {
@@ -504,20 +515,40 @@ export function createAdoOrchestrationHub(
       const latestIteration = rows(obj(iterationValue).value).sort(
         (a, b) => Number(b.id) - Number(a.id),
       )[0];
-      let known = [
-        policyValue,
-        evaluationValue,
-        statusValue,
-        labelsValue,
-        iterationValue,
-      ].every(
-        (v) => !obj(v).continuationToken && !obj(v)["x-ms-continuationtoken"],
-      );
+      let known = true;
+      // Names every reason policies are unknown so readiness can evaluate or report them.
+      const unknownPolicies = new Set<string>();
+      const unknownPolicy = (name: string): void => {
+        known = false;
+        unknownPolicies.add(name);
+      };
+      if (
+        [
+          policyValue,
+          evaluationValue,
+          statusValue,
+          labelsValue,
+          iterationValue,
+        ].some(
+          (v) => obj(v).continuationToken || obj(v)["x-ms-continuationtoken"],
+        )
+      )
+        unknownPolicy("pagination");
       const required: string[] = [];
       const checks: OrchestrationCheck[] = [];
       for (const policy of policies) {
         const name = `policy:${String(policy.id)}`;
         required.push(name);
+        // Reviewer votes are not head-bound policy results; readiness judges them.
+        if (
+          adoHumanGatePolicyTypes.has(
+            String(object.safeParse(policy.type).data?.id),
+          )
+        ) {
+          unknownPolicy(`${adoHumanGatePrefix}${String(policy.id)}`);
+          checks.push({ name, state: "unknown" });
+          continue;
+        }
         const matches = evaluations.filter(
           (e) => obj(e.configuration).id === policy.id,
         );
@@ -616,7 +647,7 @@ export function createAdoOrchestrationHub(
                   : undefined,
             });
           else {
-            known = false;
+            unknownPolicy(`ado-policy:${String(policy.id)}`);
             checks.push({ name, state: "unknown" });
           }
         }
@@ -624,7 +655,16 @@ export function createAdoOrchestrationHub(
       const labels = rows(obj(labelsValue).value).map((label) =>
         str(label.name),
       );
-      return { revision: sha, policiesKnown: known, required, checks, labels };
+      return {
+        revision: sha,
+        policiesKnown: known,
+        required,
+        checks,
+        labels,
+        ...(unknownPolicies.size
+          ? { unknownPolicies: [...unknownPolicies].sort() }
+          : {}),
+      };
     } catch {
       return unknownEvidence();
     }
