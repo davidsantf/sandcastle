@@ -1219,6 +1219,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     "worker-readiness-initial-no-model",
     "worker-readiness-initial-unbound-review",
     "worker-readiness-initial-retargeted",
+    "worker-readiness-proof",
     "worker-preparation",
     "worker-preparation-admitted",
     "worker-pause",
@@ -1246,7 +1247,9 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       const missingModel = mode === "worker-readiness-initial-no-model";
       const unboundReview = mode === "worker-readiness-initial-unbound-review";
       const retargeted = mode === "worker-readiness-initial-retargeted";
-      const readinessEnabled = initialReadiness || mode === "worker-readiness";
+      const proofReadiness = mode === "worker-readiness-proof";
+      const readinessEnabled =
+        initialReadiness || mode === "worker-readiness" || proofReadiness;
       const f = await publicationFixture(
         "github",
         undefined,
@@ -1304,9 +1307,19 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                         followup: {
                           pullRequests: [91],
                           reviewComments: "fix" as const,
-                          ...(readinessEnabled
-                            ? { readiness: { comment: false } }
-                            : {}),
+                          ...(proofReadiness
+                            ? {
+                                readiness: {
+                                  comment: false,
+                                  failBeforeFix: {
+                                    testFileSuffixes: ["value.txt"],
+                                    targetChecks: ["regression"],
+                                  },
+                                },
+                              }
+                            : readinessEnabled
+                              ? { readiness: { comment: false } }
+                              : {}),
                         },
                       }),
                     ),
@@ -1792,7 +1805,18 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                             outcome: "different-family",
                           }),
                         ]
-                      : [],
+                      : proofReadiness
+                        ? [
+                            // The always-passing host check also passes on the
+                            // merge-base, so the proof is refused; display-only.
+                            expect.objectContaining({
+                              kind: "fail-before-fix",
+                              producer: "host-fail-before-fix",
+                              revision: currentHead,
+                              outcome: "refused:passes-on-base",
+                            }),
+                          ]
+                        : [],
                 },
                 readinessComment: "disabled",
               },
@@ -1823,6 +1847,28 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
               return;
             }
             expect(f.store.read(evidenceKey(currentHead)).value).toBeNull();
+            if (proofReadiness)
+              expect(() =>
+                updateWorkspaceConfiguration(f.store, config.revision, (c) => ({
+                  ...c,
+                  runtime: {
+                    ...c.runtime,
+                    changeRequests: c.runtime.changeRequests!.map((rule) => ({
+                      ...rule,
+                      followup: {
+                        ...rule.followup!,
+                        readiness: {
+                          comment: false,
+                          failBeforeFix: {
+                            testFileSuffixes: [".txt"],
+                            targetChecks: ["not-registered"],
+                          },
+                        },
+                      },
+                    })),
+                  },
+                })),
+              ).toThrow();
           } else
             expect(
               (outcome as { postPublication: Record<string, unknown> })

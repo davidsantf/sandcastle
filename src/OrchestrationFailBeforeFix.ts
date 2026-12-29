@@ -126,6 +126,22 @@ export function notAssessedFailBeforeFixProof(input: {
   });
 }
 
+/** A declared proof that could not be bound or run; never promoted to proved. */
+export function unknownFailBeforeFixProof(input: {
+  readonly headRevision: string;
+  readonly reason: string;
+}): FailBeforeFixProof {
+  return failBeforeFixProofSchema.parse({
+    schemaVersion: 1,
+    outcome: "unknown",
+    reason: input.reason,
+    headRevision: input.headRevision,
+    testFiles: [],
+    platform: platform(),
+    runs: [],
+  });
+}
+
 /** Any new head commit invalidates a retained proof. */
 export function isFailBeforeFixProofCurrent(
   record: unknown,
@@ -150,14 +166,17 @@ const relativeFile = (file: string) => {
 
 /**
  * Runs host-registered argv on a detached merge-base worktree (with the head's
- * declared proof test files copied in) and on the exact head. Worker-supplied
- * commands are never accepted. Both worktrees are always removed.
+ * proof test files copied in) and on the exact head. Proof tests are either
+ * declared paths or, by suffix, the files the head adds or modifies. Worker-
+ * supplied commands are never accepted. Both worktrees are always removed.
  */
 export async function runFailBeforeFixProof(options: {
   readonly repositoryRoot: string;
   readonly targetRevision: string;
   readonly headRevision: string;
-  readonly proofTestFiles: readonly string[];
+  readonly proofTestFiles:
+    | readonly string[]
+    | { readonly suffixes: readonly string[] };
   readonly targetChecks: readonly HostCheck[];
   readonly protectedChecks: readonly HostCheck[];
   readonly signal: AbortSignal;
@@ -168,11 +187,20 @@ export async function runFailBeforeFixProof(options: {
     !revisionSchema.safeParse(options.headRevision).success
   )
     throw new Error("Fail-before-fix proof requires exact revisions");
-  const files = options.proofTestFiles.map(relativeFile);
+  const suffixes =
+    "suffixes" in options.proofTestFiles
+      ? options.proofTestFiles.suffixes
+      : undefined;
+  let files = suffixes
+    ? []
+    : (options.proofTestFiles as readonly string[]).map(relativeFile);
   if (
-    !files.length ||
-    files.length > 100 ||
-    new Set(files).size !== files.length
+    suffixes
+      ? !suffixes.length ||
+        suffixes.some((suffix) => !suffix || /[*?[\]:!\\/\0]/.test(suffix))
+      : !files.length ||
+        files.length > 100 ||
+        new Set(files).size !== files.length
   )
     throw new Error(
       "Fail-before-fix proof requires unique declared test files",
@@ -258,13 +286,33 @@ export async function runFailBeforeFixProof(options: {
       "diff",
       "--name-only",
       "--no-renames",
+      ...(suffixes ? ["--diff-filter=AM"] : []),
       "-z",
       base,
       options.headRevision,
       "--",
-      ...files,
+      ...(suffixes ? suffixes.map((suffix) => `*${suffix}`) : files),
     ]);
     const changedFiles = new Set(changed.stdout.split("\0").filter(Boolean));
+    // Output is tail-bounded; a near-limit listing may have dropped entries.
+    if (changed.stdout.length >= 15000) {
+      settle("unknown", "too many changed proof test files");
+      return record;
+    }
+    if (suffixes && changed.exitCode === 0) {
+      files = [...changedFiles].filter((file) =>
+        suffixes.some((suffix) => file.endsWith(suffix)),
+      );
+      if (!files.length) {
+        settle("unknown", "no changed proof test files");
+        return record;
+      }
+      if (files.length > 100) {
+        settle("unknown", "too many changed proof test files");
+        return record;
+      }
+      files = files.map(relativeFile);
+    }
     if (
       changed.exitCode !== 0 ||
       files.some((file) => !changedFiles.has(file))

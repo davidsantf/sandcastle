@@ -268,6 +268,39 @@ evidence omit the line.
 Model-family evidence is informational and never changes readiness or satisfies
 the human gate.
 
+To have the host produce fail-before-fix proof, add `failBeforeFix` to the same
+`readiness` object. This declares the followed PRs as bug fixes:
+
+```json
+"readiness": {
+  "comment": true,
+  "failBeforeFix": {
+    "testFileSuffixes": [".test.ts"],
+    "targetChecks": ["unit"],
+    "protectedChecks": ["typecheck"]
+  }
+}
+```
+
+Check names must be labels of the source project's `runtime.localValidation`
+entries, so no new commands are introduced. Once per PR head, the host:
+
+- selects the proof tests itself: files added or modified between the merge-base
+  and the head whose paths end with a listed suffix;
+- runs the target checks on a detached merge-base worktree with those files
+  copied in, then runs the target and protected checks on the exact head;
+- records `proved`, `refused:passes-on-base`, `refused:fails-on-head`,
+  `refused:broke-protected-checks` or `unknown` as one readiness line.
+
+No matching test files, or an unregistered check, missing base or failed run, is
+`unknown`, never `proved`. If the PR's exact base or head commit is not in the
+local clone, the host fetches it with the source account first. If that fetch
+fails, nothing is recorded and the next pass retries. A head that already has a
+proof is not rerun, so an `unknown` stays retained until a new push. A head that
+moves during the run discards the proof. The line is display-only: it does not
+change the readiness state, and `proved` is evidence, not approval. Tasks are
+not classified automatically, and refusals are not yet routed to repair.
+
 `workspace pr-followup --database <db> --file <operation.json>` exposes the same
 trusted host primitives for a **stopped/released** service. Do not start a second
 watcher beside the worker:

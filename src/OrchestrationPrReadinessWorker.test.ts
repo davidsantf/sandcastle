@@ -6,6 +6,7 @@ import {
   prReadinessEvidenceKey,
   prReadinessKey,
   prReadinessRetainedSchema,
+  produceFailBeforeFixReadinessEvidence,
   runNativePrReadinessStep,
   writePrReadinessEvidence,
 } from "./OrchestrationPrReadinessWorker.js";
@@ -476,5 +477,155 @@ describe("native PR readiness step", () => {
     expect(f.world.comments[0]!.body).not.toContain(
       "Reviewer/implementer model family:",
     );
+  });
+
+  const proofCheck = {
+    projectId: "api",
+    label: "unit",
+    executable: process.execPath,
+    args: [],
+    timeoutMs: 1000,
+  };
+  const produce = (
+    store: ReturnType<typeof memoryStore>,
+    overrides: Partial<
+      Parameters<typeof produceFailBeforeFixReadinessEvidence>[0]
+    > = {},
+  ) =>
+    produceFailBeforeFixReadinessEvidence({
+      store,
+      namespace: "ws",
+      proposalId: "p1",
+      policy: { testFileSuffixes: [".test.ts"], targetChecks: ["unit"] },
+      checks: [proofCheck],
+      repositoryRoot: process.cwd(),
+      targetRevision: "b".repeat(40),
+      headRevision: head,
+      assertHead: async () => {},
+      signal: new AbortController().signal,
+      ...overrides,
+    });
+  const proof = (revision: string, outcome: "proved" | "unknown") => ({
+    schemaVersion: 1 as const,
+    outcome,
+    reason: outcome === "proved" ? "executed-fail-before-fix" : "fixture",
+    headRevision: revision,
+    testFiles: [],
+    platform: "fixture",
+    runs: [],
+  });
+  const evidenceKey = (revision: string) =>
+    prReadinessEvidenceKey("ws", "p1", revision, "fail-before-fix");
+
+  it("produces one display-only fail-before-fix line per head without changing readiness state", async () => {
+    const without = fixture();
+    without.world.reviews = [];
+    const baseline = await without.step();
+    const f = fixture();
+    f.world.reviews = [];
+    const run = vi.fn(async (options: { headRevision: string }) =>
+      proof(options.headRevision, "proved"),
+    );
+    expect(await produce(f.store, { run })).toBe("recorded");
+    expect(run.mock.calls[0]![0]).toMatchObject({
+      targetRevision: "b".repeat(40),
+      headRevision: head,
+      proofTestFiles: { suffixes: [".test.ts"] },
+      targetChecks: [proofCheck],
+      protectedChecks: [],
+    });
+    expect(await produce(f.store, { run })).toBe("retained");
+    expect(run).toHaveBeenCalledTimes(1);
+    const result = await f.step();
+    expect(result.readiness.state).toBe(baseline.readiness.state);
+    expect(result.readiness.agentEvidence).toEqual([
+      expect.objectContaining({
+        kind: "fail-before-fix",
+        revision: head,
+        outcome: "proved",
+      }),
+    ]);
+    expect(f.world.comments[0]!.body).toContain(
+      "Fail-before-fix: proved (executed-fail-before-fix) (evidence, not approval)",
+    );
+    expect(await produce(f.store, { run, headRevision: pushed })).toBe(
+      "recorded",
+    );
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(f.store.read(evidenceKey(head)).value).toMatchObject({
+      outcome: "proved",
+    });
+  });
+
+  it("retains unknown proofs, discards a moved head and writes nothing on abort", async () => {
+    const store = memoryStore();
+    const run = vi.fn(async () => {
+      throw new Error("Owned proof worktree cleanup failed");
+    });
+    expect(await produce(store, { run })).toBe("recorded");
+    expect(store.read(evidenceKey(head)).value).toMatchObject({
+      outcome: "unknown",
+      line: "Fail-before-fix: unknown (proof run failed; outcome unknown)",
+    });
+    expect(
+      await produce(store, {
+        run: vi.fn(async () => proof(head, "proved")),
+      }),
+    ).toBe("retained");
+    expect(store.read(evidenceKey(head)).value).toMatchObject({
+      outcome: "unknown",
+    });
+
+    const unregistered = vi.fn();
+    expect(
+      await produce(store, {
+        headRevision: pushed,
+        run: unregistered,
+        policy: { testFileSuffixes: [".test.ts"], targetChecks: ["missing"] },
+      }),
+    ).toBe("recorded");
+    expect(unregistered).not.toHaveBeenCalled();
+    expect(store.read(evidenceKey(pushed)).value).toMatchObject({
+      outcome: "unknown",
+    });
+
+    const moved = "e".repeat(40);
+    const fetchFailed = vi.fn();
+    const ensureRevisions = vi.fn(async () => {
+      throw new Error("fetch failed");
+    });
+    expect(
+      await produce(store, {
+        headRevision: moved,
+        run: fetchFailed,
+        ensureRevisions,
+      }),
+    ).toBe("skipped");
+    expect(ensureRevisions).toHaveBeenCalledWith(["b".repeat(40), moved]);
+    expect(fetchFailed).not.toHaveBeenCalled();
+    expect(store.read(evidenceKey(moved)).value).toBeNull();
+    expect(
+      await produce(store, {
+        headRevision: moved,
+        run: vi.fn(async () => proof(moved, "proved")),
+        assertHead: async () => {
+          throw new Error("PR head changed");
+        },
+      }),
+    ).toBe("discarded");
+    expect(store.read(evidenceKey(moved)).value).toBeNull();
+
+    const controller = new AbortController();
+    await expect(
+      produce(store, {
+        headRevision: moved,
+        signal: controller.signal,
+        run: vi.fn(async () => {
+          controller.abort(new Error("cancelled"));
+          throw new Error("Direct process canceled");
+        }),
+      }),
+    ).rejects.toThrow();
+    expect(store.read(evidenceKey(moved)).value).toBeNull();
   });
 });

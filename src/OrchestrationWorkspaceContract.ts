@@ -189,6 +189,31 @@ export const workspacePhaseDefinitionSchema = z.strictObject({
     .optional(),
   model: copilotPhaseModelSchema,
 });
+/**
+ * Host opt-in (#90): the followed PRs are declared bug fixes. Proof tests are
+ * host-selected from the diff by suffix; checks name registered local validation.
+ */
+const proofCheckLabels = z
+  .array(z.string().trim().min(1).max(200))
+  .max(20)
+  .refine((values) => new Set(values).size === values.length, "duplicate");
+export const failBeforeFixPolicySchema = z.strictObject({
+  testFileSuffixes: z
+    .array(
+      z
+        .string()
+        .min(2)
+        .max(50)
+        .refine(
+          (value) => !/[*?[\]:!\\/\0]/.test(value) && !value.includes(".."),
+          "invalid test file suffix",
+        ),
+    )
+    .min(1)
+    .max(20),
+  targetChecks: proofCheckLabels.min(1),
+  protectedChecks: proofCheckLabels.optional(),
+});
 export const workspaceLocalValidationSchema = z.strictObject({
   projectId: identifier,
   label: z.string().trim().min(1).max(200),
@@ -232,7 +257,10 @@ export interface WorkspaceConfiguration {
       followup?: {
         pullRequests: number[];
         reviewComments: "fix";
-        readiness?: { comment: boolean };
+        readiness?: {
+          comment: boolean;
+          failBeforeFix?: z.infer<typeof failBeforeFixPolicySchema>;
+        };
       };
     }[];
     localValidation?: z.infer<typeof workspaceLocalValidationSchema>[];
@@ -307,7 +335,12 @@ export const workspaceConfigurationSchema = z.strictObject({
                   "duplicate PR follow-up",
                 ),
               reviewComments: z.literal("fix"),
-              readiness: z.strictObject({ comment: z.boolean() }).optional(),
+              readiness: z
+                .strictObject({
+                  comment: z.boolean(),
+                  failBeforeFix: failBeforeFixPolicySchema.optional(),
+                })
+                .optional(),
             })
             .optional(),
         }),
@@ -458,6 +491,20 @@ export function parseWorkspaceConfiguration(
       projects: config.projects,
       tasks: [{ ...templates[0]!, baseBranch: rule.targetBranch }],
     });
+    const proof = rule.followup?.readiness?.failBeforeFix;
+    if (
+      proof &&
+      [...proof.targetChecks, ...(proof.protectedChecks ?? [])].some(
+        (label) =>
+          !config.runtime.localValidation?.some(
+            (check) =>
+              check.projectId === source.projectId && check.label === label,
+          ),
+      )
+    )
+      throw new Error(
+        "fail-before-fix checks must name registered local validation for the source project",
+      );
   }
   if (config.runtime.localValidation) {
     if (!config.runtime.executionControls)
