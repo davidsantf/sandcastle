@@ -4333,6 +4333,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     f: Awaited<ReturnType<typeof publicationFixture>>,
     proposalId: string,
     branch: string,
+    unprotected = false,
   ) {
     const config = updateWorkspaceConfiguration(
       f.store,
@@ -4346,7 +4347,17 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             followup: {
               pullRequests: [91],
               reviewComments: "fix" as const,
-              readiness: { comment: false },
+              readiness: {
+                comment: false,
+                ...(unprotected
+                  ? {
+                      unprotectedTarget: {
+                        repository: "fixture/api",
+                        baseRef: "main",
+                      },
+                    }
+                  : {}),
+              },
             },
           })),
         },
@@ -4378,8 +4389,20 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           base: { ref: "main", sha: target },
           user: author,
         };
-      if (endpoint.includes("/protection"))
+      if (endpoint.includes("/protection")) {
+        if (unprotected)
+          throw new Error(
+            "GitHub workflow GET failed (404); outcome may be unknown",
+          );
         return { required_status_checks: { contexts: [], checks: [] } };
+      }
+      if (unprotected && endpoint === "repos/fixture/api/branches/main")
+        return {
+          name: "main",
+          protected: false,
+          commit: { sha: target },
+          protection: { enabled: false },
+        };
       if (endpoint.includes("/rules/")) return [];
       if (endpoint.includes("/check-runs"))
         return { total_count: 0, check_runs: [] };
@@ -4559,7 +4582,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     }
   }, 120_000);
   // #32 slice A: opt-in policy publication authority; controlled adapters only.
-  it.each(["off", "on", "stale"] as const)(
+  it.each(["off", "on", "stale", "unprotected"] as const)(
     "publishes bounded-local work as a draft PR only with opt-in policy authority: %s",
     async (mode) => {
       const f = await publicationFixture(
@@ -4612,7 +4635,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
             }),
           );
         const settled = await f.pass(active);
-        if (mode !== "on") {
+        if (mode === "off" || mode === "stale") {
           expect(f.publisher.create).not.toHaveBeenCalled();
           expect(
             settled.result!.lifecycles[0]!.tasks[0]!.pullRequest,
@@ -4653,6 +4676,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
           f,
           lifecycle.proposalId,
           f.requests[0]!.task.branch,
+          mode === "unprotected",
         );
         expect(await readiness.workerPass()).toMatchObject({
           state: "waiting",
@@ -4678,6 +4702,13 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         });
         for (const request of readiness.requests)
           expect(request.method).toBe("GET");
+        if (mode === "unprotected")
+          expect(readiness.requests.map(({ endpoint }) => endpoint)).toEqual(
+            expect.arrayContaining([
+              "repos/fixture/api/branches/main/protection",
+              "repos/fixture/api/branches/main",
+            ]),
+          );
       } finally {
         selected.mockRestore();
       }
@@ -4719,6 +4750,27 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
     ] as const)
       expect(() => parse([...changeRequests], policy)).toThrow(
         "bounded-local-policy publication authority",
+      );
+    const followup = (unprotectedTarget: unknown) => ({
+      sourceId: "assigned",
+      targetBranch: "main",
+      draft: true,
+      followup: {
+        pullRequests: [91],
+        reviewComments: "fix",
+        readiness: { comment: false, unprotectedTarget },
+      },
+    });
+    expect(
+      parse([followup({ repository: "fixture/api", baseRef: "main" })], null)
+        .runtime.changeRequests![0]!.followup!.readiness!.unprotectedTarget,
+    ).toEqual({ repository: "fixture/api", baseRef: "main" });
+    for (const target of [
+      { repository: "fixture/other", baseRef: "main" },
+      { repository: "fixture/api", baseRef: "release" },
+    ])
+      expect(() => parse([followup(target)], null)).toThrow(
+        "readiness.unprotectedTarget must name exactly",
       );
     expect(vi.mocked(run)).not.toHaveBeenCalled();
   });

@@ -45,6 +45,59 @@ const safeLink = (value: unknown): string => {
   }
 };
 
+/**
+ * Trusted host opt-in (#151) for one exact GitHub repository and base branch
+ * without branch protection. It never applies to another repository or base.
+ */
+export interface GitHubUnprotectedTarget {
+  readonly repository: string;
+  readonly baseRef: string;
+}
+
+/**
+ * Reads classic branch protection. A 404 counts as "no classic protection"
+ * only for the opted-in exact repository and base, and only when the branch
+ * read affirms that branch is unprotected. Every other failure propagates, so
+ * callers keep reporting unknown. Callers must still require the applicable
+ * rules read to be a valid empty list when `verifiedUnprotected` is true.
+ */
+export async function readGitHubBranchProtection(
+  transport: OrchestrationHubTransport,
+  repository: string,
+  target: string,
+  signal: AbortSignal,
+  unprotected?: GitHubUnprotectedTarget,
+): Promise<{
+  protection: Record<string, unknown>;
+  verifiedUnprotected: boolean;
+}> {
+  const base = `/repos/${repository}/branches/${encodeURIComponent(target)}`;
+  try {
+    return {
+      protection: obj(await transport(`${base}/protection`, signal)),
+      verifiedUnprotected: false,
+    };
+  } catch (error) {
+    if (
+      !unprotected ||
+      unprotected.repository !== repository ||
+      unprotected.baseRef !== target ||
+      !(error instanceof Error && /\b404\b/.test(error.message))
+    )
+      throw error;
+  }
+  const branch = obj(await transport(base, signal));
+  const summary =
+    branch.protection === undefined ? undefined : obj(branch.protection);
+  if (
+    branch.name !== target ||
+    branch.protected !== false ||
+    (summary !== undefined && summary.enabled !== false)
+  )
+    throw new Error("branch protection absence unverified");
+  return { protection: {}, verifiedUnprotected: true };
+}
+
 /** Host-only gh transport. CLI auth is never put into worker prompts. */
 export const githubCliTransport: OrchestrationHubTransport = (
   endpoint,
@@ -173,6 +226,7 @@ const adoHumanGatePolicyTypes = new Set([
 
 export function createGitHubOrchestrationHub(
   transport: OrchestrationHubTransport = githubCliTransport,
+  options: { unprotectedTarget?: GitHubUnprotectedTarget } = {},
 ) {
   return async (
     project: OrchestrationProject,
@@ -200,27 +254,27 @@ export function createGitHubOrchestrationHub(
         (head.ref !== binding.sourceBranch || target !== binding.targetBranch)
       )
         return unknownEvidence();
-      const [
-        protectionValue,
-        rulesValue,
-        checksValue,
-        statusValue,
-        issueValue,
-      ] = await Promise.all([
-        transport(
-          `${base}/branches/${encodeURIComponent(target)}/protection`,
-          signal,
-        ),
-        transport(
-          `${base}/rules/branches/${encodeURIComponent(target)}`,
-          signal,
-        ),
-        transport(`${base}/commits/${sha}/check-runs?per_page=100`, signal),
-        transport(`${base}/commits/${sha}/status?per_page=100`, signal),
-        transport(`${base}/issues/${project.hub.pullRequest}`, signal),
-      ]);
-      const protection = obj(protectionValue);
+      const [protectionRead, rulesValue, checksValue, statusValue, issueValue] =
+        await Promise.all([
+          readGitHubBranchProtection(
+            transport,
+            project.hub.repository,
+            target,
+            signal,
+            options.unprotectedTarget,
+          ),
+          transport(
+            `${base}/rules/branches/${encodeURIComponent(target)}`,
+            signal,
+          ),
+          transport(`${base}/commits/${sha}/check-runs?per_page=100`, signal),
+          transport(`${base}/commits/${sha}/status?per_page=100`, signal),
+          transport(`${base}/issues/${project.hub.pullRequest}`, signal),
+        ]);
+      const protection = protectionRead.protection;
       const rules = rows(rulesValue);
+      if (protectionRead.verifiedUnprotected && rules.length)
+        throw new Error("unprotected target has applicable rules");
       const requirements = new Map<string, { context: string; app?: number }>();
       const addRequired = (context: string, app?: number): void => {
         requirements.set(app && app > 0 ? `${context}@${app}` : context, {
