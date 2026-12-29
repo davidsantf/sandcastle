@@ -4,6 +4,7 @@ import {
   adoReadinessDeadlineReason,
   observeAdoPrReadiness,
   classifyAdoPrHumanApproval,
+  adoPathFilterMatcher,
   classifyPrCodeOwnerApproval,
   codeOwnersPatternMatcher,
   classifyPrHumanApproval,
@@ -650,6 +651,8 @@ describe("ADO human-gate readiness (pure)", () => {
       iterationCommit?: string;
       pusher?: string | null;
       authorization?: Record<string, "authorized" | "unauthorized" | "unknown">;
+      changes?: unknown;
+      evaluations?: unknown;
     } = {},
   ) =>
     classifyAdoPrHumanApproval({
@@ -673,6 +676,8 @@ describe("ADO human-gate readiness (pure)", () => {
         [second]: "authorized",
         [creator]: "authorized",
       },
+      changes: overrides.changes,
+      evaluations: overrides.evaluations,
     });
 
   it("approves only an authorized human vote bound to the head by reset-on-push", () => {
@@ -813,6 +818,175 @@ describe("ADO human-gate readiness (pure)", () => {
     ).toBe("approved");
   });
 
+  describe("path-filtered required reviewers", () => {
+    const changed = (...paths: (string | [string, string])[]) => ({
+      changeEntries: paths.map((path) =>
+        Array.isArray(path)
+          ? { item: { path: path[0] }, originalPath: path[1] }
+          : { item: { path } },
+      ),
+      nextSkip: 0,
+      nextTop: 0,
+    });
+    const notApplicable = [
+      { configuration: { id: 5, revision: 3 }, status: "notApplicable" },
+    ];
+    const filtered = (patterns: string[] = ["/src/*"]) => [
+      minimum(),
+      {
+        ...requiredPolicy({
+          requiredReviewerIds: [second],
+          filenamePatterns: patterns,
+        }),
+        revision: 3,
+      },
+    ];
+
+    it.each([
+      ["/src/*", "/src/a.ts", true],
+      ["/src/*", "/src/deep/a.ts", true],
+      ["/src/*", "/SRC/A.ts", true],
+      ["/src/*", "/srcx/a.ts", false],
+      ["/src/*", "/lib/src/a.ts", false],
+      ["*.cs", "/a/b/c.cs", true],
+      ["*.cs", "/a/b/c.ts", false],
+      ["/WebApp/Models/Data.cs", "/WebApp/Models/Data.cs", true],
+      ["/docs", "/docs/a.md", true],
+      ["/docs/", "/docs/a.md", true],
+      ["/docs", "/docsx/a.md", false],
+      ["docs", "/a/docs/x.md", true],
+      ["/", "/anything", true],
+    ])("over-matches %s against %s as %s", (pattern, path, expected) => {
+      expect(adoPathFilterMatcher(pattern)!(path)).toBe(expected);
+    });
+
+    it.each(["!/docs/*", "/a?.ts", "/[ab].ts", "\\x", "   "])(
+      "refuses %s",
+      (pattern) => {
+        expect(adoPathFilterMatcher(pattern)).toBeNull();
+      },
+    );
+
+    it("enforces a policy whose filter matches a changed path or a rename source", () => {
+      for (const changes of [
+        changed("/docs/a.md", "/src/a.ts"),
+        changed(["/lib/new.ts", "/src/old.ts"]),
+      ]) {
+        expect(
+          classify({
+            reviewers: [person(reviewer, 10), person(second, 0)],
+            policies: filtered(),
+            changes,
+            evaluations: notApplicable,
+          }).state,
+        ).toBe("pending");
+        expect(
+          classify({
+            reviewers: [person(reviewer, 10), person(second, 10)],
+            policies: filtered(),
+            changes,
+          }).state,
+        ).toBe("approved");
+      }
+      expect(
+        classify({
+          reviewers: [person(reviewer, 10), person(second, 0)],
+          policies: filtered(["/docs/*;/src/*"]),
+          changes: changed("/src/a.ts"),
+        }).state,
+      ).toBe("pending");
+    });
+
+    it("skips a non-matching policy only when ADO also reports it not applicable", () => {
+      expect(
+        classify({
+          policies: filtered(),
+          changes: changed("/docs/a.md"),
+          evaluations: notApplicable,
+        }).state,
+      ).toBe("approved");
+    });
+
+    it.each([
+      ["no changes", { changes: undefined, evaluations: notApplicable }],
+      [
+        "a truncated change list",
+        {
+          changes: { ...changed("/docs/a.md"), nextSkip: 1, nextTop: 1 },
+          evaluations: notApplicable,
+        },
+      ],
+      [
+        "2000 changes",
+        {
+          changes: changed(
+            ...Array.from({ length: 2_000 }, (_, i) => `/docs/${i}.md`),
+          ),
+          evaluations: notApplicable,
+        },
+      ],
+      [
+        "a change without a path",
+        {
+          changes: { changeEntries: [{ item: {} }] },
+          evaluations: notApplicable,
+        },
+      ],
+      ["no ADO evaluation", { changes: changed("/docs/a.md") }],
+      [
+        "an ADO evaluation that applies",
+        {
+          changes: changed("/docs/a.md"),
+          evaluations: [{ ...notApplicable[0], status: "queued" }],
+        },
+      ],
+      [
+        "an evaluation of another policy revision",
+        {
+          changes: changed("/docs/a.md"),
+          evaluations: [
+            { configuration: { id: 5, revision: 2 }, status: "notApplicable" },
+          ],
+        },
+      ],
+      [
+        "duplicate evaluations",
+        {
+          changes: changed("/docs/a.md"),
+          evaluations: [...notApplicable, ...notApplicable],
+        },
+      ],
+    ])("is unknown with %s", (_, overrides) => {
+      expect(classify({ policies: filtered(), ...overrides }).state).toBe(
+        "unknown",
+      );
+    });
+
+    it("is unknown for exclusions and malformed filters", () => {
+      for (const patterns of [["/src/*", "!/src/gen/*"], ["/a?.ts"]])
+        expect(
+          classify({
+            policies: filtered(patterns),
+            changes: changed("/docs/a.md"),
+            evaluations: notApplicable,
+          }).state,
+        ).toBe("unknown");
+      expect(
+        classify({
+          policies: [
+            minimum(),
+            requiredPolicy({
+              requiredReviewerIds: [second],
+              filenamePatterns: "/src/*",
+            }),
+          ],
+          changes: changed("/docs/a.md"),
+          evaluations: notApplicable,
+        }).state,
+      ).toBe("unknown");
+    });
+  });
+
   const adoHub = (unknownPolicies: string[]) => ({
     revision: head,
     policiesKnown: false,
@@ -950,6 +1124,7 @@ describe("ADO readiness observer (GET-only)", () => {
     status: string;
     reviewers: unknown[];
     resetOnSourcePush: boolean;
+    pathFilter?: { patterns: string[]; changed: string[]; status: string };
   }
   const adoWorld = (overrides: Partial<AdoWorld> = {}): AdoWorld => ({
     head,
@@ -1009,9 +1184,36 @@ describe("ADO readiness observer (GET-only)", () => {
                 resetOnSourcePush: state.resetOnSourcePush,
               },
             },
+            ...(state.pathFilter
+              ? [
+                  {
+                    id: 5,
+                    isEnabled: true,
+                    isBlocking: true,
+                    type: { id: "fd2167ab-b0be-447a-8ec8-39368250530e" },
+                    settings: {
+                      requiredReviewerIds: [outsiderId],
+                      filenamePatterns: state.pathFilter.patterns,
+                    },
+                  },
+                ]
+              : []),
           ],
         };
-      if (url.includes("/evaluations?")) return { value: [] };
+      if (url.includes("/evaluations?"))
+        return {
+          value: state.pathFilter
+            ? [{ configuration: { id: 5 }, status: state.pathFilter.status }]
+            : [],
+        };
+      if (url.startsWith(`${prUrl}/iterations/2/changes?`))
+        return {
+          changeEntries: (state.pathFilter?.changed ?? []).map((path) => ({
+            item: { path },
+          })),
+          nextSkip: 0,
+          nextTop: 0,
+        };
       if (url.includes("/statuses?") || url.includes("/labels?"))
         return { value: [] };
       if (url.includes("/iterations?"))
@@ -1070,8 +1272,48 @@ describe("ADO readiness observer (GET-only)", () => {
     });
     for (const [url] of transport.mock.calls)
       expect(url).not.toMatch(
-        /\/reviewers\/|\/threads|autoComplete|completion/,
+        /\/reviewers\/|\/threads|autoComplete|completion|\/changes\?/,
       );
+  });
+
+  it("reads changes for a path-filtered required-reviewer policy", async () => {
+    const pathFilter = {
+      patterns: ["/src/*"],
+      changed: ["/docs/a.md"],
+      status: "notApplicable",
+    };
+    const transport = ado(adoWorld({ pathFilter }));
+    expect((await observeAdo(transport)).state).toBe("ready");
+    expect(
+      transport.mock.calls.filter(([url]) =>
+        url.includes("/iterations/2/changes?$compareTo=0&$top=2000"),
+      ),
+    ).toHaveLength(2);
+    expect(
+      (
+        await observeAdo(
+          ado(
+            adoWorld({
+              pathFilter: { ...pathFilter, changed: ["/src/a.ts"] },
+              reviewers: [person(reviewer, 10), person(outsiderId, 0)],
+            }),
+          ),
+        )
+      ).state,
+    ).toBe("pending");
+    expect(
+      (
+        await observeAdo(
+          ado(adoWorld({ pathFilter }), {
+            between: (w) => void (w.pathFilter!.changed = ["/src/a.ts"]),
+          }),
+        )
+      ).state,
+    ).toBe("stale");
+    expect(
+      (await observeAdo(ado(adoWorld({ pathFilter }), { fail: "/changes?" })))
+        .state,
+    ).toBe("unknown");
   });
 
   it.each([

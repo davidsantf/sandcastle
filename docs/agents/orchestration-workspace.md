@@ -288,9 +288,20 @@ head; "require a vote on the last iteration" alone does not bind them. Only
 votes from identities listed in `authorizedApprovers` count. Group, creator,
 service-identity and declined votes, and the last pusher's vote when the policy
 blocks it, never count. A -10 or -5 vote blocks. Required reviewers must each
-approve, and group or file-filtered required-reviewer policies are `unknown`.
+approve, and group required-reviewer policies are `unknown`.
 The ADO hub names reviewer policies `ado-human-gate:<id>` so readiness judges
 them only through this human gate.
+
+A required-reviewer policy with path filters is judged against the head
+iteration's changed paths (renames under both names), read with one GET of up
+to 2000 changes, and only when such a policy exists. ADO does not document its
+filter semantics exactly, so the matcher over-matches: `*` crosses `/`, case
+is ignored, a pattern without a leading `/` matches at any depth and every
+pattern covers its descendants. A matching policy's reviewers are required. A
+policy that matches no changed path is skipped only when ADO's own evaluation
+of it is `notApplicable`; the evaluation alone never skips a policy. `!`
+exclusions, `?`, `[ ]` or `\` in a filter, 2000 or more changes, a list ADO
+reports as incomplete, or any disagreement keep readiness `unknown`.
 
 With `comment: true`, the host maintains one marked PR comment and edits it in
 place when the result changes, including naming the superseded head after a push.
