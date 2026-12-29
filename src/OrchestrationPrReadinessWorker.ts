@@ -23,6 +23,7 @@ import {
   unknownFailBeforeFixProof,
   type FailBeforeFixProof,
 } from "./OrchestrationFailBeforeFix.js";
+import { readPrRiskRecord } from "./OrchestrationPrRiskLane.js";
 import type {
   failBeforeFixPolicySchema,
   workspaceLocalValidationSchema,
@@ -417,6 +418,11 @@ export interface NativePrReadinessStepOptions {
       });
   /** Host-registered exact-head local validation; a throw is never success. */
   validate(headRevision: string): Promise<unknown>;
+  /**
+   * PR base the host read for this head. When set, a retained #91 risk record
+   * for exactly this head and base is attached as information only.
+   */
+  riskTargetRevision?: string;
   comment: boolean;
   signal: AbortSignal;
 }
@@ -464,7 +470,7 @@ export async function runNativePrReadinessStep(
     localValidation = { invalid: true };
   }
   let modelBound = false;
-  const readiness = await observeGitHubPrReadiness({
+  const observed = await observeGitHubPrReadiness({
     transport: githubReadinessTransport(api, account),
     project,
     signal,
@@ -481,6 +487,30 @@ export async function runNativePrReadinessStep(
       modelBound = true;
     },
   });
+  // Local store read only; the risk lane is never awaited here.
+  const risk =
+    observed.headRevision && options.riskTargetRevision
+      ? readPrRiskRecord(
+          store,
+          options.namespace,
+          options.proposalId,
+          pullRequest,
+          observed.headRevision,
+          options.riskTargetRevision,
+        )
+      : null;
+  const readiness: PrReadinessRecord = risk
+    ? prReadinessRecordSchema.parse({
+        ...observed,
+        risk: {
+          tier: risk.tier,
+          reason: risk.reason,
+          headRevision: risk.headRevision,
+          targetRevision: risk.targetRevision,
+          mergeBase: risk.mergeBase,
+        },
+      })
+    : observed;
   const previousHead =
     retained?.headRevision && retained.headRevision !== readiness.headRevision
       ? retained.headRevision

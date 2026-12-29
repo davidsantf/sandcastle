@@ -272,6 +272,8 @@ export interface WorkspaceConfiguration {
         reviewComments: "fix" | "none";
         readiness?: {
           comment: boolean;
+          /** #91 evidence-only risk lane; on unless explicitly false. */
+          risk?: boolean;
           failBeforeFix?: z.infer<typeof failBeforeFixPolicySchema>;
           /** Required for ADO sources; rejected for GitHub sources. */
           ado?: { authorizedApprovers: string[]; deadlineMs: number };
@@ -353,6 +355,8 @@ export const workspaceConfigurationSchema = z.strictObject({
               readiness: z
                 .strictObject({
                   comment: z.boolean(),
+                  // #91 evidence-only risk lane; on unless explicitly false.
+                  risk: z.boolean().optional(),
                   failBeforeFix: failBeforeFixPolicySchema.optional(),
                   ado: z
                     .strictObject({
@@ -541,11 +545,12 @@ export function parseWorkspaceConfiguration(
             followup.reviewComments !== "none" ||
             !followup.readiness?.ado ||
             followup.readiness.comment ||
+            followup.readiness.risk === true ||
             followup.readiness.failBeforeFix
           : followup.reviewComments !== "fix" || followup.readiness?.ado
       )
         throw new Error(
-          "ADO follow-up is readiness-only: azure-cli authentication, reviewComments none and readiness.ado without a comment or fail-before-fix; GitHub follow-up uses reviewComments fix without readiness.ado",
+          "ADO follow-up is readiness-only: azure-cli authentication, reviewComments none and readiness.ado without a comment, risk or fail-before-fix; GitHub follow-up uses reviewComments fix without readiness.ado",
         );
     }
     const proof = rule.followup?.readiness?.failBeforeFix;

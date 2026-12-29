@@ -3121,6 +3121,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         for (const followup of [
           { ...readinessOnly, reviewComments: "fix" },
           { ...readinessOnly, readiness: { comment: true, ado } },
+          { ...readinessOnly, readiness: { comment: false, risk: true, ado } },
           { ...readinessOnly, readiness: { comment: false } },
           {
             ...readinessOnly,
