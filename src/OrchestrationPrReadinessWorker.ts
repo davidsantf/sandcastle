@@ -240,16 +240,20 @@ export function readPrReadinessEvidence(
   });
 }
 
+// GitHub GraphQL node ID (for example `IC_kwDO...`); never starts with `-`.
+const nodeId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_=+/-]{3,199}$/);
 const commentSchema = z.discriminatedUnion("state", [
   z.strictObject({
     state: z.literal("reserved"),
     operation: z.enum(["create", "update"]),
     id: z.number().int().positive().optional(),
+    nodeId: nodeId.optional(),
     bodyDigest: hash,
   }),
   z.strictObject({
     state: z.literal("posted"),
     id: z.number().int().positive(),
+    nodeId: nodeId.optional(),
     bodyDigest: hash,
   }),
   z.strictObject({ state: z.literal("unknown"), reason: z.string().min(1) }),
@@ -538,7 +542,11 @@ export async function runNativePrReadinessStep(
     );
 
   const endpoint = `repos/${repository}/issues`;
-  const marker = `<!-- sandcastle-pr-readiness:${digest([options.namespace, options.proposalId, pullRequest])} -->`;
+  const marker = prReadinessCommentMarker(
+    options.namespace,
+    options.proposalId,
+    pullRequest,
+  );
   const body = renderPrReadinessComment(
     readiness,
     marker,
@@ -548,45 +556,21 @@ export async function runNativePrReadinessStep(
   if (body.length > 62000 || unsafe.test(body))
     throw new Error("Readiness comment exceeds safe publication boundaries");
   const bodyDigest = digest(body);
-  const postedSchema = z.object({
-    id: z.number().int().positive(),
-    body: z.string(),
-    user: z.object({ login: z.string() }),
-  });
   const mine = (login: string) =>
     login.toLowerCase() === account.account.toLowerCase();
 
   let comment = next.comment;
   if (comment?.state === "unknown") return { readiness, comment: "unknown" };
-  if (comment?.state === "reserved" && comment.operation === "create") {
-    const rows = z
-      .array(postedSchema)
-      .parse(
-        await api(
-          `${endpoint}/${pullRequest}/comments?per_page=100`,
-          "GET",
-          undefined,
-          signal,
-          account,
-        ),
-      );
-    const matches = rows.filter(
-      (row) => mine(row.user.login) && row.body.includes(marker),
-    );
-    comment =
-      rows.length < 100 &&
-      matches.length === 1 &&
-      digest(matches[0]!.body) === comment.bodyDigest
-        ? {
-            state: "posted",
-            id: matches[0]!.id,
-            bodyDigest: comment.bodyDigest,
-          }
-        : {
-            state: "unknown",
-            reason:
-              "Prior readiness comment outcome is not exactly evidenced; no repost",
-          };
+  const settled = await settleReadinessCommentEvidence(comment, {
+    api,
+    account,
+    repository,
+    pullRequest,
+    marker,
+    signal,
+  });
+  if (settled) {
+    comment = settled;
     next = { ...next, comment };
     persist(next, "native-pr-readiness-comment-reconciled");
     if (comment.state === "unknown") return { readiness, comment: "unknown" };
@@ -595,6 +579,7 @@ export async function runNativePrReadinessStep(
     return { readiness, comment: "current" };
   // An uncertain in-place edit is idempotent and may be repeated with the new body.
   const id = comment?.state === "posted" ? comment.id : comment?.id;
+  const knownNodeId = comment?.nodeId;
   const operation = id ? "update" : "create";
   next = {
     ...next,
@@ -602,6 +587,7 @@ export async function runNativePrReadinessStep(
       state: "reserved",
       operation,
       ...(id ? { id } : {}),
+      ...(knownNodeId ? { nodeId: knownNodeId } : {}),
       bodyDigest,
     },
   };
@@ -650,7 +636,7 @@ export async function runNativePrReadinessStep(
     // its marker next pass, and an uncertain edit is retried idempotently.
     return { readiness, comment: "retry" };
   }
-  const posted = postedSchema.safeParse(response);
+  const posted = postedCommentSchema.safeParse(response);
   if (
     !posted.success ||
     !mine(posted.data.user.login) ||
@@ -658,10 +644,209 @@ export async function runNativePrReadinessStep(
     (id && posted.data.id !== id)
   )
     return terminal("Readiness comment write evidence mismatch; no repost");
+  const writtenNodeId = nodeId.safeParse(posted.data.node_id);
+  const recordedNodeId = writtenNodeId.success
+    ? writtenNodeId.data
+    : knownNodeId;
   next = {
     ...next,
-    comment: { state: "posted", id: posted.data.id, bodyDigest },
+    comment: {
+      state: "posted",
+      id: posted.data.id,
+      ...(recordedNodeId ? { nodeId: recordedNodeId } : {}),
+      bodyDigest,
+    },
   };
   persist(next, "native-pr-readiness-comment-posted");
   return { readiness, comment: operation === "create" ? "posted" : "updated" };
+}
+
+const postedCommentSchema = z.object({
+  id: z.number().int().positive(),
+  node_id: z.string().optional(),
+  body: z.string(),
+  user: z.object({ login: z.string() }),
+});
+
+export const prReadinessCommentMarker = (
+  namespace: string,
+  proposalId: string,
+  pullRequest: number,
+) =>
+  `<!-- sandcastle-pr-readiness:${digest([namespace, proposalId, pullRequest])} -->`;
+
+type ReadinessComment = NonNullable<PrReadinessRetained["comment"]>;
+
+/**
+ * Settles the host comment's identity without writing to GitHub. A lost create
+ * receipt is resolved only by exactly one marked comment from the source
+ * account (otherwise `unknown`, never reposted). A posted comment without a
+ * node ID is backfilled from a verified GET of that exact comment. Returns
+ * `undefined` when nothing changes.
+ */
+async function settleReadinessCommentEvidence(
+  comment: PrReadinessRetained["comment"],
+  options: {
+    api: GithubWorkflowTransport;
+    account: GithubAccountAuthentication;
+    repository: string;
+    pullRequest: number;
+    marker: string;
+    signal: AbortSignal;
+  },
+): Promise<ReadinessComment | undefined> {
+  const { api, account, signal, marker } = options;
+  const endpoint = `repos/${options.repository}/issues`;
+  const mine = (login: string) =>
+    login.toLowerCase() === account.account.toLowerCase();
+  if (comment?.state === "reserved" && comment.operation === "create") {
+    const rows = z
+      .array(postedCommentSchema)
+      .parse(
+        await api(
+          `${endpoint}/${options.pullRequest}/comments?per_page=100`,
+          "GET",
+          undefined,
+          signal,
+          account,
+        ),
+      );
+    const matches = rows.filter(
+      (row) => mine(row.user.login) && row.body.includes(marker),
+    );
+    if (
+      rows.length < 100 &&
+      matches.length === 1 &&
+      digest(matches[0]!.body) === comment.bodyDigest
+    ) {
+      const found = nodeId.safeParse(matches[0]!.node_id);
+      return {
+        state: "posted",
+        id: matches[0]!.id,
+        ...(found.success ? { nodeId: found.data } : {}),
+        bodyDigest: comment.bodyDigest,
+      };
+    }
+    return {
+      state: "unknown",
+      reason:
+        "Prior readiness comment outcome is not exactly evidenced; no repost",
+    };
+  }
+  if (
+    (comment?.state === "posted" ||
+      (comment?.state === "reserved" && comment.operation === "update")) &&
+    comment.id &&
+    !comment.nodeId
+  ) {
+    let row: z.infer<typeof postedCommentSchema>;
+    try {
+      row = postedCommentSchema.parse(
+        await api(
+          `${endpoint}/comments/${comment.id}`,
+          "GET",
+          undefined,
+          signal,
+          account,
+        ),
+      );
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof Error && error.message.includes("(404)"))
+        return {
+          state: "unknown",
+          reason: "Readiness comment was deleted on GitHub; no further writes",
+        };
+      // A transient backfill failure changes nothing; a later pass retries it.
+      return undefined;
+    }
+    const found = nodeId.safeParse(row.node_id);
+    // A comment's ID, author and node ID never change, so a mismatch is final.
+    return row.id === comment.id &&
+      mine(row.user.login) &&
+      row.body.includes(marker) &&
+      found.success
+      ? { ...comment, nodeId: found.data }
+      : {
+          state: "unknown",
+          reason: "Readiness comment identity mismatch; no further writes",
+        };
+  }
+  return undefined;
+}
+
+/**
+ * #120: node IDs of the host's own readiness comment, read from the local
+ * store only. They are passed to the native observer as ignored threads and
+ * are never admitted as reviewer feedback.
+ */
+export function readHostReadinessCommentIds(
+  store: Pick<OrchestrationIntakeStore, "read">,
+  namespace: string,
+  proposalId: string,
+  pullRequest: number,
+): string[] {
+  const parsed = prReadinessRetainedSchema.safeParse(
+    store.read(prReadinessKey(namespace, proposalId, pullRequest)).value,
+  );
+  const comment = parsed.success ? parsed.data.comment : undefined;
+  return comment && comment.state !== "unknown" && comment.nodeId
+    ? [comment.nodeId]
+    : [];
+}
+
+/**
+ * Settles an unresolved readiness comment identity on demand (a lost create
+ * receipt or a missing node ID) and returns the host-owned IDs. GitHub GET
+ * only; used when a native handoff arrives, never on the normal watch path.
+ */
+export async function settleHostReadinessCommentIds(options: {
+  store: OrchestrationIntakeStore;
+  namespace: string;
+  proposalId: string;
+  repository: string;
+  pullRequest: number;
+  api: GithubWorkflowTransport;
+  account: GithubAccountAuthentication;
+  signal: AbortSignal;
+}): Promise<string[]> {
+  const key = prReadinessKey(
+    options.namespace,
+    options.proposalId,
+    options.pullRequest,
+  );
+  const held = options.store.read(key);
+  if (held.value !== null) {
+    const retained = prReadinessRetainedSchema.parse(held.value);
+    const settled = await settleReadinessCommentEvidence(retained.comment, {
+      ...options,
+      marker: prReadinessCommentMarker(
+        options.namespace,
+        options.proposalId,
+        options.pullRequest,
+      ),
+    });
+    if (
+      settled &&
+      !options.store.compareAndSwap(
+        key,
+        held.version,
+        { ...retained, comment: settled },
+        {
+          kind: "native-pr-readiness-comment-reconciled",
+          at: new Date().toISOString(),
+        },
+      )
+    )
+      throw new Error("Readiness record ownership changed");
+    const comment = settled ?? retained.comment;
+    if (comment && comment.state !== "unknown" && !comment.nodeId)
+      throw new Error("Host readiness comment identity is not yet settled");
+  }
+  return readHostReadinessCommentIds(
+    options.store,
+    options.namespace,
+    options.proposalId,
+    options.pullRequest,
+  );
 }

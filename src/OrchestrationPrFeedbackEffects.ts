@@ -74,7 +74,16 @@ export function capturedNativeThreadIds(handoff: Record<string, unknown>) {
       /Thread(?: ID)?:\s*`?((?:PRRT|IC|PRR)_[A-Za-z0-9_-]+)/g,
     ))
       add(match[1]);
+  // #120: the host's own readiness comment is never reviewer feedback.
+  if (Array.isArray(handoff.hostOwnedThreadIds))
+    for (const value of handoff.hostOwnedThreadIds) ids.delete(String(value));
   return [...ids].sort();
+}
+
+/** Every thread ID a native handoff references, before host-owned exclusion. */
+export function referencedNativeThreadIds(handoff: Record<string, unknown>) {
+  const { hostOwnedThreadIds: _hostOwned, ...raw } = handoff;
+  return capturedNativeThreadIds(raw);
 }
 
 export function readNativePrThreadPlan(
