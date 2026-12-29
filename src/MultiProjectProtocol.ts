@@ -90,6 +90,8 @@ export interface OrchestrationHubEvidence {
   checks: OrchestrationCheck[];
   labels: string[];
   diagnostic?: string;
+  /** Named reasons `policiesKnown` is false; absent when unnamed or known. */
+  unknownPolicies?: string[];
 }
 
 export interface OrchestrationTaskState {

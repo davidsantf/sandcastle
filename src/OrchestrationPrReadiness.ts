@@ -222,6 +222,59 @@ export function classifyPrHumanApproval(input: {
   };
 }
 
+export type PrLastPushApproval = {
+  state: "satisfied" | "pending" | "unknown";
+  reason?: string;
+};
+
+const pushActivitySchema = z.object({
+  after: z.string(),
+  activity_type: z.string(),
+  actor: z
+    .object({ id: z.number().int().positive(), type: z.string() })
+    .nullable(),
+});
+
+/**
+ * GitHub "require approval of the most recent reviewable push". The latest
+ * push to the head ref must land exactly on the head, and an authorized human
+ * approval at that head must come from someone other than the pusher. Any
+ * gap in the push evidence is unknown, never satisfied.
+ */
+const reviewablePushes = new Set(["push", "force_push", "branch_creation"]);
+
+export function classifyPrLastPushApproval(input: {
+  activity: unknown;
+  headRevision: string;
+  approvals: readonly { id: number; commitId: string }[];
+}): PrLastPushApproval {
+  const parsed = z.array(pushActivitySchema).safeParse(input.activity);
+  const latest = parsed.success ? parsed.data[0] : undefined;
+  if (
+    !latest ||
+    !reviewablePushes.has(latest.activity_type) ||
+    latest.after !== input.headRevision ||
+    !latest.actor
+  )
+    return {
+      state: "unknown",
+      reason: "latest push to the head is unobservable or not at the head",
+    };
+  const pusher = latest.actor.id;
+  return input.approvals.some(
+    (approval) =>
+      approval.id !== pusher && approval.commitId === input.headRevision,
+  )
+    ? { state: "satisfied" }
+    : {
+        state: "pending",
+        reason: "latest push needs approval from someone other than the pusher",
+      };
+}
+
+/** Hub policies readiness evaluates itself rather than reporting unknown. */
+const readinessEvaluatedPolicies = new Set(["last-push-approval"]);
+
 const localValidationSchema = z.object({
   revision: z.string(),
   commandsDigest: z.string().min(1),
@@ -299,6 +352,8 @@ export interface PrReadinessInput {
   } | null;
   checks: OrchestrationHubEvidence | null;
   humanApproval: ReturnType<typeof classifyPrHumanApproval>;
+  /** Required when the hub names `last-push-approval` as an unknown policy. */
+  lastPushApproval?: PrLastPushApproval;
   localValidation: unknown;
   agentEvidence?: readonly unknown[];
   expectations?: PrReadinessExpectations;
@@ -355,13 +410,38 @@ export function evaluatePrReadiness(
   let required: string[] = [];
   let conflicts: string[] = [];
   const hub = input.checks;
-  if (!hub || !hub.policiesKnown || !head || hub.revision !== head)
+  const unknownPolicies = hub?.policiesKnown
+    ? []
+    : (hub?.unknownPolicies ?? []);
+  const unevaluated = unknownPolicies.filter(
+    (name) => !readinessEvaluatedPolicies.has(name),
+  );
+  if (
+    !hub ||
+    (!hub.policiesKnown && !unknownPolicies.length) ||
+    !head ||
+    hub.revision !== head
+  )
     reasons.unknown.push(
       hub?.diagnostic
         ? `required checks unknown: ${hub.diagnostic}`
         : "required checks or repository policy unknown",
     );
+  else if (unevaluated.length)
+    reasons.unknown.push(
+      `repository policy not evaluated: ${unevaluated.join(", ")}`,
+    );
   else {
+    if (unknownPolicies.includes("last-push-approval")) {
+      const lastPush = input.lastPushApproval ?? {
+        state: "unknown" as const,
+        reason: "latest push approval not observed",
+      };
+      if (lastPush.state === "unknown")
+        reasons.unknown.push(lastPush.reason ?? "latest push approval unknown");
+      else if (lastPush.state === "pending")
+        reasons.pending.push(lastPush.reason ?? "latest push approval pending");
+    }
     if (humanStop(hub.labels))
       reasons.blocked.push("hub requires human intervention");
     // The human gate is evaluated above; never reuse the hub's weaker review count.
@@ -371,6 +451,8 @@ export function evaluatePrReadiness(
       const result = evaluateOrchestrationChecks(
         {
           ...hub,
+          // Every named unknown policy was evaluated above.
+          policiesKnown: true,
           required,
           checks: hub.checks.filter((check) => check.name !== "policy:reviews"),
         },
@@ -661,14 +743,43 @@ async function readOnce(
         approvals: [],
         reason: "pull request unobservable",
       };
+  let pushActivity: unknown = null;
+  if (
+    pr &&
+    headRepository &&
+    checks?.unknownPolicies?.includes("last-push-approval")
+  )
+    try {
+      pushActivity = await transport(
+        `/repos/${headRepository}/activity?ref=${encodeURIComponent(`refs/heads/${pr.headRef}`)}&direction=desc&per_page=1`,
+        signal,
+      );
+    } catch {
+      pushActivity = null;
+    }
+  const lastPushApproval = pr
+    ? classifyPrLastPushApproval({
+        activity: pushActivity,
+        headRevision: pr.headRevision,
+        approvals: humanApproval.approvals,
+      })
+    : undefined;
   const fingerprint = digest({
     pr,
     checks,
     reviews,
     configuredCount,
     authorization,
+    pushActivity,
   });
-  return { pr, headRepository, checks, humanApproval, fingerprint };
+  return {
+    pr,
+    headRepository,
+    checks,
+    humanApproval,
+    lastPushApproval,
+    fingerprint,
+  };
 }
 
 /**
@@ -733,6 +844,7 @@ export async function observeGitHubPrReadiness(options: {
     pr: second.pr,
     checks: second.checks,
     humanApproval: second.humanApproval,
+    lastPushApproval: second.lastPushApproval,
     localValidation: options.localValidation,
     agentEvidence:
       modelBinding === undefined || modelBound

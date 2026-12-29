@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { OrchestrationProject } from "./MultiProjectProtocol.js";
 import {
   classifyPrHumanApproval,
+  classifyPrLastPushApproval,
   evaluatePrReadiness,
   failBeforeFixReadinessEvidence,
   isPrReadinessCurrent,
@@ -48,6 +49,9 @@ interface World {
   checkConclusion: string;
   protection: Record<string, unknown>;
   permission: Record<string, string>;
+  headRepo?: string;
+  rules?: unknown[];
+  pushActivity?: unknown;
 }
 const world = (overrides: Partial<World> = {}): World => ({
   head,
@@ -74,13 +78,21 @@ const github = (initial: World, between?: (world: World) => void) => {
       return {
         state: state.state,
         merged: false,
-        head: { sha: state.head, ref: "work/one" },
+        head: {
+          sha: state.head,
+          ref: "work/one",
+          ...(state.headRepo ? { repo: { full_name: state.headRepo } } : {}),
+        },
         base: { ref: "main" },
         user: author,
       };
     }
     if (url.includes("/protection")) return state.protection;
-    if (url.includes("/rules/")) return [];
+    if (url.includes("/rules/")) return state.rules ?? [];
+    if (url.includes("/activity?")) {
+      if (state.pushActivity === undefined) throw new Error("HTTP 404");
+      return state.pushActivity;
+    }
     if (url.includes("/check-runs")) return { total_count: 0, check_runs: [] };
     if (url.includes("/status?")) return { statuses: [] };
     if (url.includes("/issues/")) return { labels: [] };
@@ -391,6 +403,147 @@ describe("exact-head PR readiness", () => {
         humanApproval: { state: "approved", requiredCount: 1, approvals: [] },
         localValidation: validation(),
         observationDigest: null,
+      }).state,
+    ).toBe("unknown");
+  });
+});
+
+describe("latest-push approval and named unknown policies", () => {
+  const push = (actor: { id: number; type: string } | null, after = head) => [
+    { id: 1, after, activity_type: "push", actor },
+  ];
+  const lastPushWorld = (overrides: Partial<World> = {}) =>
+    world({
+      headRepo: "fork/repo",
+      protection: {
+        required_status_checks: { contexts: [], checks: [] },
+        required_pull_request_reviews: {
+          required_approving_review_count: 1,
+          require_last_push_approval: true,
+        },
+      },
+      ...overrides,
+    });
+
+  it("is ready when a human other than the pusher approves the head", async () => {
+    const transport = github(lastPushWorld({ pushActivity: push(bot) }));
+    const record = await observe(transport);
+    expect(record.state).toBe("ready");
+    // The push is read from the head repository, GET-only, newest first.
+    expect(
+      transport.mock.calls.filter(([url]) => url.includes("/activity?")),
+    ).toEqual(
+      Array(2).fill([
+        "/repos/fork/repo/activity?ref=refs%2Fheads%2Fwork%2Fone&direction=desc&per_page=1",
+        expect.anything(),
+      ]),
+    );
+  });
+
+  it("never counts the pusher's own approval", async () => {
+    const record = await observe(
+      github(lastPushWorld({ pushActivity: push(human) })),
+    );
+    expect(record.state).toBe("pending");
+    expect(record.humanApproval.state).toBe("approved");
+    expect(record.reasons).toContain(
+      "latest push needs approval from someone other than the pusher",
+    );
+  });
+
+  it.each([
+    ["unobservable activity", undefined],
+    ["a push to another revision", push(bot, stale)],
+    ["an unknown pusher", push(null)],
+    ["no push", []],
+  ])("is unknown on %s", async (_, pushActivity) => {
+    const record = await observe(github(lastPushWorld({ pushActivity })));
+    expect(record.state).toBe("unknown");
+    expect(record.reasons).toContain(
+      "latest push to the head is unobservable or not at the head",
+    );
+  });
+
+  it("is unknown without a bound head repository", async () => {
+    const record = await observe(
+      github(lastPushWorld({ headRepo: undefined, pushActivity: push(bot) })),
+    );
+    expect(record.state).toBe("unknown");
+  });
+
+  it("is stale when a push lands between reads", async () => {
+    const record = await observe(
+      github(lastPushWorld({ pushActivity: push(bot) }), (w) => {
+        w.pushActivity = push(author);
+      }),
+    );
+    expect(record.state).toBe("stale");
+  });
+
+  it("names policies readiness does not evaluate, including code owners", async () => {
+    const record = await observe(
+      github(
+        lastPushWorld({
+          pushActivity: push(bot),
+          protection: {
+            required_status_checks: { contexts: [], checks: [] },
+            required_pull_request_reviews: {
+              required_approving_review_count: 1,
+              require_code_owner_reviews: true,
+              require_last_push_approval: true,
+            },
+            required_linear_history: { enabled: true },
+          },
+          rules: [{ type: "merge_queue", parameters: {} }],
+        }),
+      ),
+    );
+    expect(record.state).toBe("unknown");
+    expect(record.reasons).toContain(
+      "repository policy not evaluated: code-owner-review, linear-history, rule:merge_queue",
+    );
+  });
+
+  it("keeps policiesKnown false for other hub consumers", async () => {
+    const { createGitHubOrchestrationHub } =
+      await import("./MultiProjectHubs.js");
+    const evidence = await createGitHubOrchestrationHub(
+      github(lastPushWorld({ pushActivity: push(bot) })),
+    )(project, signal());
+    expect(evidence).toMatchObject({
+      policiesKnown: false,
+      unknownPolicies: ["last-push-approval"],
+    });
+  });
+
+  it("classifies the latest push purely", () => {
+    const approvals = [{ id: 2, commitId: head }];
+    expect(
+      classifyPrLastPushApproval({
+        activity: push({ id: 3, type: "User" }),
+        headRevision: head,
+        approvals,
+      }).state,
+    ).toBe("satisfied");
+    expect(
+      classifyPrLastPushApproval({
+        activity: push({ id: 3, type: "User" }),
+        headRevision: head,
+        approvals: [{ id: 2, commitId: stale }],
+      }).state,
+    ).toBe("pending");
+    expect(
+      classifyPrLastPushApproval({
+        activity: [{ ...push(bot)[0], activity_type: "force_push" }],
+        headRevision: head,
+        approvals,
+      }).state,
+    ).toBe("satisfied");
+    expect(
+      classifyPrLastPushApproval({
+        activity: [{ ...push(bot)[0], activity_type: "pr_merge" }],
+        headRevision: head,
+        approvals,
       }).state,
     ).toBe("unknown");
   });

@@ -229,13 +229,20 @@ export function createGitHubOrchestrationHub(
           if (!checks.some((c) => c.context === context)) addRequired(context);
       }
       let known = true;
-      if (
-        [
-          protection.required_conversation_resolution,
-          protection.required_linear_history,
-        ].some((policy) => policy && obj(policy).enabled === true)
-      )
+      // Names why policies are unknown so readiness can report or evaluate them.
+      const unknownPolicies = new Set<string>();
+      const unknownPolicy = (name: string): void => {
         known = false;
+        unknownPolicies.add(name);
+      };
+      for (const [name, policy] of [
+        [
+          "conversation-resolution",
+          protection.required_conversation_resolution,
+        ],
+        ["linear-history", protection.required_linear_history],
+      ] as const)
+        if (policy && obj(policy).enabled === true) unknownPolicy(name);
       for (const rule of rules) {
         if (rule.type === "required_status_checks") {
           for (const check of rows(obj(rule.parameters).required_status_checks))
@@ -250,7 +257,7 @@ export function createGitHubOrchestrationHub(
             str(rule.type),
           )
         )
-          known = false;
+          unknownPolicy(`rule:${str(rule.type)}`);
       }
       const checkResult = obj(checksValue);
       const statusResult = obj(statusValue);
@@ -261,7 +268,7 @@ export function createGitHubOrchestrationHub(
         Number(checkResult.total_count) > runs.length ||
         statuses.length >= 100
       )
-        known = false;
+        unknownPolicy("check-pagination");
       const checks: OrchestrationCheck[] = [];
       for (const [name, requirement] of requirements) {
         const candidates = runs.filter(
@@ -351,7 +358,7 @@ export function createGitHubOrchestrationHub(
           reviewPolicy?.require_code_owner_reviews === true ||
           reviewRules.some((p) => p.require_code_owner_review === true)
         )
-          known = false;
+          unknownPolicy("code-owner-review");
         const requiredCount = Math.max(
           Number(reviewPolicy?.required_approving_review_count ?? 0),
           ...reviewRules.map((p) =>
@@ -359,14 +366,14 @@ export function createGitHubOrchestrationHub(
           ),
         );
         if (!Number.isSafeInteger(requiredCount) || requiredCount <= 0)
-          known = false;
+          unknownPolicy("review-count");
         const reviews = rows(
           await transport(
             `${base}/pulls/${project.hub.pullRequest}/reviews?per_page=100`,
             signal,
           ),
         );
-        if (reviews.length >= 100) known = false;
+        if (reviews.length >= 100) unknownPolicy("review-pagination");
         // Only decisive reviews replace a reviewer's state; COMMENTED never masks one.
         const latest = new Map<string, Record<string, unknown>>();
         for (const review of reviews.sort(
@@ -403,7 +410,7 @@ export function createGitHubOrchestrationHub(
           reviewPolicy?.require_last_push_approval === true ||
           reviewRules.some((p) => p.require_last_push_approval === true)
         )
-          known = false;
+          unknownPolicy("last-push-approval");
       }
       const labels = rows(obj(issueValue).labels).map((label) =>
         str(label.name),
@@ -414,6 +421,9 @@ export function createGitHubOrchestrationHub(
         required: [...requirements.keys()],
         checks,
         labels,
+        ...(unknownPolicies.size
+          ? { unknownPolicies: [...unknownPolicies].sort() }
+          : {}),
       };
     } catch {
       // Unknown is explicit and persisted by the host, never success-shaped.
