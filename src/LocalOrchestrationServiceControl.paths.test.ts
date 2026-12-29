@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -150,5 +152,77 @@ describe.skipIf(process.platform !== "win32")(
         [path.basename(descriptor), "elsewhere.json"].sort(),
       );
     }, 30_000);
+
+    describe.skipIf(longPathsEnabled())(
+      "long control directories (LongPathsEnabled off; enabled hosts unqualified)",
+      () => {
+        const longDirectory = () => {
+          const directory = path.join(
+            root(),
+            ...Array.from(
+              { length: 6 },
+              (_, index) => `segment-${index}-${"x".repeat(40)}`,
+            ),
+            "controls",
+          );
+          expect(directory.length).toBeGreaterThan(260);
+          return directory;
+        };
+
+        it("refuses to create a missing long control directory", async () => {
+          const directory = longDirectory();
+          const { handle, workspaceId } = await service();
+          const options = { directory, workspaceId };
+          await expect(
+            startLocalOrchestrationControlChannel(handle, options),
+          ).rejects.toThrow("control-directory-creation-failed");
+          await expect(
+            sendLocalOrchestrationControl(options, { action: "status" }),
+          ).rejects.toThrow("control-directory-creation-failed");
+          expect(existsSync(directory)).toBe(false);
+        }, 30_000);
+
+        it("refuses an existing owner-only long control directory without writing", async () => {
+          const directory = longDirectory();
+          mkdirSync(directory, { recursive: true });
+          const user = execFileSync("whoami", { encoding: "utf8" }).trim();
+          execFileSync("icacls", [
+            `\\\\?\\${directory}`,
+            "/inheritance:r",
+            "/grant:r",
+            `${user}:(OI)(CI)F`,
+          ]);
+          const { handle, workspaceId } = await service();
+          const options = { directory, workspaceId };
+          await expect(
+            startLocalOrchestrationControlChannel(handle, options),
+          ).rejects.toThrow("control-path-privacy-unverified");
+          await expect(
+            sendLocalOrchestrationControl(options, { action: "status" }),
+          ).rejects.toThrow("control-path-privacy-unverified");
+          expect(readdirSync(directory)).toEqual([]);
+        }, 30_000);
+      },
+    );
   },
 );
+
+function longPathsEnabled(): boolean {
+  if (process.platform !== "win32") return false;
+  try {
+    return /LongPathsEnabled\s+REG_DWORD\s+0x0*1\b/.test(
+      execFileSync(
+        "reg",
+        [
+          "query",
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
+          "/v",
+          "LongPathsEnabled",
+        ],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+      ),
+    );
+  } catch {
+    return false;
+  }
+}
