@@ -637,6 +637,18 @@ export async function run(
     agentProviderEnv: provider.env,
     sandboxProviderEnv: options.sandbox.env,
   });
+  if (expectedHeadBranch !== undefined) {
+    const redirect = [...Object.keys(process.env), ...Object.keys(env)].find(
+      (key) =>
+        /^(GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_NAMESPACE)$/i.test(
+          key,
+        ),
+    );
+    if (redirect)
+      throw new Error(
+        `expectedHeadBranch cannot be used with a Git context override (${redirect})`,
+      );
+  }
 
   // Always capture the host's current branch for the TARGET_BRANCH built-in
   // prompt argument. When using a temp branch, it also prefixes the log filename.

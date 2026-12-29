@@ -1348,19 +1348,18 @@ describe("buildStructuredOutputRetryFeedback", () => {
 
 describe("guarded head-mode resume", () => {
   const wrongBranch = "not checked out in the sandbox worktree";
+  const wrongCheckout = "Could not verify the authorized sandbox worktree";
   it.each([
-    [
-      "different checkout",
-      0,
-      0,
-      0,
-      "Could not verify the authorized sandbox worktree",
-    ],
+    ["different checkout", 0, 0, 0, wrongCheckout],
+    ["different Git directory", 0, 0, 0, wrongCheckout],
+    ["different common Git directory", 0, 0, 0, wrongCheckout],
+    ["configured Git override", 0, 0, 0, "Git context override (GIT_DIR)"],
     ["before resume", 0, 0, 0, wrongBranch],
     ["before launch", 1, 0, 0, wrongBranch],
     ["after launch", 1, 1, 0, wrongBranch],
     ["during capture", 1, 1, 1, wrongBranch],
     ["replacement session", 1, 1, 0, "did not report the retained session"],
+    ["linked worktree", 1, 1, 1, undefined],
     ["no change", 1, 1, 1, undefined],
   ] as const)(
     "guards the worktree and session: %s",
@@ -1368,10 +1367,12 @@ describe("guarded head-mode resume", () => {
       const root = mkdtempSync(join(tmpdir(), "sandcastle-rework-head-"));
       const cwd = join(root, "authorized");
       try {
-        mkdirSync(cwd);
+        const linked = change === "linked worktree";
+        const repo = linked ? join(root, "original") : cwd;
+        mkdirSync(repo);
         const git = (...args: string[]) =>
-          execFileSync("git", args, { cwd, stdio: "pipe" });
-        git("init", "-b", "retained");
+          execFileSync("git", args, { cwd: repo, stdio: "pipe" });
+        git("init", "-b", linked ? "main" : "retained");
         git(
           "-c",
           "user.name=Test",
@@ -1382,11 +1383,24 @@ describe("guarded head-mode resume", () => {
           "-m",
           "retained branch",
         );
+        if (linked) git("worktree", "add", "-b", "retained", cwd);
         git("branch", "different");
-        const sandboxCwd =
-          change === "different checkout" ? join(root, "other") : cwd;
-        if (sandboxCwd !== cwd)
-          git("clone", "--branch", "retained", cwd, sandboxCwd);
+        const other = join(root, "other");
+        const sandboxCwd = change === "different checkout" ? other : cwd;
+        if (
+          change.startsWith("different") ||
+          change === "configured Git override"
+        )
+          git("clone", "--branch", "retained", cwd, other);
+        const otherGitDir = join(other, ".git");
+        const sandboxEnv = {
+          ...process.env,
+          ...(change === "different Git directory"
+            ? { GIT_DIR: otherGitDir, GIT_WORK_TREE: cwd }
+            : change === "different common Git directory"
+              ? { GIT_COMMON_DIR: otherGitDir }
+              : {}),
+        };
         const base = claudeCode("test-model");
         const resumeIntoSandbox = vi.fn(async () => {});
         const captureToHost = vi.fn(async () => {});
@@ -1411,6 +1425,10 @@ describe("guarded head-mode resume", () => {
         const launch = vi.fn();
         const sandbox = createBindMountSandboxProvider({
           name: "stub",
+          env:
+            change === "configured Git override"
+              ? { GIT_DIR: otherGitDir }
+              : undefined,
           create: async () => {
             if (change === "before resume") switchBranch();
             return {
@@ -1434,21 +1452,24 @@ describe("guarded head-mode resume", () => {
                   );
                   if (change === "after launch") switchBranch();
                 }
-                const probe =
-                  /^git(?: -C "([^"]+)")? symbolic-ref --quiet HEAD$/.exec(
-                    command,
-                  );
-                if (probe) {
-                  const result = spawnSync(
-                    "git",
-                    [
-                      ...(probe[1] ? ["-C", probe[1]] : []),
+                const args = command.endsWith("symbolic-ref --quiet HEAD")
+                  ? [
+                      ...[...command.matchAll(/-C "([^"]+)"/g)].flatMap(
+                        ([, path]) => ["-C", path!],
+                      ),
                       "symbolic-ref",
                       "--quiet",
                       "HEAD",
-                    ],
-                    { cwd: sandboxCwd, encoding: "utf8" },
-                  );
+                    ]
+                  : command.startsWith("git rev-parse --path-format=absolute ")
+                    ? command.slice("git ".length).split(" ")
+                    : undefined;
+                if (args) {
+                  const result = spawnSync("git", args, {
+                    cwd: sandboxCwd,
+                    env: sandboxEnv,
+                    encoding: "utf8",
+                  });
                   if (result.error) throw result.error;
                   return {
                     stdout: result.stdout,
@@ -1484,11 +1505,24 @@ describe("guarded head-mode resume", () => {
         expect(resumeIntoSandbox).toHaveBeenCalledTimes(resumeCalls);
         expect(launch).toHaveBeenCalledTimes(agentCalls);
         expect(captureToHost).toHaveBeenCalledTimes(captureCalls);
-        expect(
-          readdirSync(cwd).filter((entry) =>
-            entry.startsWith(".sandcastle-head-"),
-          ),
-        ).toEqual([]);
+        const gitDirectories = execFileSync(
+          "git",
+          [
+            "rev-parse",
+            "--path-format=absolute",
+            "--absolute-git-dir",
+            "--git-common-dir",
+          ],
+          { cwd, encoding: "utf8" },
+        )
+          .trimEnd()
+          .split(/\r?\n/);
+        for (const dir of [cwd, ...gitDirectories])
+          expect(
+            readdirSync(dir).filter((entry) =>
+              entry.startsWith(".sandcastle-head-"),
+            ),
+          ).toEqual([]);
       } finally {
         rmSync(root, { force: true, recursive: true });
       }

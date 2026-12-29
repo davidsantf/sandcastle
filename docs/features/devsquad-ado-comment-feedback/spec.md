@@ -59,8 +59,9 @@ them through the existing guarded checkpoints and dispatch. A resume-capable
 execution seam must use the existing branch and session without forking or
 mutating the PR. The default seam uses a resumable profile in head mode and
 requires the existing checkout and host session. It checks the actual mounted
-worktree and its branch before session transfer, before dispatch, and before
-reporting success; it rejects a mismatched session before capturing it.
+worktree, its Git metadata, and branch before session transfer, before
+dispatch, and before reporting success. It rejects Git context overrides and
+a mismatched session before capturing it.
 Verify reported branch and session before recording a terminal outcome;
 mismatched output leaves the occurrence consumed. Recovery verifies the original intent and receipt without
 requiring current references to match a completed attempt. No ledger schema
