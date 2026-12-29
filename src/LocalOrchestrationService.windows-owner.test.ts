@@ -190,6 +190,20 @@ describe.runIf(process.platform === "win32")(
       expect(f.journal()).toEqual(before);
     });
 
+    it("refuses to take over a foreign-host owner even when its PID is dead locally", async () => {
+      const f = fixture();
+      const pid = liveChild();
+      const child = children.at(-1)!;
+      child.kill();
+      await exited(child);
+      f.record({ pid, hostname: "r1e-foreign-host", state: "active" });
+      const before = f.journal();
+      await expect(f.pass()).rejects.toThrow(
+        "service-already-owned: foreign-host owner",
+      );
+      expect(f.journal()).toEqual(before);
+    });
+
     it("rejects a malformed lock identity as invalid ownership", () => {
       const f = fixture();
       f.record({
