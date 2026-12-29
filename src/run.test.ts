@@ -5,6 +5,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
@@ -1347,6 +1348,109 @@ describe("buildStructuredOutputRetryFeedback", () => {
 // ---------------------------------------------------------------------------
 // Structured output retry — end-to-end (issue #825)
 // ---------------------------------------------------------------------------
+
+describe("guarded head-mode resume", () => {
+  it.each([
+    ["before resume", 0, 0],
+    ["before launch", 1, 0],
+    ["after launch", 1, 1],
+    ["never", 1, 1],
+  ] as const)(
+    "checks the sandbox checkout when it changes %s",
+    async (change, resumeCalls, agentCalls) => {
+      const cwd = mkdtempSync(join(tmpdir(), "sandcastle-rework-head-"));
+      try {
+        const git = (...args: string[]) =>
+          execFileSync("git", args, { cwd, stdio: "pipe" });
+        git("init", "-b", "retained");
+        git(
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.test",
+          "commit",
+          "--allow-empty",
+          "-m",
+          "retained branch",
+        );
+        const base = claudeCode("test-model");
+        const resumeIntoSandbox = vi.fn(async () => {});
+        const captureToHost = vi.fn(async () => {});
+        const agent = {
+          ...base,
+          sessionStorage: {
+            ...base.sessionStorage,
+            existsOnHost: async () => true,
+            resumeIntoSandbox,
+            captureToHost,
+          },
+        };
+        let observed = "retained";
+        const launch = vi.fn();
+        const sandbox = createBindMountSandboxProvider({
+          name: "stub",
+          create: async () => {
+            if (change === "before resume") observed = "different";
+            return {
+              worktreePath: cwd,
+              exec: async (command, options) => {
+                if (options?.onLine) {
+                  launch();
+                  options.onLine(
+                    '{"type":"system","subtype":"init","session_id":"retained-session"}',
+                  );
+                  options.onLine(
+                    '{"type":"result","result":"<promise>COMPLETE</promise>"}',
+                  );
+                  if (change === "after launch") observed = "different";
+                }
+                return {
+                  stdout:
+                    command === "git symbolic-ref --quiet HEAD"
+                      ? `refs/heads/${observed}`
+                      : "",
+                  stderr: "",
+                  exitCode: 0,
+                };
+              },
+              copyFileIn: async () => {},
+              copyFileOut: async () => {},
+              close: async () => {},
+            };
+          },
+        });
+        if (change === "before launch")
+          resumeIntoSandbox.mockImplementationOnce(async () => {
+            observed = "different";
+          });
+        const result = run({
+          agent,
+          sandbox,
+          cwd,
+          prompt: "continue retained work",
+          maxIterations: 1,
+          branchStrategy: { type: "head" },
+          expectedHeadBranch: "retained",
+          resumeSession: "retained-session",
+          logging: { type: "file", path: join(cwd, "rework.log") },
+        });
+        if (change === "never")
+          await expect(result).resolves.toMatchObject({
+            branch: "retained",
+            iterations: [{ sessionId: "retained-session" }],
+          });
+        else
+          await expect(result).rejects.toThrow(
+            "not checked out in the sandbox worktree",
+          );
+        expect(resumeIntoSandbox).toHaveBeenCalledTimes(resumeCalls);
+        expect(launch).toHaveBeenCalledTimes(agentCalls);
+      } finally {
+        rmSync(cwd, { force: true, recursive: true });
+      }
+    },
+  );
+});
 
 describe("output.maxRetries end-to-end", () => {
   let consoleSpy: ReturnType<typeof vi.spyOn>;

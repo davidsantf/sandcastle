@@ -1,12 +1,10 @@
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { Effect } from "effect";
 import { describe, expect, it, vi } from "vitest";
 import { pi } from "./AgentProvider.js";
 import { run } from "./run.js";
 import { noSandbox } from "./sandboxes/no-sandbox.js";
-import { getCurrentBranch } from "./WorktreeManager.js";
 import {
   buildDevSquadSandcastleImplementationPrompt,
   defaultDevSquadSandcastleExecutionSeam,
@@ -17,10 +15,6 @@ import {
 
 vi.mock("./run.js", () => ({
   run: vi.fn(),
-}));
-vi.mock("./WorktreeManager.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("./WorktreeManager.js")>()),
-  getCurrentBranch: vi.fn(),
 }));
 
 const withTempBoundaryFixture = <T>(
@@ -500,7 +494,6 @@ describe("runDevSquadSandcastleExecution", () => {
       sessionId: "retained-session",
       pullRequest: { id: "opaque", url: null },
     };
-    vi.mocked(getCurrentBranch).mockReturnValueOnce(Effect.succeed(branch));
     vi.mocked(run).mockResolvedValueOnce({
       branch,
       commits: [],
@@ -519,11 +512,11 @@ describe("runDevSquadSandcastleExecution", () => {
       branch,
       logs: { sessionId: rework.sessionId },
     });
-    expect(getCurrentBranch).toHaveBeenCalledWith(input.repo.worktreePath);
     expect(run).toHaveBeenLastCalledWith(
       expect.objectContaining({
         cwd: input.repo.worktreePath,
         branchStrategy: { type: "head" },
+        expectedHeadBranch: branch,
         maxIterations: 1,
         resumeSession: rework.sessionId,
         forkSession: false,
@@ -531,11 +524,13 @@ describe("runDevSquadSandcastleExecution", () => {
     );
   });
 
-  it("does not launch the default runner when the existing worktree has a different branch", async () => {
-    const calls = vi.mocked(run).mock.calls.length;
-    vi.mocked(getCurrentBranch).mockReturnValueOnce(
-      Effect.succeed("other-branch"),
-    );
+  it("rejects a different branch reported by the default runner", async () => {
+    vi.mocked(run).mockResolvedValueOnce({
+      branch: "other-branch",
+      commits: [],
+      stdout: "done",
+      iterations: [{ sessionId: "retained-session" }],
+    } as Awaited<ReturnType<typeof run>>);
     const runValidationCommand = vi.fn(async () => ({ exitCode: 0 }));
     const input = request({
       rework: {
@@ -549,9 +544,10 @@ describe("runDevSquadSandcastleExecution", () => {
       await runDevSquadSandcastleExecution(input, { runValidationCommand }),
     ).toMatchObject({
       status: "execution-failed",
-      failure: { message: expect.stringContaining("not checked out") },
+      failure: {
+        message: expect.stringContaining("retained branch and session"),
+      },
     });
-    expect(run).toHaveBeenCalledTimes(calls);
     expect(runValidationCommand).not.toHaveBeenCalled();
   });
 

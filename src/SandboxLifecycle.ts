@@ -145,6 +145,7 @@ export interface SandboxLifecycleOptions {
   readonly sandboxRepoDir: string;
   readonly hooks?: SandboxHooks;
   readonly branch?: string;
+  readonly expectedHeadBranch?: string;
   /** Host-side path to the worktree directory. Required when sandboxRepoDir
    *  is a sandbox path that doesn't exist on the host (e.g. /home/agent/workspace). */
   readonly hostWorktreePath?: string;
@@ -167,6 +168,10 @@ export interface SandboxContext {
   readonly sandbox: SandboxService;
   readonly sandboxRepoDir: string;
   readonly baseHead: string;
+  readonly verifyExpectedBranch?: () => Effect.Effect<
+    string,
+    ExecError | GitSetupTimeoutError
+  >;
 }
 
 export interface SandboxLifecycleResult<A> {
@@ -188,6 +193,33 @@ export const withSandboxLifecycle = <A>(
     // Resolve effective timeouts, falling back to the built-in defaults.
     const gitSetupTimeoutMs =
       options.timeouts?.gitSetupMs ?? GIT_SETUP_TIMEOUT_MS;
+    const expectedHeadBranch = options.expectedHeadBranch;
+    const branchCommand = "git symbolic-ref --quiet HEAD";
+    const verifyExpectedBranch =
+      expectedHeadBranch === undefined
+        ? undefined
+        : () =>
+            Effect.gen(function* () {
+              const { stdout } = yield* execOkWithGitTimeout(
+                sandbox,
+                branchCommand,
+                gitSetupTimeoutMs,
+                { cwd: sandboxRepoDir },
+              );
+              const observed = stdout.trim();
+              if (observed !== `refs/heads/${expectedHeadBranch}`)
+                return yield* new ExecError({
+                  command: branchCommand,
+                  message:
+                    "The requested branch is not checked out in the sandbox worktree",
+                });
+              return observed.slice("refs/heads/".length);
+            });
+    if (expectedHeadBranch !== undefined && branch !== expectedHeadBranch)
+      return yield* new ExecError({
+        command: branchCommand,
+        message: "Sandbox lifecycle is not bound to the requested head branch",
+      });
     const commitCollectionTimeoutMs =
       options.timeouts?.commitCollectionMs ?? COMMIT_COLLECTION_TIMEOUT_MS;
     const mergeToHostTimeoutMs =
@@ -380,7 +412,13 @@ export const withSandboxLifecycle = <A>(
     });
 
     // Run the caller's work
-    const result = yield* work({ sandbox, sandboxRepoDir, baseHead });
+    if (verifyExpectedBranch) yield* verifyExpectedBranch();
+    const result = yield* work({
+      sandbox,
+      sandboxRepoDir,
+      baseHead,
+      verifyExpectedBranch,
+    });
 
     // Sync changes from sandbox to host worktree (isolated sandbox only).
     // The count resolves the base from the same sandbox-owned ref `syncOut`
@@ -537,7 +575,9 @@ export const withSandboxLifecycle = <A>(
         ),
       );
 
-      finalBranch = targetBranch;
+      finalBranch = verifyExpectedBranch
+        ? yield* verifyExpectedBranch()
+        : targetBranch;
     }
 
     return { result, branch: finalBranch, commits };

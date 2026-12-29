@@ -1,8 +1,6 @@
 import { realpathSync } from "node:fs";
 import path from "node:path";
-import { Effect } from "effect";
 import { run } from "./run.js";
-import { getCurrentBranch } from "./WorktreeManager.js";
 import type { AgentProvider } from "./AgentProvider.js";
 import type { LoggingOption, RunResult, Timeouts } from "./run.js";
 import type { BranchStrategy, SandboxProvider } from "./SandboxProvider.js";
@@ -698,22 +696,14 @@ export const defaultDevSquadSandcastleExecutionSeam: DevSquadSandcastleExecution
     }
 
     const rework = request.rework;
-    if (rework) {
-      if (!canResumeWithSandcastle(request))
-        throw new Error(
-          "Sandcastle profile does not support same-branch session resume",
-        );
-      const currentBranch = await Effect.runPromise(
-        getCurrentBranch(request.repo.worktreePath),
+    if (
+      rework &&
+      (!canResumeWithSandcastle(request) ||
+        rework.branch !== request.branch.sourceBranch)
+    )
+      throw new Error(
+        "Sandcastle profile does not support resume on the requested source branch",
       );
-      if (
-        currentBranch !== rework.branch ||
-        rework.branch !== request.branch.sourceBranch
-      )
-        throw new Error(
-          "The requested rework branch is not checked out in the bound worktree",
-        );
-    }
     const branchStrategy: BranchStrategy | undefined = rework
       ? { type: "head" }
       : request.sandcastle.branchStrategy;
@@ -731,7 +721,11 @@ export const defaultDevSquadSandcastleExecutionSeam: DevSquadSandcastleExecution
       prompt,
       maxIterations: rework ? 1 : request.bounds?.maxIterations,
       ...(rework
-        ? { resumeSession: rework.sessionId, forkSession: false }
+        ? {
+            resumeSession: rework.sessionId,
+            forkSession: false,
+            expectedHeadBranch: rework.branch,
+          }
         : {}),
       idleTimeoutSeconds: request.bounds?.idleTimeoutSeconds,
       completionTimeoutSeconds: request.bounds?.completionTimeoutSeconds,

@@ -231,7 +231,12 @@ export async function runDevSquadAdoPhase(
     const verifyDesign = dependencies.verifyDesignAuthorization;
     const verifyTarget = dependencies.verifyCurrentTarget;
     const prepare = dependencies.prepare;
-    const executionOptions = { ...dependencies.execution };
+    const execution = dependencies.execution;
+    const executionOptions = {
+      execute: execution?.execute,
+      resume: execution?.resume,
+      runValidationCommand: execution?.runValidationCommand,
+    };
     const validate = executionOptions.runValidationCommand;
     const sandcastle = dependencies.sandcastle;
     const rework = input.feedback?.rework;
