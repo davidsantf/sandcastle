@@ -25,6 +25,7 @@ import {
   exactFeedbackControl,
   feedbackControlStatusAllowed,
   isFeedbackRoutePhase,
+  parseFeedbackPhaseCommand,
   routeDevSquadAdoFeedbackPhase,
   type DevSquadAdoFeedbackRouteInput,
 } from "./DevSquadAdoFeedbackRouting.js";
@@ -281,12 +282,26 @@ export async function runDevSquadAdoCommentFeedback(
       controlComment && exactFeedbackControl(controlComment.body);
     const pendingDesign =
       input.selection.expected.status === "pending-approval";
-    let selectedPhase = prepared.selectedPhase;
+    const phaseRoutingSupported =
+      isFeedbackRoutePhase(input.selection.expected.phase) &&
+      isRouteStatus(input.selection.expected.status);
     if (
-      rawControl ||
-      (isFeedbackRoutePhase(input.selection.expected.phase) &&
-        isRouteStatus(input.selection.expected.status))
-    ) {
+      !rawControl &&
+      !phaseRoutingSupported &&
+      (parseFeedbackPhaseCommand(normalized.content) !== null ||
+        comments.some(
+          (entry) => parseFeedbackPhaseCommand(entry.body) !== null,
+        ))
+    )
+      return {
+        state: "blocked",
+        reason: "clarification-required",
+        binding,
+        phase: null,
+      };
+
+    let selectedPhase = prepared.selectedPhase;
+    if (rawControl || phaseRoutingSupported) {
       const routeInput: DevSquadAdoFeedbackRouteInput = {
         text: controlComment?.body ?? normalized.content,
         context: defaultRouteContext(input),

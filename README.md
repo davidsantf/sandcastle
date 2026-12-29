@@ -2748,7 +2748,7 @@ finalization/adjudication, or a live ADO adapter.
 `runDevSquadAdoCommentFeedback()` consumes one verified terminal phase receipt
 and bounded host-observed comment/review evidence, then delegates one explicitly
 selected new occurrence to `runDevSquadAdoPhase()`. It never contacts a provider,
-parses comments as authorization, chooses phase vocabulary, resolves comments, or
+parses comments as authorization, resolves comments, or
 advances a lifecycle automatically.
 
 ```ts
@@ -2776,6 +2776,11 @@ verification, content normalization, and a fresh exact route grant. Command-like
 text, reactions, watcher notifications, and normalizer output are evidence only.
 The selected phase still requires all slice-16 policy, claim/fence/lease,
 design/target, execution, validation, and terminal receipt checks.
+
+The built-in phase selector (or a host override) runs for supported workflow
+phases and statuses. An exact phase command in the original or normalized
+feedback outside those states returns `blocked` / `clarification-required`,
+without asking for a route grant. Legacy non-command re-entry is unchanged.
 
 With the optional `controls` dependency, an exact `/devsquad pause` or
 `/devsquad cancel` comment on the work item or its associated PR can route to
