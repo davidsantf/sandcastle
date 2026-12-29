@@ -33,6 +33,13 @@ export interface DevSquadBranchContext {
   readonly targetBranch: string;
 }
 
+/** Retained workflow references; a PR ID is opaque, not a display number. */
+export interface DevSquadReworkReferences {
+  readonly branch: string;
+  readonly sessionId: string;
+  readonly pullRequest: { readonly id: string; readonly url: string | null };
+}
+
 export interface DevSquadWorkItemContext {
   readonly id: string | number;
   readonly title: string;
@@ -75,6 +82,8 @@ export interface DevSquadSandcastleExecutionRequest {
   readonly relatedSummaries?: readonly string[];
   readonly agentRole: DevSquadSandcastleAgentRole;
   readonly validationCommands: readonly DevSquadValidationCommand[];
+  /** Resume this existing session; do not create a replacement branch or PR. */
+  readonly rework?: DevSquadReworkReferences;
   readonly bounds?: DevSquadExecutionBounds;
   readonly sandcastle?: DevSquadSandcastleRunConfig;
   readonly signal?: AbortSignal;
@@ -177,6 +186,8 @@ export type DevSquadSandcastleValidationErrorCode =
   | "invalid-idle-timeout"
   | "invalid-completion-timeout"
   | "invalid-timeout"
+  | "invalid-rework-context"
+  | "resume-unavailable"
   | "missing-execution-seam"
   | "missing-validation-runner";
 
@@ -195,6 +206,8 @@ export type DevSquadSandcastleRequestValidationResult =
 
 export interface RunDevSquadSandcastleExecutionOptions {
   readonly execute?: DevSquadSandcastleExecutionSeam;
+  /** Explicit host capability to resume exactly the supplied session, without fallback. */
+  readonly resume?: DevSquadSandcastleExecutionSeam;
   readonly runValidationCommand?: DevSquadValidationCommandRunner;
 }
 
@@ -474,12 +487,35 @@ export const validateDevSquadSandcastleExecutionRequest = (
     });
   }
 
-  if (options.execute === undefined && request.sandcastle === undefined) {
+  const rework = request.rework;
+  if (
+    rework !== undefined &&
+    (!rework ||
+      rework.branch !== request.branch.sourceBranch ||
+      typeof rework.sessionId !== "string" ||
+      isBlank(rework.sessionId) ||
+      typeof rework.pullRequest?.id !== "string" ||
+      isBlank(rework.pullRequest.id) ||
+      (rework.pullRequest.url !== null &&
+        typeof rework.pullRequest.url !== "string") ||
+      (request.bounds?.maxIterations !== undefined &&
+        request.bounds.maxIterations !== 1))
+  ) {
     errors.push({
-      code: "missing-execution-seam",
-      path: "sandcastle",
+      code: "invalid-rework-context",
+      path: "rework",
       message:
-        "Provide an injected execution seam or Sandcastle agent/sandbox config",
+        "Rework needs the exact source branch, session and PR, with at most one iteration",
+    });
+  }
+
+  if (!selectDevSquadExecutionSeam(request, options)) {
+    errors.push({
+      code: rework ? "resume-unavailable" : "missing-execution-seam",
+      path: rework ? "rework" : "sandcastle",
+      message: rework
+        ? "Provide a resume-capable host seam or a resumable Sandcastle profile using the current branch"
+        : "Provide an injected execution seam or Sandcastle agent/sandbox config",
     });
   }
 
@@ -611,6 +647,7 @@ When finished, leave commits on ${request.branch.sourceBranch} and report implem
 
 const mapRunResult = (
   result: RunResult,
+  resume: boolean,
 ): DevSquadSandcastleExecutionSeamResult => ({
   branch: result.branch,
   commits: result.commits.map((commit) => ({ sha: commit.sha })),
@@ -618,7 +655,39 @@ const mapRunResult = (
   logFilePath: result.logFilePath,
   preservedWorktreePath: result.preservedWorktreePath,
   iterationCount: result.iterations.length,
+  ...(resume ? { sessionId: result.iterations.at(-1)?.sessionId } : {}),
 });
+
+function canResumeWithSandcastle(request: DevSquadSandcastleExecutionRequest) {
+  const config = request.sandcastle;
+  return (
+    !!config?.agent.sessionStorage &&
+    (config.sandbox.tag === "none" ||
+      (config.sandbox.tag === "bind-mount" && config.agent.captureSessions)) &&
+    (config.branchStrategy === undefined ||
+      config.branchStrategy.type === "head") &&
+    !config.copyToWorktree?.length &&
+    typeof request.rework?.sessionId === "string" &&
+    /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(request.rework.sessionId)
+  );
+}
+
+export function selectDevSquadExecutionSeam(
+  request: DevSquadSandcastleExecutionRequest,
+  options: RunDevSquadSandcastleExecutionOptions,
+): DevSquadSandcastleExecutionSeam | undefined {
+  if (!request.rework)
+    return (
+      options.execute ??
+      (request.sandcastle ? defaultDevSquadSandcastleExecutionSeam : undefined)
+    );
+  return (
+    options.resume ??
+    (!options.execute && canResumeWithSandcastle(request)
+      ? defaultDevSquadSandcastleExecutionSeam
+      : undefined)
+  );
+}
 
 export const defaultDevSquadSandcastleExecutionSeam: DevSquadSandcastleExecutionSeam =
   async ({ request, prompt }) => {
@@ -626,8 +695,18 @@ export const defaultDevSquadSandcastleExecutionSeam: DevSquadSandcastleExecution
       throw new Error("Missing Sandcastle agent/sandbox config");
     }
 
-    const branchStrategy: BranchStrategy | undefined =
-      request.sandcastle.branchStrategy;
+    const rework = request.rework;
+    if (
+      rework &&
+      (!canResumeWithSandcastle(request) ||
+        rework.branch !== request.branch.sourceBranch)
+    )
+      throw new Error(
+        "Sandcastle profile does not support resume on the requested source branch",
+      );
+    const branchStrategy: BranchStrategy | undefined = rework
+      ? { type: "head" }
+      : request.sandcastle.branchStrategy;
     const completionSignal: string | string[] | undefined =
       request.sandcastle.completionSignal === undefined
         ? undefined
@@ -640,7 +719,14 @@ export const defaultDevSquadSandcastleExecutionSeam: DevSquadSandcastleExecution
       sandbox: request.sandcastle.sandbox,
       cwd: request.repo.worktreePath,
       prompt,
-      maxIterations: request.bounds?.maxIterations,
+      maxIterations: rework ? 1 : request.bounds?.maxIterations,
+      ...(rework
+        ? {
+            resumeSession: rework.sessionId,
+            forkSession: false,
+            expectedHeadBranch: rework.branch,
+          }
+        : {}),
       idleTimeoutSeconds: request.bounds?.idleTimeoutSeconds,
       completionTimeoutSeconds: request.bounds?.completionTimeoutSeconds,
       completionSignal,
@@ -655,7 +741,7 @@ export const defaultDevSquadSandcastleExecutionSeam: DevSquadSandcastleExecution
       signal: request.signal,
     });
 
-    return mapRunResult(result);
+    return mapRunResult(result, rework !== undefined);
   };
 
 const skippedValidation = (
@@ -726,15 +812,27 @@ export const runDevSquadSandcastleExecution = async (
   }
 
   const prompt = buildDevSquadSandcastleImplementationPrompt(request);
-  const execute = options.execute ?? defaultDevSquadSandcastleExecutionSeam;
+  const execute = selectDevSquadExecutionSeam(request, options);
   const runValidationCommand = options.runValidationCommand;
-  if (runValidationCommand === undefined) {
-    throw new Error("Validation runner missing after request validation");
+  if (!execute || !runValidationCommand) {
+    throw new Error(
+      "Execution or validation capability missing after request validation",
+    );
   }
 
   let execution: DevSquadSandcastleExecutionSeamResult;
+  const expectedBranch = request.rework?.branch;
+  const expectedSession = request.rework?.sessionId;
   try {
     execution = await execute({ request, prompt });
+    if (
+      expectedSession !== undefined &&
+      (execution.branch !== expectedBranch ||
+        execution.sessionId !== expectedSession)
+    )
+      throw new Error(
+        "Rework execution did not report the retained branch and session",
+      );
   } catch (error) {
     return {
       status: "execution-failed",

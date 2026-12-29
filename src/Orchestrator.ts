@@ -10,7 +10,11 @@ import {
 import type { SandboxError } from "./errors.js";
 import type { SandboxService } from "./SandboxFactory.js";
 import { SandboxFactory, SANDBOX_REPO_DIR } from "./SandboxFactory.js";
-import { withSandboxLifecycle, type SandboxHooks } from "./SandboxLifecycle.js";
+import {
+  withSandboxLifecycle,
+  type SandboxContext,
+  type SandboxHooks,
+} from "./SandboxLifecycle.js";
 import type { AgentProvider, IterationUsage } from "./AgentProvider.js";
 import type { Timeouts } from "./run.js";
 import { TextDeltaBuffer } from "./TextDeltaBuffer.js";
@@ -36,6 +40,7 @@ const invokeAgent = (
   resumeSession?: string,
   forkSession?: boolean,
   signal?: AbortSignal,
+  verifyExpectedBranch?: SandboxContext["verifyExpectedBranch"],
 ): Effect.Effect<
   { result: string; sessionId?: string; usage?: IterationUsage },
   SandboxError
@@ -144,6 +149,7 @@ const invokeAgent = (
         resumeSession,
         forkSession,
       });
+      if (verifyExpectedBranch) yield* verifyExpectedBranch();
       const execResult = yield* sandbox.exec(printCmd.command, {
         onLine: (line) => {
           // Surface the raw line FIRST so verbose mode/forwarders see every
@@ -254,6 +260,7 @@ export interface OrchestrateOptions {
   readonly hooks?: SandboxHooks;
   readonly prompt: string;
   readonly branch?: string;
+  readonly expectedHeadBranch?: string;
   readonly provider: AgentProvider;
   readonly completionSignal?: string | string[];
   /** Idle timeout in seconds. If the agent produces no output for this long, it fails with AgentIdleTimeoutError. Default: 600 (10 minutes) */
@@ -368,6 +375,7 @@ export const orchestrate = (
               sandboxRepoDir: sandboxRepoPath,
               hooks,
               branch,
+              expectedHeadBranch: options.expectedHeadBranch,
               hostWorktreePath,
               applyToHost,
               signal: options.signal,
@@ -493,10 +501,22 @@ export const orchestrate = (
                   iterationResumeSession,
                   iterationForkSession,
                   options.signal,
+                  ctx.verifyExpectedBranch,
                 );
 
                 // Flush any remaining buffered text deltas
                 textBuffer.dispose();
+
+                if (
+                  ctx.verifyExpectedBranch &&
+                  iterationResumeSession &&
+                  !iterationForkSession &&
+                  sessionId !== iterationResumeSession
+                )
+                  return yield* new SessionCaptureError({
+                    message: "The agent did not report the retained session",
+                    sessionId: iterationResumeSession,
+                  });
 
                 yield* display.status(label("Agent stopped"), "info");
 
@@ -511,6 +531,8 @@ export const orchestrate = (
                   sessionId &&
                   bindMountHandle
                 ) {
+                  if (ctx.verifyExpectedBranch)
+                    yield* ctx.verifyExpectedBranch();
                   yield* display.status(label("Capturing session"), "info");
                   yield* Effect.tryPromise({
                     try: () =>

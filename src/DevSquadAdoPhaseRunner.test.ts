@@ -80,6 +80,26 @@ describe("DevSquad ADO phase runner success and settled failure", () => {
     expect(f.verifyCurrentTarget).toHaveBeenCalledTimes(3);
   });
 
+  it("accepts host execution callbacks on the prototype", async () => {
+    const f = await fixture();
+    class HostExecution {
+      execute(...args: Parameters<typeof f.execute>) {
+        return f.execute(...args);
+      }
+      runValidationCommand(...args: Parameters<typeof f.runValidationCommand>) {
+        return f.runValidationCommand(...args);
+      }
+    }
+    expect(
+      await runDevSquadAdoPhase(f.request, {
+        ...f.dependencies,
+        execution: new HostExecution(),
+      }),
+    ).toMatchObject({ state: "completed", reason: "recorded" });
+    expect(f.execute).toHaveBeenCalledOnce();
+    expect(f.runValidationCommand).toHaveBeenCalledTimes(2);
+  });
+
   it("records adapter validation failure as the selected failure state", async () => {
     const f = await fixture();
     f.runValidationCommand.mockResolvedValueOnce({

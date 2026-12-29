@@ -156,7 +156,9 @@ function parseFreeformMatches(text: string): readonly DevSquadAdoRoutePhase[] {
   return [...phases];
 }
 
-function validContext(context: DevSquadAdoFeedbackSourceContext): boolean {
+export function validFeedbackRouteContext(
+  context: DevSquadAdoFeedbackSourceContext,
+): boolean {
   if (
     context.kind === "pull-request" &&
     phaseText(context.repository, 200) &&
@@ -192,7 +194,7 @@ export function routeDevSquadAdoFeedbackPhase(
   if (
     typeof input.text !== "string" ||
     !input.text.trim() ||
-    !validContext(input.context)
+    !validFeedbackRouteContext(input.context)
   )
     return { state: "blocked", reason: "unsupported-command", route: null };
   if (input.replay === "replay")

@@ -45,6 +45,28 @@ not the phase runner, with the current workflow revision and claim; human
 verification and policy are independently required. A normalized command not
 present in the original evidence cannot execute a control.
 
+An explicit `continue-rework` selection is a one-iteration implementation
+effect, not a phase label or ordinary re-entry. Read the branch, current
+session and opaque PR reference at the selected ledger revision. The host
+verifies association for the exact feedback evidence and approved execution
+target; the proof supplies the PR display number rather than parsing the
+ledger ID. A selector may only route this request to implementation with that
+same context. The exact route grant carries the source proof and phase input.
+
+The versioned phase intent binds the retained references and a commitment to
+the source proof. Check the current references before reservation, and preserve
+them through the existing guarded checkpoints and dispatch. A resume-capable
+execution seam must use the existing branch and session without forking or
+mutating the PR. The default seam uses a resumable profile in head mode and
+requires the existing checkout and host session. It checks the actual mounted
+worktree, its Git metadata, and branch before session transfer, before
+dispatch, and before reporting success. It rejects Git context overrides and
+a mismatched session before capturing it.
+Verify reported branch and session before recording a terminal outcome;
+mismatched output leaves the occurrence consumed. Recovery verifies the original intent and receipt without
+requiring current references to match a completed attempt. No ledger schema
+change or new semantics for ordinary pre-PR phase selection.
+
 Tests cover:
 
 - exact source receipt and ledger correlation;
