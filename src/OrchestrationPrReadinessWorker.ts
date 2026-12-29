@@ -9,8 +9,8 @@ import {
   prReadinessAgentEvidenceSchema,
   prReadinessRecordSchema,
   renderPrReadinessLines,
-  reviewerModelFamilyReadinessEvidence,
   type PrReadinessAgentEvidence,
+  type PrReadinessEvidenceBinding,
   type PrReadinessRecord,
 } from "./OrchestrationPrReadiness.js";
 
@@ -150,6 +150,7 @@ export function renderPrReadinessComment(
   record: PrReadinessRecord,
   marker: string,
   previousHead: string | null,
+  showUnknownReviewerModel = false,
 ) {
   return [
     "## Exact-head readiness",
@@ -159,6 +160,11 @@ export function renderPrReadinessComment(
         ]
       : []),
     ...renderPrReadinessLines(record).map((line) => `- ${line}`),
+    ...(showUnknownReviewerModel
+      ? [
+          "- Reviewer/implementer model family: unknown (evidence, not approval)",
+        ]
+      : []),
     "",
     "Evidence only. Human approval is the only merge gate. No approval, merge or close was performed.",
     "",
@@ -175,8 +181,11 @@ export interface NativePrReadinessStepOptions {
   account: GithubAccountAuthentication;
   /** Host-read PR head before validation; readiness re-reads and binds it. */
   headRevision: string;
-  /** Proven initial review with unconfirmed model telemetry; display only. */
-  unknownReviewerModelEvidenceDigest?: string;
+  reviewerModelBinding?:
+    | false
+    | (PrReadinessEvidenceBinding & {
+        showUnknown?: boolean;
+      });
   /** Host-registered exact-head local validation; a throw is never success. */
   validate(headRevision: string): Promise<unknown>;
   comment: boolean;
@@ -225,7 +234,8 @@ export async function runNativePrReadinessStep(
     // Present but undecodable: the evaluator reports unknown, never passed.
     localValidation = { invalid: true };
   }
-  const observed = await observeGitHubPrReadiness({
+  let modelBound = false;
+  const readiness = await observeGitHubPrReadiness({
     transport: githubReadinessTransport(api, account),
     project,
     signal,
@@ -237,46 +247,45 @@ export async function runNativePrReadinessStep(
       options.headRevision,
     ),
     expectations: { headRevision: options.headRevision },
+    reviewerModelBinding: options.reviewerModelBinding,
+    onReviewerModelBinding: () => {
+      modelBound = true;
+    },
   });
   const previousHead =
-    retained?.headRevision && retained.headRevision !== observed.headRevision
+    retained?.headRevision && retained.headRevision !== readiness.headRevision
       ? retained.headRevision
       : (retained?.previousHead ?? null);
   let next: PrReadinessRetained = {
     schemaVersion: 1,
     pullRequest,
-    headRevision: observed.headRevision,
+    headRevision: readiness.headRevision,
     previousHead,
-    recordDigest: digest(observed),
-    record: observed,
+    recordDigest: digest(readiness),
+    record: readiness,
     ...(retained?.comment ? { comment: retained.comment } : {}),
   };
   if (digest(next) !== digest(retained))
-    persist(next, `native-pr-readiness-${observed.state}`);
-  const readiness =
-    options.unknownReviewerModelEvidenceDigest &&
-    observed.headRevision === options.headRevision &&
-    observed.state !== "stale" &&
-    !observed.agentEvidence.some(
-      (item) => item.kind === "reviewer-model-family",
-    )
-      ? {
-          ...observed,
-          agentEvidence: [
-            ...observed.agentEvidence,
-            reviewerModelFamilyReadinessEvidence({
-              revision: options.headRevision,
-              relationship: "unknown",
-              evidenceDigest: options.unknownReviewerModelEvidenceDigest,
-            }),
-          ],
-        }
-      : observed;
+    persist(next, `native-pr-readiness-${readiness.state}`);
   if (!options.comment) return { readiness, comment: "disabled" };
+
+  const showUnknownReviewerModel =
+    modelBound &&
+    !!options.reviewerModelBinding &&
+    options.reviewerModelBinding.showUnknown === true &&
+    readiness.state !== "stale" &&
+    !readiness.agentEvidence.some(
+      (item) => item.kind === "reviewer-model-family",
+    );
 
   const endpoint = `repos/${repository}/issues`;
   const marker = `<!-- sandcastle-pr-readiness:${digest([options.namespace, options.proposalId, pullRequest])} -->`;
-  const body = renderPrReadinessComment(readiness, marker, previousHead);
+  const body = renderPrReadinessComment(
+    readiness,
+    marker,
+    previousHead,
+    showUnknownReviewerModel,
+  );
   if (body.length > 62000 || unsafe.test(body))
     throw new Error("Readiness comment exceeds safe publication boundaries");
   const bodyDigest = digest(body);

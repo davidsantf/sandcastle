@@ -1,12 +1,18 @@
 import type { MultiProjectHost } from "./MultiProjectOrchestrator.js";
 import type { CoworkOrchestrationFactoryOptions } from "./MultiProjectCoworkFactory.js";
 import type { OrchestrationProposal } from "./OrchestrationProposal.js";
-import type { OrchestrationTask } from "./MultiProjectProtocol.js";
+import { digest, type OrchestrationTask } from "./MultiProjectProtocol.js";
 import type {
   WorkspaceConfiguration,
   WorkspaceDiscoverySource,
 } from "./OrchestrationWorkspaceContract.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
+
+export const reviewedPublicationAuthorityKey = (
+  namespace: string,
+  proposalId: string,
+  revision: string,
+) => `native-reviewed-publication/${digest([namespace, proposalId, revision])}`;
 
 export interface NativePublicationTarget {
   source: WorkspaceDiscoverySource;

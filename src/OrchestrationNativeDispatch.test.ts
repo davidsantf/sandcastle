@@ -74,6 +74,32 @@ const controlledHelp =
 let nativeHelp = controlledHelp;
 let failFixtureTargetFetch = false;
 
+function mockModelTelemetry() {
+  vi.spyOn(nativeUsage, "createCopilotUsageCollector").mockImplementation(
+    (request, _model, telemetry) => ({
+      capture: () => {},
+      finish: async () => {
+        const sessionId = randomUUID();
+        const sessionDigest = digest(request);
+        telemetry?.observe({
+          source: "copilot-session-usage",
+          sessionId,
+          sessionDigest,
+          family: request.stage === "fix" ? "gpt" : "claude",
+          models:
+            request.stage === "fix" ? ["gpt-6-luna"] : ["claude-opus-5.5"],
+        });
+        return {
+          state: "complete",
+          sessionId,
+          sessionDigest,
+          totalNanoAiu: 123,
+        };
+      },
+    }),
+  );
+}
+
 function postPrVerdict(
   request: OrchestrationWorkerRequest,
   findings: string[] = [],
@@ -1229,33 +1255,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         .spyOn(nativePublisher, "createNativeChangeRequestPublisher")
         .mockReturnValue(f.publisher);
       try {
-        if (readinessEnabled && !missingModel)
-          vi.spyOn(
-            nativeUsage,
-            "createCopilotUsageCollector",
-          ).mockImplementation((request, _model, telemetry) => ({
-            capture: () => {},
-            finish: async () => {
-              const sessionId = randomUUID();
-              const sessionDigest = digest(request);
-              telemetry?.observe({
-                source: "copilot-session-usage",
-                sessionId,
-                sessionDigest,
-                family: request.stage === "fix" ? "gpt" : "claude",
-                models:
-                  request.stage === "fix"
-                    ? ["gpt-6-luna"]
-                    : ["claude-opus-5.5"],
-              });
-              return {
-                state: "complete",
-                sessionId,
-                sessionDigest,
-                totalNanoAiu: 123,
-              };
-            },
-          }));
+        if (readinessEnabled && !missingModel) mockModelTelemetry();
         await f.pass(f.configuration);
         await f.pass(f.configuration);
         const published = await f.pass(f.configuration);
@@ -1779,13 +1779,11 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                   approvalSubstitute: false,
                   mergeAuthorized: false,
                   agentEvidence:
-                    initialReadiness && !unboundReview
+                    initialReadiness && !unboundReview && !missingModel
                       ? [
                           expect.objectContaining({
                             revision: head,
-                            outcome: missingModel
-                              ? "unknown"
-                              : "different-family",
+                            outcome: "different-family",
                           }),
                         ]
                       : [],
@@ -2878,6 +2876,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
   });
   it.each([
     "publish",
+    "publish-readiness",
     "publish-no-target",
     "drift",
     "review",
@@ -2904,6 +2903,7 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
         undefined,
         true,
       );
+      if (mode === "publish-readiness") mockModelTelemetry();
       const held = await f.pass(f.configuration);
       const lifecycle = held.result!.lifecycles[0]!;
       const state = lifecycle.tasks[0]!;
@@ -2939,6 +2939,15 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
                 sourceId: "assigned",
                 targetBranch: "main",
                 draft: true,
+                ...(mode === "publish-readiness"
+                  ? {
+                      followup: {
+                        pullRequests: [91],
+                        reviewComments: "fix" as const,
+                        readiness: { comment: false },
+                      },
+                    }
+                  : {}),
                 ...(mode === "no-opt-in"
                   ? {}
                   : {
@@ -3076,6 +3085,58 @@ describe("native lifecycle fixtures", { timeout: 30_000 }, () => {
       if (["drift", "review", "source", "no-opt-in", "head"].includes(mode)) {
         await expect(invoke()).rejects.toThrow();
         expect(f.publisher.create).not.toHaveBeenCalled();
+      } else if (mode === "publish-readiness") {
+        await expect(invoke()).resolves.toMatchObject({ state: "registered" });
+        const branch = f.requests[0]!.task.branch;
+        const target = git(f.repositoryRoot, "rev-parse", "main");
+        const tick = createWorkspaceNativeTick({
+          githubWorkflowTransport: async (endpoint, method) => {
+            expect(method).toBe("GET");
+            return endpoint.endsWith("/pulls/91")
+              ? {
+                  state: "open",
+                  merged: false,
+                  draft: true,
+                  mergeable: true,
+                  head: {
+                    ref: branch,
+                    sha: record.revision,
+                    repo: { full_name: "fixture/api" },
+                  },
+                  base: { ref: "main", sha: target },
+                  user: { id: 9, login: "fixture-author", type: "User" },
+                }
+              : { labels: [] };
+          },
+          prObserver: async () => ({
+            schemaVersion: 1,
+            outcome: "waiting",
+            feedback: {},
+            nativeText: "Injected observation; no live PR effects.",
+          }),
+        });
+        let result;
+        await runLocalOrchestrationPass({
+          configuration: config,
+          store: f.store,
+          tick: async (context) => {
+            result = await tick({ ...context, journalPath: f.filename });
+          },
+        });
+        expect(result).toMatchObject({
+          postPublication: {
+            readiness: {
+              headRevision: record.revision,
+              agentEvidence: [
+                expect.objectContaining({
+                  outcome: "same-family",
+                  revision: record.revision,
+                }),
+              ],
+            },
+            readinessComment: "disabled",
+          },
+        });
       } else if (mode === "publish" || mode === "publish-no-target") {
         expect(await invoke()).toMatchObject({
           state: "registered",

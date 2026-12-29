@@ -51,6 +51,7 @@ const memoryStore = () => {
 const fixture = () => {
   const world = {
     head,
+    baseRef: "main",
     state: "open",
     reviews: [
       { id: 10, state: "APPROVED", commit_id: head, user: human },
@@ -98,8 +99,12 @@ const fixture = () => {
         return {
           state: world.state,
           merged: false,
-          head: { sha: world.head, ref: "work/one" },
-          base: { ref: "main" },
+          head: {
+            sha: world.head,
+            ref: "work/one",
+            repo: { full_name: "org/repo" },
+          },
+          base: { ref: world.baseRef },
           user: author,
         };
       if (endpoint.includes("/protection"))
@@ -121,7 +126,7 @@ const fixture = () => {
   const step = (
     extra: Pick<
       Partial<Parameters<typeof runNativePrReadinessStep>[0]>,
-      "comment" | "headRevision" | "unknownReviewerModelEvidenceDigest"
+      "comment" | "headRevision" | "reviewerModelBinding"
     > = {},
   ) =>
     runNativePrReadinessStep({
@@ -132,8 +137,7 @@ const fixture = () => {
       api,
       account,
       headRevision: extra.headRevision ?? world.head,
-      unknownReviewerModelEvidenceDigest:
-        extra.unknownReviewerModelEvidenceDigest,
+      reviewerModelBinding: extra.reviewerModelBinding,
       validate,
       comment: extra.comment ?? true,
       signal: new AbortController().signal,
@@ -346,14 +350,17 @@ describe("native PR readiness step", () => {
       const f = fixture();
       if (!hasApproval) f.world.reviews = [];
       const baseline = await f.step({ comment: false });
-      const unknown = { unknownReviewerModelEvidenceDigest: "e".repeat(64) };
+      const unknown = {
+        reviewerModelBinding: {
+          headRef: "work/one",
+          baseRef: "main",
+          headRepository: "org/repo",
+          showUnknown: true,
+        },
+      };
       const initial = await f.step(unknown);
-      expect(initial.readiness).toEqual({
-        ...baseline.readiness,
-        agentEvidence: [
-          expect.objectContaining({ revision: head, outcome: "unknown" }),
-        ],
-      });
+      // Workspace pass history stores the returned result verbatim.
+      expect(initial.readiness).toEqual(baseline.readiness);
       expect(f.retained().record).toEqual(baseline.readiness);
       const slot = prReadinessEvidenceKey(
         "ws",
@@ -409,5 +416,32 @@ describe("native PR readiness step", () => {
       readiness: { state: "ready", agentEvidence: [] },
     });
     expect(f.store.read(slot).value).toEqual({ invalid: true });
+  });
+
+  it("removes cached evidence after a same-SHA retarget without changing readiness", async () => {
+    const f = fixture();
+    const reviewerModelBinding = {
+      headRef: "work/one",
+      baseRef: "main",
+      headRepository: "org/repo",
+    };
+    const evidence = reviewerModelFamilyReadinessEvidence({
+      revision: head,
+      relationship: "different-family",
+      evidenceDigest: "f".repeat(64),
+    });
+    writePrReadinessEvidence(f.store, "ws", "p1", evidence);
+    expect(
+      (await f.step({ reviewerModelBinding })).readiness.agentEvidence,
+    ).toEqual([evidence]);
+    f.world.baseRef = "another-target";
+    expect(await f.step({ reviewerModelBinding })).toMatchObject({
+      readiness: { headRevision: head, state: "ready", agentEvidence: [] },
+      comment: "updated",
+    });
+    expect(f.world.comments).toHaveLength(1);
+    expect(f.world.comments[0]!.body).not.toContain(
+      "Reviewer/implementer model family:",
+    );
   });
 });

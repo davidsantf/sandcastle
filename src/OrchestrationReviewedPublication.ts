@@ -26,7 +26,10 @@ import {
   readNativeLocalValidation,
   runNativeLocalValidation,
 } from "./OrchestrationNativeValidation.js";
-import { nativePublicationGate } from "./OrchestrationNativePublication.js";
+import {
+  nativePublicationGate,
+  reviewedPublicationAuthorityKey,
+} from "./OrchestrationNativePublication.js";
 import { createNativeChangeRequestPublisher } from "./OrchestrationNativePublisher.js";
 import {
   createOrchestrationChangeRequestRegistrar,
@@ -380,7 +383,11 @@ export async function publishReviewedWorkspaceImplementation(
       freshValidation.checks.some((check) => check.state !== "passed")
     )
       throw new Error("Fresh current-policy publication acceptance required");
-    const authorityKey = `native-reviewed-publication/${digest([config.id, proposal.id, state.revision])}`;
+    const authorityKey = reviewedPublicationAuthorityKey(
+      config.id,
+      proposal.id,
+      state.revision,
+    );
     const authority = {
       schemaVersion: 1,
       approval,

@@ -262,8 +262,9 @@ Producers such as fail-before-fix proof and reviewer model-family evidence
 attach through `writePrReadinessEvidence`, one item per head and kind. The
 reviewer/implementer relationship comes from the terminal initial-loop review
 bound to the completed publication and its exact head. Missing or ambiguous
-model telemetry for that review is shown as `unknown` without retaining a
-readiness evidence item. Later heads without matching evidence omit the line.
+model telemetry for that review is shown in the optional comment as `unknown`
+without retaining a readiness evidence item. Later heads without matching
+evidence omit the line.
 Model-family evidence is informational and never changes readiness or satisfies
 the human gate.
 

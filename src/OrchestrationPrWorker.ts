@@ -28,6 +28,7 @@ import {
   settleNativePrFeedback,
 } from "./OrchestrationPrFeedbackEffects.js";
 import { checkNativePrFeedback } from "./OrchestrationPrFollowup.js";
+import { reviewedPublicationAuthorityKey } from "./OrchestrationNativePublication.js";
 import {
   hasCleanInitialReviewEvidence,
   nativeReviewKey,
@@ -120,7 +121,42 @@ function initialReviewerModelEvidence(
           publicationReadinessKey(catalog.id, taskKey(task)),
         ).value,
       );
-    if (!proof.success || proof.data.readiness.revision !== head) return;
+    let reviewDigest: string;
+    let originalRequestDigest: string | undefined;
+    if (proof.success && proof.data.readiness.revision === head) {
+      reviewDigest = proof.data.readiness.reviewDigest;
+      originalRequestDigest = proof.data.readiness.requestDigest;
+    } else {
+      const authority = store.read(
+        reviewedPublicationAuthorityKey(configuration.id, proposal.id, head),
+      ).value;
+      const parsed = z
+        .object({
+          schemaVersion: z.literal(1),
+          trust: z.literal("trusted-local"),
+          backendAttested: z.literal(false),
+          approval: z.object({
+            proposalId: z.literal(proposal.id),
+            revision: z.literal(head),
+            reviewDigest: z.string().regex(/^[a-f0-9]{64}$/),
+          }),
+        })
+        .safeParse(authority);
+      if (!parsed.success) return;
+      const checkpoint = journal.checkpointState(
+        catalog.id,
+        `reviewed-publication:${digest(authority)}`,
+        "change-request-registered",
+      );
+      if (
+        checkpoint?.key !== taskKey(task) ||
+        checkpoint.pullRequest !== pullRequest ||
+        checkpoint.revision !== head ||
+        checkpoint.changeRequestEvidence !== registrationKey
+      )
+        return;
+      reviewDigest = parsed.data.approval.reviewDigest;
+    }
     const { source } = proposal;
     const review = readNativeReviewRecord(
       store,
@@ -137,9 +173,9 @@ function initialReviewerModelEvidence(
       review.binding.proposalDigest !== proposal.digest ||
       review.binding.sourceRevision !== proposal.sourceRevision ||
       review.binding.configurationRevision !== proposal.configurationRevision ||
-      review.binding.originalRequestDigest !==
-        proof.data.readiness.requestDigest ||
-      digest(review) !== proof.data.readiness.reviewDigest ||
+      (originalRequestDigest !== undefined &&
+        review.binding.originalRequestDigest !== originalRequestDigest) ||
+      digest(review) !== reviewDigest ||
       entry?.stage !== "review" ||
       entry.state !== "completed" ||
       entry.revision !== head ||
@@ -150,7 +186,7 @@ function initialReviewerModelEvidence(
       return;
     const binding = {
       publicationIntent: publication.data.intent,
-      reviewDigest: proof.data.readiness.reviewDigest,
+      reviewDigest,
       invocation: entry.invocation,
     };
     const unknown = () =>
@@ -741,7 +777,9 @@ export async function runWorkspacePrWorker(
           const { head } = z
             .object({ head: z.object({ sha: z.string() }) })
             .parse(raw);
-          let unknownReviewerModelEvidenceDigest: string | undefined;
+          let reviewerModelBinding: Parameters<
+            typeof runNativePrReadinessStep
+          >[0]["reviewerModelBinding"] = false;
           if (
             taskState?.changeRequestEvidence &&
             currentPrSchema.safeParse(raw).success
@@ -755,15 +793,23 @@ export async function runWorkspacePrWorker(
                 pullRequest,
                 head.sha,
               );
-              if (evidence?.outcome === "unknown")
-                unknownReviewerModelEvidenceDigest = evidence.digest;
-              else if (evidence)
-                writePrReadinessEvidence(
-                  store,
-                  config.id,
-                  proposalId,
-                  evidence,
-                );
+              if (evidence) {
+                reviewerModelBinding = {
+                  headRef: task.branch,
+                  baseRef: rule.targetBranch,
+                  headRepository: source.hub.repository,
+                  ...(evidence.outcome === "unknown"
+                    ? { showUnknown: true }
+                    : {}),
+                };
+                if (evidence.outcome !== "unknown")
+                  writePrReadinessEvidence(
+                    store,
+                    config.id,
+                    proposalId,
+                    evidence,
+                  );
+              }
             } catch {
               process.emitWarning(
                 "Optional native reviewer model readiness evidence could not be attached",
@@ -785,7 +831,7 @@ export async function runWorkspacePrWorker(
             api,
             account: authentication,
             headRevision: head.sha,
-            unknownReviewerModelEvidenceDigest,
+            reviewerModelBinding,
             comment: readinessPolicy.comment,
             signal,
             validate: (revision) =>
