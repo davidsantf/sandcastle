@@ -1034,10 +1034,15 @@ the service control channel may only narrow its current focus.
 `maxActiveDeliveries` (whole number 1-16; absent means 1) limits native
 deliveries across all issues and sources in the workspace. A delivery is active
 from native admission (`dispatching`, `dispatched`, or an approved proposal
-whose dispatch outcome is `unknown`) until a durable
+whose dispatch outcome is `unknown`, including such a proposal later superseded
+by an issue edit or configuration change) until a durable
 `native-delivery-release/<digest>` record says its PR was merged or closed, or
 an operator abandoned it. Awaiting human PR approval still counts as active, and
 completing the core lifecycle never releases a slot because it never merges.
+Each issue holds at most one slot, through its newest admitted proposal. A
+same-issue successor, such as an approved retained-implementation continuation
+or a resumable publication re-arm that stays `pending` at `verify`, continues
+that delivery under the existing per-issue hold instead of taking a new slot.
 `maxConcurrency` is unrelated: it limits tasks inside one admitted catalog.
 
 At the limit, approved proposals stay `approved` in the durable queue with a
@@ -1050,8 +1055,8 @@ waits for older approvals in that pass. The count is recomputed from the store
 before every admission and again atomically inside the queue's dispatch
 reservation, so restart and replay cannot admit beyond the limit.
 
-While the limit is reached, each execute-mode tick reads (GET only) the PR of
-each active delivery that recorded one, using the source's exact GitHub account
+While the limit is reached and an approval is waiting, each execute-mode tick
+reads (GET only) the PR of each active delivery that recorded one, using the source's exact GitHub account
 or ADO read transport. Merged or closed PRs (ADO `completed`/`abandoned`) get a
 create-only host release record. Unreadable or ambiguous state keeps the slot
 held. A delivery without a PR, such as one blocked before publication, is
@@ -1064,7 +1069,8 @@ sandcastle orchestrate workspace release-delivery --database C:\work\orchestrati
 The command requires a stopped/released service with no reserved operations and
 an admitted, unreleased proposal. It records `abandoned` with the operator's
 reason. Released lifecycles get no further recovery, advance or PR follow-up
-effects, and summaries show `released`. It never closes a PR, deletes a branch
+effects (`pr-followup` and `publish-reviewed` refuse them), and summaries show
+`released`. It never closes a PR, deletes a branch
 or discards retained evidence. Existing workspaces with more active deliveries
 than the limit keep them but admit nothing new until enough are released.
 
