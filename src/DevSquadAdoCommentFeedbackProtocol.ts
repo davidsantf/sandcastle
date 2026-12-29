@@ -287,8 +287,7 @@ export function commentFeedbackInput(
   const normalizedEvidence = evidence(copied.evidence);
   const control =
     normalizedEvidence.length === 1 &&
-    normalizedEvidence[0]?.kind === "comment" &&
-    exactFeedbackControl(normalizedEvidence[0].body);
+    exactFeedbackControl(normalizedEvidence[0]!.body);
   if (
     canonicalWorkItem(normalizedSource.input.workItemId) !== workItemId ||
     normalizedSelection.occurrence === normalizedSource.input.occurrence ||

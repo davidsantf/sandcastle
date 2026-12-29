@@ -270,10 +270,7 @@ export async function runDevSquadAdoCommentFeedback(
     const controlComment = comments.find(
       (entry) => exactFeedbackControl(entry.body) !== undefined,
     );
-    if (
-      controlComment &&
-      (comments.length !== 1 || controlComment.kind !== "comment")
-    )
+    if (controlComment && comments.length !== 1)
       return {
         state: "blocked",
         reason: "clarification-required",

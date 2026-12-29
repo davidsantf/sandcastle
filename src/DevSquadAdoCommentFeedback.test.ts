@@ -2,6 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { runDevSquadAdoCommentFeedback } from "./DevSquadAdoCommentFeedback.js";
 import type { DevSquadAdoCommentFeedbackDependencies } from "./DevSquadAdoCommentFeedbackTypes.js";
 import { makeCommentFeedbackFixture } from "./DevSquadAdoCommentFeedbackTestSupport.js";
+import {
+  mapAdoFeedbackLoopToDevSquadEvidence,
+  observeAdoFeedbackForDevSquad,
+} from "./DevSquadAdoHelperBridge.js";
 
 const clean: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -72,12 +76,30 @@ describe("DevSquad ADO comment feedback routing", () => {
           expiresAt,
         }),
       };
-      const comment = {
-        ...f.evidence[0]!,
-        provider: "azure-devops",
-        containerId,
-        body: `/devsquad ${action}`,
-      };
+      const body = `/devsquad ${action}`;
+      const comment =
+        containerId === "pr-42"
+          ? mapAdoFeedbackLoopToDevSquadEvidence(
+              await observeAdoFeedbackForDevSquad({
+                workItemId: 137,
+                pullRequest: { id: containerId },
+                controlPlane: {
+                  getPullRequestCiStatus: async () => ({ status: "running" }),
+                  getPullRequestReviewFeedback: async () => ({
+                    status: "changes-requested",
+                    comments: [{ id: "thread-42", body }],
+                  }),
+                },
+              }),
+              containerId,
+              {
+                provider: "ado",
+                observedAt: f.phaseNow().toISOString(),
+                firstOrdinal: 10,
+                immutableEvidenceId: () => "retained-thread-42",
+              },
+            )[0]!
+          : { ...f.evidence[0]!, provider: "azure-devops", containerId, body };
       const expected = f.request.selection.expected;
       const current = { phase, status: previousStatus };
       expect(
