@@ -104,6 +104,11 @@ export const prReadinessRecordSchema = z
         value.humanApproval.state !== "approved" ||
         value.humanApproval.approvals.length <
           value.humanApproval.requiredCount ||
+        new Set(
+          value.humanApproval.approvals.map((approval) =>
+            String(approval.id).toLowerCase(),
+          ),
+        ).size !== value.humanApproval.approvals.length ||
         value.humanApproval.approvals.some(
           (approval) => approval.commitId !== value.headRevision,
         ) ||
@@ -400,6 +405,10 @@ export function classifyAdoPrHumanApproval(input: {
   if (blockPusher && !pusher)
     return unknown("ADO last pusher unobservable", requiredCount);
 
+  const ids = pr.data.reviewers.map((r) => r.id.toLowerCase());
+  // One identity listed twice must never count as two approvals.
+  if (new Set(ids).size !== ids.length)
+    return unknown("ADO reviewer listed more than once", requiredCount);
   const people = pr.data.reviewers.filter((r) => r.isContainer !== true);
   if (people.some((r) => r.vote < 0))
     return {

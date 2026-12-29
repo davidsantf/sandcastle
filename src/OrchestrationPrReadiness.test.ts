@@ -740,6 +740,30 @@ describe("ADO human-gate readiness (pure)", () => {
     ).toBe("changes-requested");
   });
 
+  it("never counts one identity listed twice as two approvals", () => {
+    const policies = [minimum({ minimumApproverCount: 2 })];
+    expect(
+      classify({
+        reviewers: [person(reviewer, 10), person(reviewer.toUpperCase(), 10)],
+        policies,
+      }).state,
+    ).toBe("unknown");
+    const ready = adoReadiness(classify());
+    expect(
+      prReadinessRecordSchema.safeParse({
+        ...ready,
+        humanApproval: {
+          ...ready.humanApproval,
+          requiredCount: 2,
+          approvals: [
+            ready.humanApproval.approvals[0],
+            { ...ready.humanApproval.approvals[0], id: reviewer.toUpperCase() },
+          ],
+        },
+      }).success,
+    ).toBe(false);
+  });
+
   it("requires every required reviewer and the minimum count", () => {
     const policies = [
       minimum({ minimumApproverCount: 2 }),
