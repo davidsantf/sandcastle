@@ -78,6 +78,48 @@ const cases: [
     {},
     "facts-missing",
   ],
+  [
+    "assigned-to OR",
+    [{ dimension: "assigned-to", operator: "one-of", values: ["a@x", "b@x"] }],
+    { assignedTo: known("b@x") },
+    "matched",
+  ],
+  [
+    "assigned-to exact case",
+    [{ dimension: "assigned-to", operator: "one-of", values: ["a@x"] }],
+    { assignedTo: known("A@x") },
+    "excluded",
+  ],
+  [
+    "assigned-to unassigned item",
+    [{ dimension: "assigned-to", operator: "one-of", values: ["a@x"] }],
+    { assignedTo: known(null) },
+    "excluded",
+  ],
+  [
+    "unassigned matches null",
+    [{ dimension: "assigned-to", operator: "unassigned" }],
+    { assignedTo: known(null) },
+    "matched",
+  ],
+  [
+    "unassigned excludes assignee",
+    [{ dimension: "assigned-to", operator: "unassigned" }],
+    { assignedTo: known("a@x") },
+    "excluded",
+  ],
+  [
+    "assigned-to not inferred from teams",
+    [{ dimension: "assigned-to", operator: "one-of", values: ["a@x"] }],
+    { teams: known(["a@x"]) },
+    "facts-missing",
+  ],
+  [
+    "team not inferred from assignedTo",
+    [{ dimension: "team", operator: "one-of", values: ["a@x"] }],
+    { assignedTo: known("a@x") },
+    "facts-missing",
+  ],
   ...(["all", "any", "none"] as const).flatMap(
     (operator) =>
       [
@@ -152,12 +194,13 @@ const cases: [
     "facts-missing",
   ],
   [
-    "all seven AND",
+    "all eight AND",
     [
       { dimension: "iteration", operator: "exact", segments: [] },
       { dimension: "tags", operator: "none", values: ["bad"] },
       { dimension: "tags", operator: "any", values: ["tag"] },
       { dimension: "tags", operator: "all", values: ["tag"] },
+      { dimension: "assigned-to", operator: "one-of", values: ["me"] },
       { dimension: "team", operator: "one-of", values: ["team"] },
       { dimension: "area", operator: "subtree", segments: [] },
       { dimension: "state", operator: "one-of", values: ["state"] },
@@ -165,6 +208,7 @@ const cases: [
     {
       state: known("state"),
       teams: known(["team"]),
+      assignedTo: known("me"),
       tags: known(["tag"]),
       area: known([]),
       iteration: known([]),
@@ -220,11 +264,12 @@ describe("whole-page matching [W040 / TEST-034/038]", () => {
       expect(JSON.stringify(evidence)).not.toMatch(
         /values|segments|expected|actual/,
       );
-      if (_name === "all seven AND")
+      if (_name === "all eight AND")
         expect(evidence).toMatchObject({
           predicates: [
             "state",
             "team",
+            "assigned-to",
             "tags-all",
             "tags-any",
             "tags-none",

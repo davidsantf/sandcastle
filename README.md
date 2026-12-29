@@ -856,23 +856,30 @@ boolean or query filter:
 | `state`             | `one-of`             | Match any allowed opaque state.                                       |
 | `team`              | `one-of`             | Match any allowed **host-resolved** team membership.                  |
 | `assignment`        | `one-of`             | Alias of `team` for assignment-based admission criteria.              |
+| `assigned-to`       | `one-of`             | Match any listed host-normalized `System.AssignedTo` identity.        |
+| `assigned-to`       | `unassigned`         | Match only a known unassigned (`null`) assignee; takes no operands.   |
 | `tags`              | `all`, `any`, `none` | Require all, any, or none of the configured tags.                     |
 | `area`, `iteration` | `exact`, `subtree`   | Equal segment paths, or a complete segment prefix including its root. |
 
-- AND every configured predicate, including separate tag predicates. State/assignment
-  set members are OR alternatives. At most seven predicate slots: one each of
-  state, team, area, iteration, tags-all, tags-any, tags-none. Unknown operators
-  and duplicate slots fail configuration before injected effects.
-- Empty `filters` is unrestricted. Configured state/assignment/tag sets must be
+- AND every configured predicate, including separate tag predicates. State, team
+  and `assigned-to` set members are OR alternatives. At most eight predicate slots:
+  one each of state, team (`assignment` shares it), assigned-to, area, iteration,
+  tags-all, tags-any, tags-none. Unknown operators and duplicate slots fail
+  configuration before injected effects.
+- Empty `filters` is unrestricted. Configured state/team/assigned-to/tag sets must be
   nonempty and duplicate-free; no silent deduplication or truncation.
 - Values compare exactly and case-sensitively: no trimming, case folding, Unicode
   normalization, synonyms, separator splitting or `assignedTo` team inference.
+  `assigned-to` is opt-in, reads only the `assignedTo` fact and never `teams`;
+  `team`/`assignment` never read `assignedTo`.
   Only work-item IDs retain the ledger's canonicalization rules.
 - Paths are host-normalized segment arrays, not textual prefixes. `[]` is root;
   root subtree matches every known path, exact root only root. `['A']` includes
   itself and `['A', 'B']` as a subtree, but not the sibling `['AB']`.
-- Facts use optional `state`, `teams`, `tags`, `area`, `iteration` fields with
-  `{ kind: "known", value }` or `{ kind: "missing" }`. Omission means missing.
+- Facts use optional `state`, `teams`, `assignedTo`, `tags`, `area`, `iteration`
+  fields with `{ kind: "known", value }` or `{ kind: "missing" }`. Omission means
+  missing. `assignedTo` is an opaque host-normalized identity string, or known
+  `null` for an unassigned item.
   Known empty tags satisfy `none`, but not nonempty `all`/`any`; known empty teams
   fail a configured team predicate. Empty paths are known roots, not missing.
 - Unconfigured fact getters and unrelated properties are not read. Required

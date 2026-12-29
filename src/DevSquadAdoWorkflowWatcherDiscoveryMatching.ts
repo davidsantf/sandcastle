@@ -12,6 +12,7 @@ export const matchDevSquadAdoDiscovery = (
   const order = [
     "state",
     "team",
+    "assigned-to",
     "tags-all",
     "tags-any",
     "tags-none",
@@ -30,6 +31,20 @@ export const matchDevSquadAdoDiscovery = (
             : f.dimension) === predicate,
     );
     if (!filter) continue;
+    if (filter.dimension === "assigned-to") {
+      const fact = facts.assignedTo;
+      let outcome: "matched" | "unmatched" | "missing" = "missing";
+      if (fact?.kind === "known")
+        outcome = (
+          filter.operator === "unassigned"
+            ? fact.value === null
+            : fact.value !== null && filter.values.includes(fact.value)
+        )
+          ? "matched"
+          : "unmatched";
+      predicates.push(Object.freeze({ predicate, outcome }));
+      continue;
+    }
     const fact =
       facts[
         filter.dimension === "team" || filter.dimension === "assignment"
