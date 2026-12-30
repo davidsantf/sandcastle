@@ -1,3 +1,4 @@
+import { containsPublishableSecret } from "./OrchestrationPublicationSecrets.js";
 import { z } from "zod";
 import type {
   GitHubUnprotectedTarget,
@@ -385,9 +386,6 @@ export async function runNativeAdoPrReadinessStep(options: {
   return { readiness, comment: "disabled" };
 }
 
-const unsafe =
-  /(?:gh[pousr]_[A-Za-z0-9]{20,}|Bearer [A-Za-z0-9._-]{20,}|-----BEGIN .*PRIVATE KEY)/;
-
 export function renderPrReadinessComment(
   record: PrReadinessRecord,
   marker: string,
@@ -566,7 +564,7 @@ export async function runNativePrReadinessStep(
     previousHead,
     showUnknownReviewerModel,
   );
-  if (body.length > 62000 || unsafe.test(body))
+  if (body.length > 62000 || containsPublishableSecret(body))
     throw new Error("Readiness comment exceeds safe publication boundaries");
   const bodyDigest = digest(body);
   const mine = (login: string) =>
