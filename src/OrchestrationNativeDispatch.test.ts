@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it as baseIt, vi } from "vitest";
 import { z } from "zod";
 import * as nativeValidation from "./OrchestrationNativeValidation.js";
 import { run } from "./run.js";
@@ -176,7 +176,57 @@ function assertPostPrEvidence(request: OrchestrationWorkerRequest) {
   return { evidenceBinding, implementation };
 }
 
-vi.mock("./run.js", () => ({ run: vi.fn() }));
+// #131: a test that times out keeps running after vitest moves on. Each test's
+// async work carries its own token; work from an ended test can neither call
+// the shared `run` mock nor restore a spy over the next test's spy.
+const isolation = vi.hoisted(() => ({
+  live: undefined as object | undefined,
+  scope: undefined as
+    | {
+        getStore(): object | undefined;
+        run<T>(store: object, callback: () => T): T;
+      }
+    | undefined,
+}));
+const currentTest = () => isolation.scope?.getStore() === isolation.live;
+vi.mock("./run.js", async () => {
+  const { AsyncLocalStorage } = await import("node:async_hooks");
+  isolation.scope = new AsyncLocalStorage<object>();
+  return {
+    run: new Proxy(vi.fn(), {
+      apply: (target, self, args) =>
+        isolation.scope!.getStore() === isolation.live
+          ? Reflect.apply(target, self, args)
+          : Promise.reject(
+              new Error("Stale test work called run after its test ended"),
+            ),
+    }),
+  };
+});
+const isolate =
+  <A extends unknown[]>(test: (...args: A) => unknown) =>
+  (...args: A) => {
+    const token = {};
+    isolation.live = token;
+    return isolation.scope!.run(token, () => test(...args));
+  };
+const it = new Proxy(baseIt, {
+  apply: (target, self, [name, test, timeout]) =>
+    Reflect.apply(target, self, [name, isolate(test), timeout]),
+  get: (target, key, receiver) =>
+    key === "each"
+      ? (...table: unknown[]) => {
+          const each = Reflect.apply(target.each, target, table) as (
+            ...args: unknown[]
+          ) => unknown;
+          return (name: unknown, test: () => unknown, timeout?: number) =>
+            each(name, isolate(test), timeout);
+        }
+      : Reflect.get(target, key, receiver),
+});
+const restoreSpy = (spy: { mockRestore(): unknown } | undefined) => {
+  if (currentTest()) spy?.mockRestore();
+};
 vi.mock("node:child_process", async (original) => {
   const actual = await original<typeof import("node:child_process")>();
   return {
@@ -209,6 +259,7 @@ vi.mock("node:child_process", async (original) => {
 const fixtures: { directory: string; store: OrchestrationWorkspaceStore }[] =
   [];
 afterEach(() => {
+  isolation.live = undefined;
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   vi.mocked(run).mockReset();
@@ -2124,7 +2175,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
                 observerHostname: os.hostname(),
               });
               await refused();
-              spy.mockRestore();
+              restoreSpy(spy);
             }
             let nativeDenied = false;
             if (process.platform === "win32")
@@ -2449,7 +2500,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
               const spy = probe(code);
               setOwner({ pid: probedPid });
               await refused({ code });
-              spy.mockRestore();
+              restoreSpy(spy);
             }
             let nativeDenied = false;
             if (process.platform === "win32")
@@ -2472,7 +2523,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
             await refused({
               message: "Stop and release native service before PR follow-up",
             });
-            gone.mockRestore();
+            restoreSpy(gone);
             setOwner({});
           }
           const ownerKey = `service-owner/${digest(config.id)}`;
@@ -3300,7 +3351,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
             .historicalNanoAiu,
         ).toBe(17e9);
       } finally {
-        selected.mockRestore();
+        restoreSpy(selected);
       }
     },
   );
@@ -3355,7 +3406,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
         expect(f.publisher.create).toHaveBeenCalledOnce();
         expect(vi.mocked(run)).toHaveBeenCalledTimes(repair ? 4 : 2);
       } finally {
-        selected.mockRestore();
+        restoreSpy(selected);
       }
     },
   );
@@ -3583,7 +3634,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
         f.store.read(prWorkerKey(config.id, lifecycle.proposalId)).value,
       ).toBeNull();
     } finally {
-      selected.mockRestore();
+      restoreSpy(selected);
     }
   });
   it("does not override a supplied independent lifecycle host with trusted-local publication readiness", async () => {
@@ -3960,7 +4011,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
                   : "Reviewed publication authority changed",
             );
           } finally {
-            spy?.mockRestore();
+            restoreSpy(spy);
           }
           const journal = new MultiProjectJournal(f.filename);
           try {
@@ -4032,7 +4083,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
         expect(selected).not.toHaveBeenCalled();
         expect(f.publisher.create).not.toHaveBeenCalled();
       } finally {
-        selected.mockRestore();
+        restoreSpy(selected);
       }
     },
   );
@@ -4057,7 +4108,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
         await f.pass(f.configuration);
         expect(selected).not.toHaveBeenCalled();
       } finally {
-        selected.mockRestore();
+        restoreSpy(selected);
       }
     },
   );
@@ -4583,7 +4634,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
       });
       expect(f.publisher.create).toHaveBeenCalledOnce();
     } finally {
-      selected.mockRestore();
+      restoreSpy(selected);
     }
   });
   // Controlled GET-only GitHub readiness for fixture PR 91; never a live hub.
@@ -4836,7 +4887,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
       expect(vi.mocked(run).mock.calls).toHaveLength(paidCalls);
       expect(f.publisher.create).toHaveBeenCalledOnce();
     } finally {
-      selected.mockRestore();
+      restoreSpy(selected);
     }
   }, 120_000);
   // #32 slice A: opt-in policy publication authority; controlled adapters only.
@@ -4968,7 +5019,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
             ]),
           );
       } finally {
-        selected.mockRestore();
+        restoreSpy(selected);
       }
     },
     120_000,
@@ -5448,7 +5499,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
         try {
           await f.pass(configuration);
         } finally {
-          oldRelease.mockRestore();
+          restoreSpy(oldRelease);
         }
         expect(phases).toEqual(["implement"]);
         const key = `local-execution/${digest([
@@ -6650,4 +6701,28 @@ process.exit(20);
     },
     60_000,
   );
+});
+
+// #131: work leaked by an ended (for example timed-out) test must not reach
+// the next test's `run` mock or restore over its spies.
+describe("ended-test isolation", () => {
+  const target = { method: () => "real" };
+  let release!: () => void;
+  let leaked!: Promise<unknown>;
+  it("leaks work past its own end", () => {
+    const own = vi.spyOn(target, "method").mockReturnValue("leaked");
+    // The continuation belongs to this test even though it runs later.
+    leaked = new Promise<void>((resolve) => (release = resolve)).then(() => {
+      restoreSpy(own);
+      return run({} as never);
+    });
+  });
+  it("is not reached by the earlier test's late work", async () => {
+    vi.mocked(run).mockResolvedValue("current" as never);
+    vi.spyOn(target, "method").mockReturnValue("current");
+    release();
+    await expect(leaked).rejects.toThrow("after its test ended");
+    expect(run).not.toHaveBeenCalled();
+    expect(target.method()).toBe("current");
+  });
 });
