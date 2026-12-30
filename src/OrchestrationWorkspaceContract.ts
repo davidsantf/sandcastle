@@ -307,6 +307,8 @@ export interface WorkspaceConfiguration {
     phaseDefinitions: z.infer<typeof workspacePhaseDefinitionSchema>[];
   };
   pollIntervalMs: number;
+  /** Opt-in bounded idle backoff for the local service pass loop. */
+  pollBackoff?: { maxIntervalMs: number; multiplier: number };
 }
 const projectSchema = z.custom<OrchestrationProject>((value) => {
   try {
@@ -458,11 +460,24 @@ export const workspaceConfigurationSchema = z.strictObject({
       .optional(),
   }),
   pollIntervalMs: z.number().int().min(100).max(3_600_000),
+  pollBackoff: z
+    .strictObject({
+      maxIntervalMs: z.number().int().min(100).max(3_600_000),
+      multiplier: z.number().gt(1).max(10),
+    })
+    .optional(),
 });
 export function parseWorkspaceConfiguration(
   value: unknown,
 ): WorkspaceConfiguration {
   const config = workspaceConfigurationSchema.parse(value);
+  if (
+    config.pollBackoff &&
+    config.pollBackoff.maxIntervalMs < config.pollIntervalMs
+  )
+    throw new Error(
+      "pollBackoff.maxIntervalMs must be at least pollIntervalMs",
+    );
   const catalog = parseOrchestrationCatalog({
     id: config.id,
     projects: config.projects,
