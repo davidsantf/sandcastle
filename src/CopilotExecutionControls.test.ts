@@ -588,30 +588,56 @@ describe("host-owned native execution controls", () => {
         const handle = await noSandbox().create({ worktreePath: cwd, env: {} });
         const controller = new AbortController();
         let tree: number[] = [];
-        let confirmed = false;
+        // A PID observed dead may be reused, so cleanup never touches it.
+        const seenDead = new Set<number>();
+        const gone = (pid: number) => {
+          if (seenDead.has(pid)) return true;
+          if (alive(pid)) return false;
+          seenDead.add(pid);
+          return true;
+        };
+        // Bounded below the test timeout so the seam is always restored even
+        // if the fallback regresses and the run never settles.
+        const bounded = <T>(promise: Promise<T>, ms: number) => {
+          let timer: NodeJS.Timeout | undefined;
+          return Promise.race([
+            promise,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error("fallback did not settle the run")),
+                ms,
+              );
+            }),
+          ]).finally(() => clearTimeout(timer));
+        };
         try {
           await expect
             .poll(() => fs.existsSync(beats), { timeout: 10000 })
             .toBe(true);
           const script = `const g=require("node:child_process").spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore",detached:true});g.unref();require("node:fs").writeFileSync(${JSON.stringify(pidFile)},[process.ppid,process.pid,g.pid].join(" "));console.log("ready");setInterval(()=>{},1000);`;
           await expect(
-            handle.execFile!(process.execPath, ["-e", script], {
-              signal: controller.signal,
-              timeoutMs: 60000,
-              onLine: (line) => {
-                if (line !== "ready") return;
-                tree = fs.readFileSync(pidFile, "utf8").split(" ").map(Number);
-                controller.abort();
-              },
-            }),
+            bounded(
+              handle.execFile!(process.execPath, ["-e", script], {
+                signal: controller.signal,
+                timeoutMs: 60000,
+                onLine: (line) => {
+                  if (line !== "ready") return;
+                  tree = fs
+                    .readFileSync(pidFile, "utf8")
+                    .split(" ")
+                    .map(Number);
+                  controller.abort();
+                },
+              }),
+              30000,
+            ),
           ).rejects.toThrow("Owned process-tree termination failed");
           expect(tree).toHaveLength(3);
           // The worker's parent is the launcher host, never this test process.
           expect(tree[0]).not.toBe(process.pid);
           await expect
-            .poll(() => tree.some(alive), { timeout: 10000 })
-            .toBe(false);
-          confirmed = true;
+            .poll(() => tree.every(gone), { timeout: 10000 })
+            .toBe(true);
           expect(alive(bystander.pid!)).toBe(true);
           const seen = fs.readFileSync(beats, "utf8").length;
           await expect
@@ -621,14 +647,14 @@ describe("host-owned native execution controls", () => {
             .toBeGreaterThan(seen);
         } finally {
           Object.assign(windowsJobTermination, defaults);
-          if (!confirmed)
-            for (const pid of tree) {
-              try {
-                if (alive(pid)) process.kill(pid, "SIGKILL");
-              } catch {
-                // Best effort cleanup only after a failed assertion.
-              }
+          // Killing a surviving launcher first closes the job on its members.
+          for (const pid of tree) {
+            try {
+              if (!gone(pid)) process.kill(pid, "SIGKILL");
+            } catch {
+              // Best effort cleanup only after a failed assertion.
             }
+          }
           if (bystander.exitCode === null && bystander.signalCode === null) {
             const exited = new Promise((resolve) =>
               bystander.once("exit", resolve),
@@ -636,7 +662,7 @@ describe("host-owned native execution controls", () => {
             bystander.kill();
             await exited;
           }
-          await handle.close();
+          await bounded(handle.close(), 10000).catch(() => undefined);
         }
       }, 60000);
 
