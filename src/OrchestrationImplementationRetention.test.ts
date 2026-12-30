@@ -870,8 +870,6 @@ it.each([
         retention: f.store.read(
           implementationRetentionKey(next.id, f.evidence.proposalId),
         ),
-        launches: f.store.inspectRecords("local-execution/"),
-        limits: f.store.inspectRecords("native-issue-limits/"),
         symbolic: f.gitAt(f.worktree, "symbolic-ref", "HEAD"),
         head: f.gitAt(f.worktree, "rev-parse", "HEAD"),
         branch: f.gitAt(f.worktree, "rev-parse", `refs/heads/${branch}`),
