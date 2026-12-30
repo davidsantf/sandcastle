@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -491,6 +492,71 @@ describe("host-owned native execution controls", () => {
           await handle.close();
         }
       }, 20000);
+
+      it.each(["cancel", "deadline"] as const)(
+        "leaves a process outside the job running when members end on %s",
+        async (ending) => {
+          const cwd = folder();
+          const pidFile = path.join(cwd, "member.pid");
+          const beats = path.join(cwd, "bystander.beats");
+          // A test-owned process outside the worker's job, never a real one.
+          const bystander = spawn(
+            process.execPath,
+            [
+              "-e",
+              `setInterval(()=>require("node:fs").appendFileSync(${JSON.stringify(beats)},"b"),50)`,
+            ],
+            { stdio: "ignore", windowsHide: true },
+          );
+          const handle = await noSandbox().create({
+            worktreePath: cwd,
+            env: {},
+          });
+          const controller = new AbortController();
+          try {
+            await expect
+              .poll(() => fs.existsSync(beats), { timeout: 10000 })
+              .toBe(true);
+            await expect(
+              handle.execFile!(
+                process.execPath,
+                [
+                  "-e",
+                  `${spawnDetached(pidFile)}console.log("ready");setInterval(()=>{},1000);`,
+                ],
+                {
+                  signal: controller.signal,
+                  timeoutMs: ending === "deadline" ? 5000 : 20000,
+                  onLine: (line) => {
+                    if (line === "ready" && ending === "cancel")
+                      controller.abort();
+                  },
+                },
+              ),
+            ).rejects.toThrow(/canceled or deadline exceeded/);
+            expect(controller.signal.aborted).toBe(ending === "cancel");
+            expect(alive(Number(fs.readFileSync(pidFile, "utf8")))).toBe(false);
+            expect(alive(bystander.pid!)).toBe(true);
+            const seen = fs.readFileSync(beats, "utf8").length;
+            await expect
+              .poll(() => fs.readFileSync(beats, "utf8").length, {
+                timeout: 5000,
+              })
+              .toBeGreaterThan(seen);
+          } finally {
+            killRecorded(pidFile);
+            if (bystander.exitCode === null && bystander.signalCode === null) {
+              const exited = new Promise((resolve) =>
+                bystander.once("exit", resolve),
+              );
+              bystander.kill();
+              await exited;
+            }
+            await handle.close();
+          }
+        },
+        40000,
+      );
 
       it("terminates an orphan whose intermediate parent already exited", async () => {
         const cwd = folder();
