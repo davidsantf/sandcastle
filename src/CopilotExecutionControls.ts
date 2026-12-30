@@ -1,5 +1,8 @@
 import { z } from "zod";
 
+export const copilotNativeAdmissionPolicySchema =
+  z.literal("pinned-local-files");
+
 export const copilotCliVersionSchema = z
   .string()
   .max(100)

@@ -33,6 +33,9 @@ process.stdin.on("data", (chunk) => {
         reply({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "auth failed token ghp_fakeSecretValue0000000000000000000000" } });
       else if (mode === "malformed")
         reply({ jsonrpc: "2.0", id: message.id, result: { models: "none" } });
+      else if (mode === "null-envelope") reply(null);
+      else if (mode === "array-envelope") reply([]);
+      else if (mode === "primitive-envelope") reply("synthetic-secret-error");
       else {
         process.stdout.write("not json noise\\n");
         reply({ jsonrpc: "2.0", id: message.id, result: { sessionId: "s", models: { currentModelId: "gpt-x", availableModels: [{ modelId: "auto", name: "Auto" }, { modelId: "gpt-x", name: "X" }] } } });
@@ -125,6 +128,9 @@ describe("probeCopilotModelAvailability", () => {
   it.each([
     ["auth-error", "rpc-error"],
     ["malformed", "malformed-response"],
+    ["null-envelope", "malformed-response"],
+    ["array-envelope", "malformed-response"],
+    ["primitive-envelope", "malformed-response"],
     ["exit", "exited"],
   ])("reports %s as unknown without copying output", async (mode, cause) => {
     const { report, pid, methods } = await probe(mode, ["gpt-x"]);
@@ -134,6 +140,7 @@ describe("probeCopilotModelAvailability", () => {
       models: [{ modelId: "gpt-x", status: "unknown" }],
     });
     expect(JSON.stringify(report)).not.toContain("ghp_");
+    expect(JSON.stringify(report)).not.toContain("synthetic-secret");
     expect(methods).not.toContain("session/prompt");
     expect(alive(pid)).toBe(false);
   });
