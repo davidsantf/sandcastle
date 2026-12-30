@@ -354,8 +354,11 @@ attach through `writePrReadinessEvidence`, one item per head and kind. The
 reviewer/implementer relationship comes from the terminal initial-loop review
 bound to the completed publication and its exact head, or, for a later head,
 from the single pushed post-PR follow-up whose typed clean review covered that
-exact revision. That follow-up review is paired only with the same operation's
-completed fix of the reviewed revision; any other pairing is `unknown`.
+exact revision. That follow-up review is paired only with the completed fix of
+the reviewed revision: the same operation's fix or, for a `reuseCandidateFrom`
+candidate, the source operation's fix while its retained record still matches the
+digest bound at `begin`. Any other pairing is recorded as `unknown`. Readiness
+still shows `unknown` for a reused-candidate head.
 Missing or ambiguous model telemetry is shown in the optional comment as
 `unknown` without retaining a readiness evidence item. Heads without a host
 review omit the line.
