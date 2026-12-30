@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
+import path from "node:path";
+import { noSandbox } from "./sandboxes/no-sandbox.js";
 import {
   OrchestrationWorkspaceStore,
   readWorkspaceConfiguration,
@@ -26,7 +28,7 @@ const handle = await startLocalOrchestrationService({
         action: "discover",
         intent: { fixture: "one" },
       },
-      async () => {
+      async (signal) => {
         appendFileSync(marker, "effect\n");
         if (mode === "crash-worker") {
           // An owned worker that outlives its coordinator, like an orphaned CLI.
@@ -41,11 +43,31 @@ const handle = await startLocalOrchestrationService({
           );
           process.stdout.write(`worker-pid:${worker.pid}\n`);
         }
+        if (mode === "crash-job") {
+          // The production Windows path: a worker in the verified Job Object,
+          // with a detached grandchild that a plain tree kill would miss.
+          const sandbox = await noSandbox().create({
+            worktreePath: path.dirname(marker),
+            env: {},
+          });
+          const pids = JSON.stringify(`${marker}.pids`);
+          const script = `const fs=require("node:fs");const g=require("node:child_process").spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore",detached:true});g.unref();fs.writeFileSync(${pids},process.pid+" "+g.pid);console.log("ready");setInterval(()=>{},1000);`;
+          await new Promise<void>((resolve, reject) => {
+            sandbox.execFile!(process.execPath, ["-e", script], {
+              signal,
+              timeoutMs: 600_000,
+              onLine: (line) => {
+                if (line === "ready") resolve();
+              },
+            }).then(() => reject(new Error("job-worker-settled")), reject);
+          });
+        }
         process.stdout.write("effect-started\n");
         if (
           mode === "crash" ||
           mode === "pid-1-crash" ||
-          mode === "crash-worker"
+          mode === "crash-worker" ||
+          mode === "crash-job"
         )
           await new Promise<void>(() => undefined);
         return "fixture-receipt";

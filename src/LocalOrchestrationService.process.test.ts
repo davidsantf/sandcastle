@@ -78,7 +78,7 @@ function fixture() {
       permissions: [{ projectId: "app", action: "discover" }],
     },
   }));
-  const start = (mode = "normal") => {
+  const start = (mode = "normal", env?: NodeJS.ProcessEnv) => {
     const child = spawn(
       process.execPath,
       [
@@ -95,7 +95,11 @@ function fixture() {
         marker,
         mode,
       ],
-      { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        ...(env ? { env: { ...process.env, ...env } } : {}),
+      },
     );
     children.push(child);
     let output = "";
@@ -317,8 +321,9 @@ describe.runIf(process.platform === "win32")(
       expect(alive(pid)).toBe(true);
       await waitForServiceCondition(() => existsSync(`${f.marker}.worker`));
       await kill(first.child);
-      // Workers are spawned non-detached on win32 (src/sandboxes/no-sandbox.ts),
-      // so they share the coordinator's kill-on-close job and cannot outlive it.
+      // A non-detached child shares the coordinator's kill-on-close libuv job
+      // and cannot outlive it. Production workers use the verified Job Object
+      // instead; see the crash-job test below.
       await waitForServiceCondition(() => !alive(pid), 10_000);
       const beats = readFileSync(`${f.marker}.worker`, "utf8");
 
@@ -339,6 +344,57 @@ describe.runIf(process.platform === "win32")(
       expect(second.child.exitCode).toBe(0);
       expect(reserved(f)).toEqual({ reserved: 1, completed: 0 });
     }, 90_000);
+
+    it("terminates a Job Object worker and its detached grandchild with a killed coordinator, without replay", async () => {
+      const f = fixture();
+      // Launcher compilation shares the pass deadline; keep the deadline out
+      // of the way so only the coordinator kill can retire the worker.
+      updateWorkspaceConfiguration(f.store, f.configuration.revision, (v) => ({
+        ...v,
+        focus: {
+          ...v.focus,
+          budgets: { ...v.focus.budgets, maxRuntimeMs: 300_000 },
+        },
+      }));
+      // Job result directories go under the fixture folder, not the shared temp.
+      const first = f.start("crash-job", {
+        TEMP: f.directory,
+        TMP: f.directory,
+      });
+      await first.ready();
+      await waitForServiceCondition(
+        () => first.output().includes("effect-started"),
+        90_000,
+      );
+      const pids = readFileSync(`${f.marker}.pids`, "utf8")
+        .trim()
+        .split(" ")
+        .map(Number);
+      expect(pids).toHaveLength(2);
+      orphans.push(...pids);
+      expect(pids.map(alive)).toEqual([true, true]);
+
+      await kill(first.child);
+      await waitForServiceCondition(() => !pids.some(alive), 20_000);
+      const recorded = readFileSync(`${f.marker}.pids`, "utf8");
+
+      const second = f.start();
+      await second.ready();
+      await waitForServiceCondition(() =>
+        second.output().includes("pass-blocked"),
+      );
+      const status = await sendLocalOrchestrationControl(control(f), {
+        action: "status",
+      });
+      expect(status.operations).toEqual({ reserved: 1, completed: 0 });
+      expect(readFileSync(f.marker, "utf8")).toBe("effect\n");
+      expect(readFileSync(`${f.marker}.pids`, "utf8")).toBe(recorded);
+
+      await sendLocalOrchestrationControl(control(f), { action: "stop" });
+      await waitForServiceCondition(() => second.child.exitCode !== null);
+      expect(second.child.exitCode).toBe(0);
+      expect(reserved(f)).toEqual({ reserved: 1, completed: 0 });
+    }, 180_000);
 
     it("reports stopping, never stopped, while an admitted effect has not settled, and never replays it after a kill", async () => {
       const f = fixture();
