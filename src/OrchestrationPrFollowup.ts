@@ -1563,8 +1563,9 @@ export async function runWorkspacePrFollowup(
       const nextState = classified.state;
       if ((await git("rev-parse", `refs/heads/${task.branch}`)) !== revision)
         throw new Error("Reviewer changed candidate");
-      // #92 evidence only: the implementer is this operation's completed fix
-      // of exactly this revision; anything else stays `unknown`.
+      // #92 evidence only: the implementer is the completed fix of exactly this
+      // revision, from this operation or, for a reused candidate, from the
+      // unchanged source operation bound at `begin`; anything else is `unknown`.
       try {
         const observe = (
           bound: { invocation: string; intent: string },
@@ -1580,24 +1581,50 @@ export async function runWorkspacePrFollowup(
             requestDigest: digest(bound),
             stage,
           });
-        const fixRequest = z
-          .object({
-            request: z
-              .object({
-                stage: z.literal("fix"),
-                invocation: z.literal(`pr-fix-${command.operationId}`),
-                intent: z.string(),
-              })
-              .passthrough(),
-          })
-          .safeParse(record.phaseRequests?.fix);
-        const fixed =
-          record.state === "fixed" &&
-          record.revision === revision &&
-          z.object({ kind: z.literal("completed") }).safeParse(record.fix)
-            .success &&
-          fixRequest.success
+        const completedFix = (
+          owner: z.infer<typeof recordSchema>,
+          operationId: string,
+        ) => {
+          const fixRequest = z
+            .object({
+              request: z
+                .object({
+                  stage: z.literal("fix"),
+                  invocation: z.literal(`pr-fix-${operationId}`),
+                  intent: z.string(),
+                })
+                .passthrough(),
+            })
+            .safeParse(owner.phaseRequests?.fix);
+          return owner.revision === revision &&
+            z.object({ kind: z.literal("completed") }).safeParse(owner.fix)
+              .success &&
+            fixRequest.success
             ? fixRequest.data.request
+            : undefined;
+        };
+        const reuse = record.candidateReuse;
+        const source =
+          reuse?.revision === revision
+            ? recordSchema.safeParse(
+                completionStore!.read(reuse.sourceKey).value,
+              )
+            : undefined;
+        const fixed = !reuse
+          ? record.state === "fixed"
+            ? completedFix(record, command.operationId)
+            : undefined
+          : source?.success &&
+              digest(source.data) === reuse.sourceDigest &&
+              reuse.sourceKey ===
+                prFollowupKey(
+                  config.id,
+                  proposal.id,
+                  source.data.operationId,
+                ) &&
+              source.data.proposalId === proposal.id &&
+              digest(source.data.fix) === digest(reuse.fix)
+            ? completedFix(source.data, source.data.operationId)
             : undefined;
         const implementer = fixed && observe(fixed, "fix");
         const reviewer = observe(request, "review");

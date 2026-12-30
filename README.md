@@ -261,7 +261,8 @@ repaired reviews require the same exact-envelope typed assessment; empty legacy
 findings alone cannot become clean. Separate host telemetry records the
 model-family relationship for each exact initial-loop or post-PR follow-up review
 and the implementation or repair it reviewed. A post-PR review is paired only with
-the same follow-up's completed fix of that revision; otherwise it is `unknown`. It reports `unknown` when host evidence is missing or ambiguous,
+the completed fix of that exact revision: the same follow-up's fix or, for a
+reused candidate, the unchanged source follow-up's fix. Otherwise it is `unknown`. It reports `unknown` when host evidence is missing or ambiguous,
 including mixed-family Auto/Fusion routing. This does not change readiness or
 substitute for human approval. Marked retained reviews revalidate the raw
 receipt and typed outcome before clean reuse, automatic publication readiness or

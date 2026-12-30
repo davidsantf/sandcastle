@@ -23,6 +23,7 @@ import type {
 import type { WorkspaceConfiguration } from "./OrchestrationWorkspaceContract.js";
 import {
   createWorkspaceNativeDispatcher,
+  modelObservationKey,
   readNativeDispatchBinding,
 } from "./OrchestrationNativeDispatch.js";
 import {
@@ -1302,6 +1303,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
     "drift",
     "unknown",
     "quarantine",
+    "quarantine-reuse-drift",
     "quarantine-resolved",
     "review",
     "evidence-revision",
@@ -2424,7 +2426,8 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
         const calls = vi.mocked(run).mock.calls.length;
         if (mode.startsWith("quarantine")) {
           const selectedModel = "fixture-model";
-          const requestedModel = mode === "quarantine" ? selectedModel : "auto";
+          const requestedModel =
+            mode === "quarantine-resolved" ? "auto" : selectedModel;
           const request: OrchestrationWorkerRequest = {
             stage: "plan",
             invocation: `pr-plan-${command.operationId}`,
@@ -2729,8 +2732,48 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
           expect(f.store.read(limitsKey)).toEqual(accounting);
           expect(() => limits.reserve(request)).toThrow("no replay");
           expect(vi.mocked(run).mock.calls).toHaveLength(calls);
-          if (mode !== "quarantine") return;
+          if (mode === "quarantine-resolved") return;
           const sourceOperation = randomUUID();
+          // Injected host evidence for the source operation's completed fix.
+          const sourceFix: OrchestrationWorkerRequest = {
+            ...request,
+            stage: "fix",
+            invocation: `pr-fix-${sourceOperation}`,
+            intent: digest("fixture-source-fix"),
+          };
+          f.store.compareAndSwap(
+            `local-execution/${digest([config.id, sourceFix.invocation])}`,
+            0,
+            {
+              trust: "trusted-local",
+              backendAttested: false,
+              invocation: sourceFix.invocation,
+              intent: sourceFix.intent,
+              requestDigest: digest(sourceFix),
+              stage: "fix",
+              outcome: "completed",
+              projectId: binding.task.projectId,
+              taskId: binding.task.id,
+              configurationRevision: config.revision,
+            },
+            { kind: "fixture-source-fix-launch", at: new Date().toISOString() },
+          );
+          f.store.compareAndSwap(
+            modelObservationKey(
+              config.id,
+              sourceFix.invocation,
+              digest(sourceFix),
+            ),
+            0,
+            {
+              source: "copilot-session-usage",
+              sessionId: randomUUID(),
+              sessionDigest: digest("fixture-source-fix-session"),
+              models: ["gpt-6-luna"],
+              family: "gpt",
+            },
+            { kind: "fixture-source-fix-model", at: new Date().toISOString() },
+          );
           const sourceKey = prFollowupKey(
             config.id,
             command.proposalId,
@@ -2742,6 +2785,9 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
             {
               ...retained.value!,
               operationId: sourceOperation,
+              phaseRequests: {
+                fix: { request: sourceFix, deadline: Date.now() + 1000 },
+              },
               fix: {
                 kind: "completed",
                 artifact:
@@ -2806,17 +2852,37 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
             state: "work",
             operationId: next.operationId,
           });
+          if (mode === "quarantine-reuse-drift") {
+            // The source changes after `begin` bound its digest.
+            const source = f.store.read(sourceKey);
+            f.store.compareAndSwap(
+              sourceKey,
+              source.version,
+              { ...source.value!, plan: "Drifted source record" },
+              { kind: "fixture-source-drift", at: new Date().toISOString() },
+            );
+          }
           vi.spyOn(
             nativeUsage,
             "createCopilotUsageCollector",
-          ).mockImplementation(() => ({
+          ).mockImplementation((_request, _model, telemetry) => ({
             capture: () => {},
-            finish: async () => ({
-              state: "complete",
-              sessionId: randomUUID(),
-              sessionDigest: digest("fixture-review"),
-              totalNanoAiu: 123,
-            }),
+            finish: async () => {
+              const sessionId = randomUUID();
+              telemetry?.observe({
+                source: "copilot-session-usage",
+                sessionId,
+                sessionDigest: digest("fixture-review"),
+                models: ["claude-opus-5.5"],
+                family: "claude",
+              });
+              return {
+                state: "complete",
+                sessionId,
+                sessionDigest: digest("fixture-review"),
+                totalNanoAiu: 123,
+              };
+            },
           }));
           const tick = createWorkspaceNativeTick({
             githubWorkflowTransport: github,
@@ -2851,6 +2917,29 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
               prFollowupKey(config.id, command.proposalId, next.operationId),
             ).value,
           ).toMatchObject({ state: "acknowledged" });
+          const pairing = f.store.read(
+            prFollowupReviewModelKey(
+              config.id,
+              command.proposalId,
+              next.operationId,
+              head,
+            ),
+          ).value;
+          expect(pairing).toMatchObject({
+            reviewInvocation: `pr-review-${next.operationId}`,
+            revision: head,
+            reviewer: { family: "claude" },
+          });
+          if (mode === "quarantine-reuse-drift") {
+            expect(pairing).toMatchObject({ relationship: "unknown" });
+            expect(pairing).not.toHaveProperty("implementer");
+            expect(pairing).not.toHaveProperty("implementerInvocation");
+          } else
+            expect(pairing).toMatchObject({
+              implementerInvocation: sourceFix.invocation,
+              implementer: { family: "gpt", models: ["gpt-6-luna"] },
+              relationship: "different-family",
+            });
           expect(
             vi
               .mocked(run)
