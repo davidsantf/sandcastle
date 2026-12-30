@@ -98,7 +98,11 @@ export async function readGitHubBranchProtection(
   return { protection: {}, verifiedUnprotected: true };
 }
 
-/** Host-only gh transport. CLI auth is never put into worker prompts. */
+/**
+ * Host-only gh transport. CLI auth is never put into worker prompts. Like
+ * `githubWorkflowTransport`, a failure keeps only a recognized HTTP status
+ * from stderr, so callers can tell a 404 from permission or transport errors.
+ */
 export const githubCliTransport: OrchestrationHubTransport = (
   endpoint,
   signal,
@@ -112,11 +116,12 @@ export const githubCliTransport: OrchestrationHubTransport = (
       "gh",
       ["api", endpoint, "-H", "Accept: application/vnd.github+json"],
       { signal, maxBuffer: 4 * 1024 * 1024, timeout: 30_000 },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
         if (error) {
+          const status = /HTTP (403|404|429)\b/.exec(String(stderr))?.[1];
           reject(
             new Error(
-              "GitHub read failed; check host gh authentication and repository access",
+              `GitHub read failed${status ? ` (${status})` : ""}; check host gh authentication and repository access`,
             ),
           );
           return;
