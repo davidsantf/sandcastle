@@ -112,6 +112,34 @@ describe("host-captured review evidence", () => {
     expect(evidence.provenance).toEqual(provenance);
     expect(evidence.validation).toEqual(validation);
   });
+  it("accepts and binds host validation provenance (OS/runtime, command, limitations)", () => {
+    const { request, validation } = fixture();
+    const withProvenance = {
+      ...validation,
+      host: {
+        platform: "win32",
+        release: "10.0",
+        arch: "x64",
+        node: "v22.0.0",
+      },
+      limitations: ["Host-run checks: executed on this host without a sandbox"],
+      checks: validation.checks.map((check) => ({
+        ...check,
+        command: "npm run test",
+      })),
+    };
+    request.artifacts.verify = JSON.stringify(withProvenance);
+    expect(buildPostPrReviewEvidence(request).validation).toEqual(
+      withProvenance,
+    );
+    request.artifacts.verify = JSON.stringify({
+      ...withProvenance,
+      host: { ...withProvenance.host, environment: "leak" },
+    });
+    expect(() => buildPostPrReviewEvidence(request)).toThrow(
+      "Invalid post-PR review evidence",
+    );
+  });
   function initialFixture(
     changeOriginal?: (request: OrchestrationWorkerRequest) => void,
   ) {
@@ -201,6 +229,26 @@ describe("host-captured review evidence", () => {
       expect(evidence.scopes).toEqual(["src"]);
       expect(evidence.validation.checks[0]!.name).toBe("regression");
       expect(evidence.binding.sourceRevision).toBe("opaque-hub-source-v7");
+    });
+
+    it("retains host validation provenance in initial-review evidence", () => {
+      const f = initialFixture();
+      const host = {
+        platform: "linux",
+        release: "6.0",
+        arch: "x64",
+        node: "v22.0.0",
+      };
+      Object.assign(f.wrapper.validation, {
+        host,
+        limitations: ["Host-run checks"],
+      });
+      Object.assign(f.wrapper.validation.checks[0]!, {
+        command: "node check.js",
+      });
+      const evidence = f.capture();
+      expect(evidence.validation).toEqual(f.wrapper.validation);
+      expect(initialReviewEvidenceSchema.parse(evidence)).toEqual(evidence);
     });
 
     it("represents absent optional baseline and validation metadata as null, retaining partial coverage", () => {

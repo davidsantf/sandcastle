@@ -1682,7 +1682,12 @@ inconsistent or zero-scope receipts cannot be green. A failing check records
 failure and stops the lane. Timeout, interruption, lost binding, or a mutated
 snapshot records unknown evidence. Each proposal gets a same-journal admission
 before execution plus exact configuration/revision/command bindings, bounded
-output digests, exit codes and counts in its lifecycle summary. A reserved crash
+output digests, exit codes and counts in its lifecycle summary. New records also
+retain provenance for reruns: the host OS/release/architecture and Node version,
+a human-readable rendering of each run check's registered argv (withheld when it
+looks secret-shaped; the command digest stays the binding) and limitations such
+as host-run execution, checks not run and unknown outcomes. No environment
+values are recorded. Older records without these fields still read unchanged. A reserved crash
 outcome is held, never automatically rerun. Checks cannot edit their snapshot,
 grant implementation/review/publication authority or claim independent evidence.
 Passing local tests still leaves needs-input for unavailable independent
