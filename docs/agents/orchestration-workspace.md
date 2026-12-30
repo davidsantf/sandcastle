@@ -1213,7 +1213,14 @@ in your installation**. Names are identifiers, not credentials or URLs; builtin
 MCPs are disabled separately. The host does not silently infer or rewrite global
 MCP configuration. Only the `local-files` profile and its documented fields are
 accepted. Credit limits are integers 30-9000000; continuation limits 0-100; process
-deadlines 1000-3600000 milliseconds. Duplicate MCP names, unknown controls and
+deadlines 1000-3600000 milliseconds. The optional `maxOutputBytes` (an integer
+1024-1073741824) caps the worker's total stdout plus stderr bytes; omitting it
+keeps output uncapped, as before. A worker that exceeds the cap is terminated
+through the same owned process-tree path as a deadline (on Windows, the
+verified Job Object below) and fails with `Direct process output limit exceeded;
+outcome is unknown`; it never completes and is never automatically replayed. If
+termination cannot be confirmed, `Owned process-tree termination failed` is
+reported instead. No default cap is set. Duplicate MCP names, unknown controls and
 nonliteral/root/escaping task scopes are rejected. Roots or scopes that cannot
 be represented as literal native tool approvals are refused before launch.
 
