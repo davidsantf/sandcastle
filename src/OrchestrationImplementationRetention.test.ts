@@ -40,6 +40,10 @@ import { orchestrationServiceDigest } from "./OrchestrationOperations.js";
 import { buildLogFilename } from "./run.js";
 import { retainedNativeReservationContinuation } from "./OrchestrationNativeDispatch.js";
 
+// Real git/process fixtures can exceed the 5s default under load. A timed-out
+// body keeps running with ledger.sqlite open, so afterEach then hits EBUSY.
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
+
 const roots: string[] = [];
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");
