@@ -1330,6 +1330,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
     "worker-preparation",
     "worker-preparation-admitted",
     "worker-pause",
+    "worker-fix-cancel",
     "worker-hostile",
     "worker-hostile-obeyed",
     "E2a typed post-PR verdict legacy-empty",
@@ -1652,6 +1653,39 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
               return result;
             });
           }
+          const cancelFix = new AbortController();
+          let fixCalls = 0;
+          if (mode === "worker-fix-cancel") {
+            const previousInvoke = vi.mocked(run).getMockImplementation()!;
+            vi.mocked(run).mockImplementation(async (options) => {
+              const request: OrchestrationWorkerRequest = JSON.parse(
+                String(options.prompt)
+                  .split("Host request (JSON data):\n")[1]!
+                  .split("\n\nReturn exactly")[0]!,
+              );
+              if (request.stage !== "fix") return previousInvoke(options);
+              fixCalls++;
+              const { signal } = options;
+              expect(signal).toBeDefined();
+              // Cancel the pass while the fix is running; the fake fix only
+              // settles through the abort it receives.
+              cancelFix.abort(
+                new Error("Injected cancellation during post-PR fix"),
+              );
+              return new Promise<never>((_, reject) => {
+                const stuck = setTimeout(
+                  () => reject(new Error("Fix never observed cancellation")),
+                  20_000,
+                );
+                const abort = () => {
+                  clearTimeout(stuck);
+                  reject(signal!.reason);
+                };
+                if (signal!.aborted) abort();
+                else signal!.addEventListener("abort", abort, { once: true });
+              });
+            });
+          }
           if (mode === "worker-conflict") {
             const previousInvoke = vi.mocked(run).getMockImplementation()!;
             vi.mocked(run).mockImplementation(async (options) => {
@@ -1849,6 +1883,83 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
             } finally {
               await pausedHandle.stop();
             }
+            return;
+          }
+          if (mode === "worker-fix-cancel") {
+            const followups = () =>
+              z
+                .array(z.string())
+                .parse(
+                  f.store.read(`native-pr-followup-index/${digest(config.id)}`)
+                    .value ?? [],
+                )
+                .map((key) =>
+                  prFollowupRecordSchema.parse(f.store.read(key).value),
+                );
+            const pass = (signal?: AbortSignal) =>
+              runLocalOrchestrationPass({
+                configuration: config,
+                store: f.store,
+                ...(signal ? { signal } : {}),
+                tick: async (context) => {
+                  outcome = await tick({ ...context, journalPath: f.filename });
+                },
+              });
+            const writes = () =>
+              github.mock.calls.filter(
+                (call) => ((call as unknown[])[1] ?? "GET") !== "GET",
+              );
+            const assertFailClosed = () => {
+              const records = followups();
+              expect(records.map((record) => record.state)).toEqual([
+                "fix-reserved",
+              ]);
+              expect(records[0]).not.toHaveProperty("fix");
+              expect(records[0]).not.toHaveProperty("acknowledgment");
+              expect(records[0]).not.toHaveProperty("acknowledgmentReceipt");
+              expect(fixCalls).toBe(1);
+              expect(pushes).toBe(0);
+              expect(writes()).toEqual([]);
+            };
+            expect(await pass(cancelFix.signal)).toMatchObject({
+              state: "blocked",
+              lastFailure: { phase: "tick", classification: "cancelled" },
+            });
+            assertFailClosed();
+            // Reopen: the retained reservation holds; nothing is relaunched.
+            await pass();
+            expect(outcome).toMatchObject({
+              postPublication: {
+                state: "blocked",
+                diagnostic: expect.stringContaining("never replay"),
+              },
+            });
+            assertFailClosed();
+            const [record] = followups();
+            await expect(
+              runWorkspacePrFollowup(
+                f.filename,
+                {
+                  action: "fix",
+                  proposalId: lifecycle.proposalId,
+                  operationId: record!.operationId,
+                },
+                { github },
+              ),
+            ).rejects.toThrow("no replay");
+            await expect(
+              runWorkspacePrFollowup(
+                f.filename,
+                {
+                  action: "push",
+                  proposalId: lifecycle.proposalId,
+                  operationId: record!.operationId,
+                  revision: head,
+                },
+                { github },
+              ),
+            ).rejects.toThrow("Current clean separate review required");
+            assertFailClosed();
             return;
           }
           if (mode.startsWith("worker-preparation")) {
