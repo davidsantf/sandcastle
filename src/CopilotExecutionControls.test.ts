@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -7,6 +8,7 @@ import { Effect } from "effect";
 import { copilot } from "./AgentProvider.js";
 import { copilotExecutionControlsSchema } from "./CopilotExecutionControls.js";
 import { noSandbox } from "./sandboxes/no-sandbox.js";
+import { windowsJobTermination } from "./sandboxes/windowsJob.js";
 import { makeSandboxFromHandle } from "./SandboxFactory.js";
 import { defaultWorkspaceConfiguration } from "./OrchestrationWorkspace.js";
 import { parseWorkspaceConfiguration } from "./OrchestrationWorkspaceContract.js";
@@ -46,6 +48,18 @@ describe("host-owned native execution controls", () => {
     expect(command.process!.args).toContain("apply_patch");
     expect(command.process!.timeoutMs).toBe(2000);
     expect(command.process!.scopedFiles).toEqual(["src/value.txt"]);
+    // The output cap is opt-in: omitted controls carry no cap.
+    expect(command.process).not.toHaveProperty("maxOutputBytes");
+  });
+  it("carries an opted-in output cap to the direct process launch", () => {
+    const command = copilot("auto", {
+      executionControls: copilotExecutionControlsSchema.parse({
+        ...controls,
+        maxOutputBytes: 65536,
+      }),
+      fileScopes: ["src/value.txt"],
+    }).buildPrintCommand({ prompt: "x", dangerouslySkipPermissions: false });
+    expect(command.process).toMatchObject({ maxOutputBytes: 65536 });
   });
   it("generates exact shell-free argv and overrides broad inherited auto-approval", () => {
     const agent = copilot("auto", {
@@ -113,6 +127,9 @@ describe("host-owned native execution controls", () => {
     { maxAiCredits: 29 },
     { maxAiCredits: Infinity },
     { timeoutMs: 0 },
+    { maxOutputBytes: 1023 },
+    { maxOutputBytes: 1.5 },
+    { maxOutputBytes: 1_073_741_825 },
     { maxAutopilotContinues: -1 },
     { profile: "unrestricted" },
     { disabledMcpServers: ["same", "same"] },
@@ -326,6 +343,63 @@ describe("host-owned native execution controls", () => {
       .toBe(false);
     await handle.close();
   }, 15000);
+  it("keeps unbounded output unchanged when no output cap is configured", async () => {
+    const handle = await noSandbox().create({
+      worktreePath: folder(),
+      env: {},
+    });
+    try {
+      const script = `const s="y".repeat(1023)+"\\n";for(let i=0;i<300;i++){process.stdout.write(s);process.stderr.write(s);}`;
+      const result = await handle.execFile!(process.execPath, ["-e", script], {
+        signal: new AbortController().signal,
+        timeoutMs: 15000,
+      });
+      expect(result.exitCode).toBe(0);
+    } finally {
+      await handle.close();
+    }
+  }, 20000);
+  it("fails closed and terminates the owned tree when an opted-in output cap is exceeded", async () => {
+    const cwd = folder();
+    const childPid = path.join(cwd, "child.pid");
+    const handle = await noSandbox().create({ worktreePath: cwd, env: {} });
+    const script = `const {spawn}=require("node:child_process");const fs=require("node:fs");const p=spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore",detached:true});fs.writeFileSync(${JSON.stringify(childPid)},String(p.pid));const s="z".repeat(8191)+"\\n";setInterval(()=>process.stderr.write(s),5);`;
+    try {
+      await expect(
+        handle.execFile!(process.execPath, ["-e", script], {
+          signal: new AbortController().signal,
+          timeoutMs: 15000,
+          maxOutputBytes: 65536,
+        }),
+      ).rejects.toThrow(
+        "Direct process output limit exceeded; outcome is unknown",
+      );
+    } finally {
+      await handle.close();
+    }
+    if (process.platform !== "win32") return;
+    // Only the Windows Job Object path also retires detached descendants.
+    const pid = Number(fs.readFileSync(childPid, "utf8"));
+    await expect
+      .poll(
+        () => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch (error) {
+            if (
+              error instanceof Error &&
+              "code" in error &&
+              error.code === "ESRCH"
+            )
+              return false;
+            throw error;
+          }
+        },
+        { timeout: 5000 },
+      )
+      .toBe(false);
+  }, 30000);
   it("kills the owned parent and grandchild on caller abort, not the deadline", async () => {
     const cwd = folder();
     const parentPid = path.join(cwd, "parent.pid");
@@ -349,6 +423,7 @@ describe("host-owned native execution controls", () => {
     // folder, which afterEach removes.
     const owned: number[] = [];
     let aliveAtReady: boolean[] = [];
+    let confirmed = false;
     const handle = await noSandbox().create({ worktreePath: cwd, env: {} });
     // On Windows a non-detached Node grandchild dies with its parent's job, so
     // only a detached one survives a parent-only kill and needs the tree kill.
@@ -405,11 +480,13 @@ describe("host-owned native execution controls", () => {
           .poll(() => alive(owned[1]!), { timeout: 2000 })
           .toBe(false);
       }
+      // Both owned PIDs are confirmed dead; a reused PID must not be killed.
+      confirmed = true;
     } finally {
       try {
-        let fallback: number[] = owned;
+        let fallback: number[] = confirmed ? [] : owned;
         try {
-          fallback = [...new Set([...owned, ...recorded()])];
+          if (!confirmed) fallback = [...new Set([...owned, ...recorded()])];
         } catch {
           // Cleanup still uses the PIDs captured before abort.
         }
@@ -446,8 +523,14 @@ describe("host-owned native execution controls", () => {
       };
       const spawnDetached = (pidFile: string) =>
         `const c=require("node:child_process").spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore",detached:true});c.unref();require("node:fs").writeFileSync(${JSON.stringify(pidFile)},String(c.pid));`;
+      // A confirmed-dead PID may be reused, so cleanup never touches it again.
+      const confirmedDead = new Set<string>();
+      const expectDead = (pidFile: string) => {
+        expect(alive(Number(fs.readFileSync(pidFile, "utf8")))).toBe(false);
+        confirmedDead.add(pidFile);
+      };
       const killRecorded = (pidFile: string) => {
-        if (!fs.existsSync(pidFile)) return;
+        if (confirmedDead.has(pidFile) || !fs.existsSync(pidFile)) return;
         const pid = Number(fs.readFileSync(pidFile, "utf8"));
         try {
           if (alive(pid)) process.kill(pid, "SIGKILL");
@@ -485,12 +568,175 @@ describe("host-owned native execution controls", () => {
             }),
           ).rejects.toThrow(/outlived the worker.*outcome is unknown/);
           // Verified before settlement, not eventually.
-          expect(alive(Number(fs.readFileSync(pidFile, "utf8")))).toBe(false);
+          expectDead(pidFile);
         } finally {
           killRecorded(pidFile);
           await handle.close();
         }
       }, 20000);
+
+      it.each(["cancel", "deadline"] as const)(
+        "leaves a process outside the job running when members end on %s",
+        async (ending) => {
+          const cwd = folder();
+          const pidFile = path.join(cwd, "member.pid");
+          const beats = path.join(cwd, "bystander.beats");
+          // A test-owned process outside the worker's job, never a real one.
+          const bystander = spawn(
+            process.execPath,
+            [
+              "-e",
+              `setInterval(()=>require("node:fs").appendFileSync(${JSON.stringify(beats)},"b"),50)`,
+            ],
+            { stdio: "ignore", windowsHide: true },
+          );
+          const handle = await noSandbox().create({
+            worktreePath: cwd,
+            env: {},
+          });
+          const controller = new AbortController();
+          try {
+            await expect
+              .poll(() => fs.existsSync(beats), { timeout: 10000 })
+              .toBe(true);
+            await expect(
+              handle.execFile!(
+                process.execPath,
+                [
+                  "-e",
+                  `${spawnDetached(pidFile)}console.log("ready");setInterval(()=>{},1000);`,
+                ],
+                {
+                  signal: controller.signal,
+                  timeoutMs: ending === "deadline" ? 5000 : 20000,
+                  onLine: (line) => {
+                    if (line === "ready" && ending === "cancel")
+                      controller.abort();
+                  },
+                },
+              ),
+            ).rejects.toThrow(/canceled or deadline exceeded/);
+            expect(controller.signal.aborted).toBe(ending === "cancel");
+            expectDead(pidFile);
+            expect(alive(bystander.pid!)).toBe(true);
+            const seen = fs.readFileSync(beats, "utf8").length;
+            await expect
+              .poll(() => fs.readFileSync(beats, "utf8").length, {
+                timeout: 5000,
+              })
+              .toBeGreaterThan(seen);
+          } finally {
+            killRecorded(pidFile);
+            if (bystander.exitCode === null && bystander.signalCode === null) {
+              const exited = new Promise((resolve) =>
+                bystander.once("exit", resolve),
+              );
+              bystander.kill();
+              await exited;
+            }
+            await handle.close();
+          }
+        },
+        40000,
+      );
+
+      it("kills an unresponsive launcher's tree on the fallback, leaves outside processes running, and claims no outcome", async () => {
+        const cwd = folder();
+        const pidFile = path.join(cwd, "tree.pids");
+        const beats = path.join(cwd, "bystander.beats");
+        const bystander = spawn(
+          process.execPath,
+          [
+            "-e",
+            `setInterval(()=>require("node:fs").appendFileSync(${JSON.stringify(beats)},"b"),50)`,
+          ],
+          { stdio: "ignore", windowsHide: true },
+        );
+        const defaults = { ...windowsJobTermination };
+        // The launcher never receives the termination request, so only the
+        // host's fallback can end it.
+        windowsJobTermination.endControl = () => undefined;
+        windowsJobTermination.fallbackMs = 1000;
+        const handle = await noSandbox().create({ worktreePath: cwd, env: {} });
+        const controller = new AbortController();
+        let tree: number[] = [];
+        // A PID observed dead may be reused, so cleanup never touches it.
+        const seenDead = new Set<number>();
+        const gone = (pid: number) => {
+          if (seenDead.has(pid)) return true;
+          if (alive(pid)) return false;
+          seenDead.add(pid);
+          return true;
+        };
+        // Bounded below the test timeout so the seam is always restored even
+        // if the fallback regresses and the run never settles.
+        const bounded = <T>(promise: Promise<T>, ms: number) => {
+          let timer: NodeJS.Timeout | undefined;
+          return Promise.race([
+            promise,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error("fallback did not settle the run")),
+                ms,
+              );
+            }),
+          ]).finally(() => clearTimeout(timer));
+        };
+        try {
+          await expect
+            .poll(() => fs.existsSync(beats), { timeout: 10000 })
+            .toBe(true);
+          const script = `const g=require("node:child_process").spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore",detached:true});g.unref();require("node:fs").writeFileSync(${JSON.stringify(pidFile)},[process.ppid,process.pid,g.pid].join(" "));console.log("ready");setInterval(()=>{},1000);`;
+          await expect(
+            bounded(
+              handle.execFile!(process.execPath, ["-e", script], {
+                signal: controller.signal,
+                timeoutMs: 60000,
+                onLine: (line) => {
+                  if (line !== "ready") return;
+                  tree = fs
+                    .readFileSync(pidFile, "utf8")
+                    .split(" ")
+                    .map(Number);
+                  controller.abort();
+                },
+              }),
+              30000,
+            ),
+          ).rejects.toThrow("Owned process-tree termination failed");
+          expect(tree).toHaveLength(3);
+          // The worker's parent is the launcher host, never this test process.
+          expect(tree[0]).not.toBe(process.pid);
+          await expect
+            .poll(() => tree.every(gone), { timeout: 10000 })
+            .toBe(true);
+          expect(alive(bystander.pid!)).toBe(true);
+          const seen = fs.readFileSync(beats, "utf8").length;
+          await expect
+            .poll(() => fs.readFileSync(beats, "utf8").length, {
+              timeout: 5000,
+            })
+            .toBeGreaterThan(seen);
+        } finally {
+          Object.assign(windowsJobTermination, defaults);
+          // Killing a surviving launcher first closes the job on its members.
+          for (const pid of tree) {
+            try {
+              if (!gone(pid)) process.kill(pid, "SIGKILL");
+            } catch {
+              // Best effort cleanup only after a failed assertion.
+            }
+          }
+          if (bystander.exitCode === null && bystander.signalCode === null) {
+            const exited = new Promise((resolve) =>
+              bystander.once("exit", resolve),
+            );
+            bystander.kill();
+            await exited;
+          }
+          await bounded(handle.close(), 10000).catch(() => undefined);
+        }
+      }, 60000);
 
       it("terminates an orphan whose intermediate parent already exited", async () => {
         const cwd = folder();
@@ -508,7 +754,7 @@ describe("host-owned native execution controls", () => {
               },
             }),
           ).rejects.toThrow(/canceled/);
-          expect(alive(Number(fs.readFileSync(pidFile, "utf8")))).toBe(false);
+          expectDead(pidFile);
         } finally {
           killRecorded(pidFile);
           await handle.close();

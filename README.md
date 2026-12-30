@@ -134,6 +134,11 @@ pin (for example `"1.0.106"`). Preflight and each phase authorization recheck th
 host CLI version; missing, malformed or changed versions block a pinned launch.
 Omitting the field retains the unpinned legacy behavior. This is a host version
 check, not worker authentication, executable identity or protected isolation.
+Opt into `runtime.admissionPolicy: "pinned-local-files"` to require that pin
+and bounded local-files controls before native worker admission, and reject
+known-unavailable phase models using the host CLI's no-prompt model listing.
+The policy is off when omitted; unknown listing results remain explicit warnings,
+not verified worker authentication. See the [opt-in admission policy](docs/agents/orchestration-intake.md#opt-in-pinned-local-files-admission).
 `buildCopilotWorkerContract` provides an inert credential-free planning API:
 bounded argv and explicit environment-policy data, never a worker launch or
 an isolation/authentication check. See the [contract-only boundary](docs/agents/orchestration-intake.md#contract-only-worker-boundary).
@@ -261,7 +266,8 @@ repaired reviews require the same exact-envelope typed assessment; empty legacy
 findings alone cannot become clean. Separate host telemetry records the
 model-family relationship for each exact initial-loop or post-PR follow-up review
 and the implementation or repair it reviewed. A post-PR review is paired only with
-the same follow-up's completed fix of that revision; otherwise it is `unknown`. It reports `unknown` when host evidence is missing or ambiguous,
+the completed fix of that exact revision: the same follow-up's fix or, for a
+reused candidate, the unchanged source follow-up's fix. Otherwise it is `unknown`. It reports `unknown` when host evidence is missing or ambiguous,
 including mixed-family Auto/Fusion routing. This does not change readiness or
 substitute for human approval. Marked retained reviews revalidate the raw
 receipt and typed outcome before clean reuse, automatic publication readiness or

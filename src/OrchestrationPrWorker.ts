@@ -103,8 +103,10 @@ export const prWorkerKey = (namespace: string, proposalId: string) =>
 /**
  * #92: the pushed post-PR head reviewed by exactly one typed clean follow-up
  * review. Evidence only; returns undefined when no host review covers the head.
+ * A reused candidate pairs with its bound source operation's fix invocation.
+ * Exported for tests.
  */
-function followupReviewerModelEvidence(
+export function followupReviewerModelEvidence(
   store: WorkspaceNativeTickContext["store"],
   namespace: string,
   proposalId: string,
@@ -173,8 +175,26 @@ function followupReviewerModelEvidence(
       models.data.revision !== head
     )
       return unknown();
+    const reuse = record.candidateReuse;
+    let fixOperation: string | undefined = record.operationId;
+    if (reuse) {
+      const source = prFollowupRecordSchema.safeParse(
+        store.read(reuse.sourceKey).value,
+      );
+      fixOperation =
+        reuse.revision === head &&
+        source.success &&
+        reuse.sourceKey ===
+          prFollowupKey(namespace, proposalId, source.data.operationId) &&
+        source.data.proposalId === proposalId &&
+        source.data.revision === reuse.revision &&
+        digest(source.data.fix) === digest(reuse.fix)
+          ? source.data.operationId
+          : undefined;
+    }
     const relationship =
-      models.data.implementerInvocation === `pr-fix-${record.operationId}`
+      fixOperation &&
+      models.data.implementerInvocation === `pr-fix-${fixOperation}`
         ? relateReviewModels(models.data.implementer, models.data.reviewer)
         : "unknown";
     if (relationship === "unknown" || models.data.relationship !== relationship)

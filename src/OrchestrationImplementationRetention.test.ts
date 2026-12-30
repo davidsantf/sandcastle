@@ -34,21 +34,43 @@ import {
   parseOrchestrationCatalog,
   type OrchestrationWorkerRequest,
 } from "./MultiProjectProtocol.js";
-import { MultiProjectJournal } from "./MultiProjectJournal.js";
+import {
+  INTERRUPTED_INVOCATION_REASON,
+  MultiProjectJournal,
+} from "./MultiProjectJournal.js";
 import { buildMultiProjectWorkerPrompt } from "./MultiProjectWorker.js";
 import { orchestrationServiceDigest } from "./OrchestrationOperations.js";
 import { buildLogFilename } from "./run.js";
 import { retainedNativeReservationContinuation } from "./OrchestrationNativeDispatch.js";
 
+// Real git/process fixtures can exceed the 5s default under load. A timed-out
+// body keeps running with ledger.sqlite open, so afterEach then hits EBUSY.
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
+
 const roots: string[] = [];
+const handles: { close(): void }[] = [];
+// Close every SQLite handle before deleting its directory, even when a test
+// failed before its own finally; Windows cannot unlink an open ledger.
+function track<T extends { close(): void }>(handle: T): T {
+  const close = handle.close.bind(handle);
+  let open = true;
+  handle.close = () => {
+    if (!open) return;
+    open = false;
+    close();
+  };
+  handles.push(handle);
+  return handle;
+}
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");
 afterEach(() => {
   vi.restoreAllMocks();
+  for (const handle of handles.splice(0)) handle.close();
   for (const root of roots.splice(0))
     fs.rmSync(root, { force: true, recursive: true });
 });
-async function fixture() {
+async function fixture(options: { interruptedReason?: string } = {}) {
   const root = fs.mkdtempSync(
     path.join(os.tmpdir(), "implementation-retention-"),
   );
@@ -70,7 +92,7 @@ async function fixture() {
   git("commit", "-m", "base");
   const baseRevision = git("rev-parse", "HEAD");
   const database = path.join(root, "ledger.sqlite");
-  const store = new OrchestrationWorkspaceStore(database);
+  const store = track(new OrchestrationWorkspaceStore(database));
   initializeWorkspace(store, "fixture");
   const config = updateWorkspaceConfiguration(store, 1, (c) => ({
     ...c,
@@ -219,7 +241,7 @@ async function fixture() {
     invocation: randomUUID(),
     intent: digest(payload),
   };
-  const journal = new MultiProjectJournal(database);
+  const journal = track(new MultiProjectJournal(database));
   const lease = journal.claim(30_000);
   journal.initialize(catalog, lease);
   const initial = journal.states(catalog.id)[0]!;
@@ -235,9 +257,12 @@ async function fixture() {
       baseRevision,
       invocation: request.invocation,
       intent: request.intent,
+      ...(options.interruptedReason
+        ? { reason: options.interruptedReason }
+        : {}),
     },
     "fixture-interrupted",
-    "unknown",
+    options.interruptedReason ? "blocked" : "unknown",
   );
   journal.release(lease);
   const before = journal.events(catalog.id);
@@ -460,7 +485,7 @@ it("retains exact charged partial edits idempotently without changing unknown hi
       queueBefore,
     );
     expect(f.store.read(f.evidence.launchKey)).toEqual(launchBefore);
-    const journal = new MultiProjectJournal(f.database);
+    const journal = track(new MultiProjectJournal(f.database));
     expect(journal.events(f.catalog.id)).toEqual(f.before);
     expect(journal.states(f.catalog.id)[0]!.status).toBe("unknown");
     journal.close();
@@ -596,91 +621,96 @@ it("never treats a permission-denied original Copilot process probe as exited", 
     f.store.close();
   }
 });
+async function continuationHarness(f: Awaited<ReturnType<typeof fixture>>) {
+  const retained = await retainInterruptedWorkspaceImplementation(
+    f.database,
+    f.evidence,
+  );
+  const next = updateWorkspaceConfiguration(
+    f.store,
+    f.config.revision,
+    (c) => ({
+      ...c,
+      taskTemplates: c.taskTemplates.map((task) => ({
+        ...task,
+        baseBranch: retained.revision,
+      })),
+      focus: {
+        ...c.focus,
+        mode: "execute",
+        projectIds: ["api"],
+        permissions: (["discover", "investigate", "implement"] as const).map(
+          (action) => ({
+            projectId: "api",
+            action,
+          }),
+        ),
+      },
+    }),
+  );
+  const queue = createOrchestrationProposalQueue({
+    store: f.store,
+    namespace: next.id,
+  });
+  const item = intakeTestItem();
+  const raw = {
+    number: 1,
+    html_url: item.url,
+    title: item.title,
+    body: item.body,
+    state: "open",
+    updated_at: item.updatedAt,
+    assignees: [{ login: "fixture" }],
+    labels: [],
+  };
+  const planner = vi.fn(async () => ({
+    ...intakeTestArtifacts,
+    plan: "Continue the preserved partial correction and verify the actual retained implementation.",
+  }));
+  const dispatch = vi.fn(async () => ({
+    receipt: "fixture fresh admission, not completion",
+  }));
+  const context: OrchestrationNativeTickContext = {
+    configuration: next,
+    store: f.store,
+    signal: new AbortController().signal,
+    operations: {
+      async perform(_request, execute) {
+        return {
+          state: "ready",
+          value: await execute(new AbortController().signal),
+        };
+      },
+    },
+  };
+  const tick = createOrchestrationNativeTick({
+    evaluateFocus: evaluateOrchestrationFocus,
+    planner,
+    dispatch,
+    transport: () => async (request) => ({
+      status: 200,
+      body: request.url.includes("/dependencies/blocked_by")
+        ? []
+        : request.url.includes("/issues/1")
+          ? raw
+          : request.url.includes("/issues?")
+            ? [raw]
+            : { full_name: "org/api" },
+    }),
+  });
+  expect((await tick(context)).diagnostics).toEqual([]);
+  const planned = queue
+    .list()
+    .find(
+      (entry) => entry.proposal.configurationRevision === next.revision,
+    )!.proposal;
+  return { retained, next, queue, planner, dispatch, context, tick, planned };
+}
 it("continues from the retained bytes only on a newly revisioned identical scope and fresh plan approval", async () => {
   const f = await fixture();
   try {
-    const retained = await retainInterruptedWorkspaceImplementation(
-      f.database,
-      f.evidence,
-    );
-    const next = updateWorkspaceConfiguration(
-      f.store,
-      f.config.revision,
-      (c) => ({
-        ...c,
-        taskTemplates: c.taskTemplates.map((task) => ({
-          ...task,
-          baseBranch: retained.revision,
-        })),
-        focus: {
-          ...c.focus,
-          mode: "execute",
-          projectIds: ["api"],
-          permissions: (["discover", "investigate", "implement"] as const).map(
-            (action) => ({
-              projectId: "api",
-              action,
-            }),
-          ),
-        },
-      }),
-    );
-    const queue = createOrchestrationProposalQueue({
-      store: f.store,
-      namespace: next.id,
-    });
-    const item = intakeTestItem();
-    const raw = {
-      number: 1,
-      html_url: item.url,
-      title: item.title,
-      body: item.body,
-      state: "open",
-      updated_at: item.updatedAt,
-      assignees: [{ login: "fixture" }],
-      labels: [],
-    };
-    const planner = vi.fn(async () => ({
-      ...intakeTestArtifacts,
-      plan: "Continue the preserved partial correction and verify the actual retained implementation.",
-    }));
-    const dispatch = vi.fn(async () => ({
-      receipt: "fixture fresh admission, not completion",
-    }));
-    const context: OrchestrationNativeTickContext = {
-      configuration: next,
-      store: f.store,
-      signal: new AbortController().signal,
-      operations: {
-        async perform(_request, execute) {
-          return {
-            state: "ready",
-            value: await execute(new AbortController().signal),
-          };
-        },
-      },
-    };
-    const tick = createOrchestrationNativeTick({
-      evaluateFocus: evaluateOrchestrationFocus,
-      planner,
-      dispatch,
-      transport: () => async (request) => ({
-        status: 200,
-        body: request.url.includes("/dependencies/blocked_by")
-          ? []
-          : request.url.includes("/issues/1")
-            ? raw
-            : request.url.includes("/issues?")
-              ? [raw]
-              : { full_name: "org/api" },
-      }),
-    });
-    expect((await tick(context)).diagnostics).toEqual([]);
-    const planned = queue
-      .list()
-      .find(
-        (entry) => entry.proposal.configurationRevision === next.revision,
-      )!.proposal;
+    const { retained, next, queue, planner, dispatch, context, tick, planned } =
+      await continuationHarness(f);
     const peers = () => queue.list().map((entry) => entry.proposal);
     expect(planner).toHaveBeenCalledOnce();
     expect(dispatch).not.toHaveBeenCalled();
@@ -714,7 +744,7 @@ it("continues from the retained bytes only on a newly revisioned identical scope
       original.approval?.proposalDigest,
     );
     for (let reopen = 0; reopen < 2; reopen++) {
-      const journal = new MultiProjectJournal(f.database);
+      const journal = track(new MultiProjectJournal(f.database));
       try {
         const reservation = journal.allReservations()[0]!;
         const continuation = () =>
@@ -811,6 +841,97 @@ it("continues from the retained bytes only on a newly revisioned identical scope
     f.store.close();
   }
 });
+it.each([
+  ["rejected continuation", undefined],
+  ["cancelled pass without fresh approval", INTERRUPTED_INVOCATION_REASON],
+] as const)(
+  "never relaunches retained work after a %s across reopens",
+  async (mode, interruptedReason) => {
+    const f = await fixture({ interruptedReason });
+    try {
+      const { retained, next, queue, dispatch, context, tick, planned } =
+        await continuationHarness(f);
+      const decided =
+        mode === "rejected continuation"
+          ? queue.review({
+              proposalId: planned.id,
+              proposalDigest: planned.digest!,
+              sourceRevision: planned.sourceRevision,
+              configurationRevision: next.revision,
+              decision: "reject",
+            })
+          : planned;
+      expect(decided.status).toBe(
+        mode === "rejected continuation" ? "rejected" : "ready",
+      );
+      expect(decided.approval).toBeUndefined();
+      const branch = f.catalog.tasks[0]!.branch;
+      const snapshot = () => ({
+        retention: f.store.read(
+          implementationRetentionKey(next.id, f.evidence.proposalId),
+        ),
+        symbolic: f.gitAt(f.worktree, "symbolic-ref", "HEAD"),
+        head: f.gitAt(f.worktree, "rev-parse", "HEAD"),
+        branch: f.gitAt(f.worktree, "rev-parse", `refs/heads/${branch}`),
+        bytes: fs.readFileSync(path.join(f.worktree, "src", "code.ts"), "utf8"),
+        reservations: (() => {
+          const journal = track(new MultiProjectJournal(f.database));
+          try {
+            return {
+              reservations: journal.allReservations(),
+              events: journal.events(f.catalog.id),
+            };
+          } finally {
+            journal.close();
+          }
+        })(),
+      });
+      const before = snapshot();
+      expect(before.retention.value).toMatchObject({ state: "retained" });
+      expect(before.head).toBe(retained.revision);
+      expect(before.branch).toBe(retained.revision);
+      expect(before.symbolic).toBe(`refs/heads/${branch}`);
+      expect(before.reservations.events).toEqual(f.before);
+      for (let reopen = 0; reopen < 2; reopen++) {
+        const journal = track(new MultiProjectJournal(f.database));
+        try {
+          const reservation = journal.allReservations()[0]!;
+          const state = journal.states(f.catalog.id)[0]!;
+          expect(state.status).toBe("unknown");
+          expect(state.reason).toBe(interruptedReason);
+          expect(
+            retainedNativeReservationContinuation(
+              f.store,
+              next,
+              queue.get(decided.id).proposal,
+              journal,
+              reservation,
+            ),
+          ).toBeNull();
+        } finally {
+          journal.close();
+        }
+        await tick(context);
+        await tick(context);
+        expect(dispatch).not.toHaveBeenCalled();
+        expect(queue.get(decided.id).proposal.status).toBe(decided.status);
+        expect(
+          queue
+            .list()
+            .filter(
+              (entry) =>
+                ["approved", "dispatching", "dispatched"].includes(
+                  entry.proposal.status,
+                ) && entry.proposal.configurationRevision === next.revision,
+            ),
+        ).toEqual([]);
+        expect(snapshot()).toEqual(before);
+      }
+    } finally {
+      f.store.close();
+    }
+  },
+);
 it("recovers a host interruption after committing without committing or replaying again", async () => {
   const f = await fixture();
   try {
@@ -833,7 +954,7 @@ it("recovers a host interruption after committing without committing or replayin
       (await retainInterruptedWorkspaceImplementation(f.database, f.evidence))
         .revision,
     ).toBe(revision);
-    const journal = new MultiProjectJournal(f.database);
+    const journal = track(new MultiProjectJournal(f.database));
     expect(journal.events(f.catalog.id)).toEqual(f.before);
     journal.close();
   } finally {

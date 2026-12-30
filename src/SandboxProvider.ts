@@ -205,6 +205,8 @@ export interface NoSandboxHandle {
       stdin?: string;
       signal: AbortSignal;
       timeoutMs: number;
+      /** Opt-in total stdout+stderr byte cap; exceeding it fails closed. */
+      maxOutputBytes?: number;
       scopedFiles?: readonly string[];
     },
   ): Promise<ExecResult>;

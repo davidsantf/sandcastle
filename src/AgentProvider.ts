@@ -239,6 +239,7 @@ export interface PrintCommand {
     readonly file: string;
     readonly args: readonly string[];
     readonly timeoutMs: number;
+    readonly maxOutputBytes?: number;
     readonly scopedFiles?: readonly string[];
   };
 }
@@ -1206,6 +1207,9 @@ export const copilot = (
             file: "copilot",
             args,
             timeoutMs: controls.timeoutMs,
+            ...(controls.maxOutputBytes === undefined
+              ? {}
+              : { maxOutputBytes: controls.maxOutputBytes }),
             scopedFiles: scopes,
           },
         };

@@ -278,6 +278,43 @@ effective worker authentication, single/reusable sandbox credential behavior and
 protected worker/publisher separation require separate evidence; a matching pin
 does not certify those criteria or make trusted-local execution protected.
 
+### Opt-in pinned local-files admission
+
+Set `runtime.admissionPolicy: "pinned-local-files"` through the existing
+revisioned runtime configuration to select this policy. It is **off by default**:
+omission leaves existing native, observe and generic-library behavior unchanged.
+No configuration migration enables it, and it does not make local-files
+mandatory for every workflow.
+
+When selected, the shared native setup requires both `runtime.expectedVersion`
+and `runtime.executionControls` with the existing finite local-files bounds.
+Missing settings appear as actionable readiness diagnostics and reject phase
+capability/authorization before worker/run effects. Existing exact-version,
+native flag and process-support checks still apply. The generic `run()` API
+and other agent providers do not acquire this native-only policy.
+
+The policy also checks registered phase models in preflight and the requested
+model again during capability resolution and every authorization, including
+reused setup instances. It uses the existing bounded host CLI ACP listing:
+only `initialize` and `session/new`, never a prompt/model turn. A `listed` report
+marking the requested phase model `unavailable` blocks admission. A changed
+listing cannot borrow an earlier successful check. Late changes after reservation
+or invocation retain existing unknown/nonreplay settlement semantics.
+
+**Unknown is not unavailable or verified.** Failed, timed-out, incomplete or
+unknown listings produce an explicit preflight warning; they do not become
+available evidence and do not alone block this known-unavailable-only policy.
+Cancellation still propagates. The existing `validate --live` model report
+remains diagnostic-only outside this opt-in. Listing errors/output are not
+copied into diagnostics; configured model IDs may be reported.
+
+These are host-side checks, not proof of effective worker authentication,
+organization-policy completeness, runtime/model execution, private Git or
+publisher/credential/network isolation. Strict backend-attestation remains
+blocked without its independent proof. Selecting this policy does not grant
+execution/publication, install a runtime, change accounts or authorize a paid
+smoke. Native Windows and Linux/POSIX qualification gaps remain separate.
+
 `runtime.phaseDefinitions` is an explicit six-stage registry for `specify`,
 `plan`, `decompose`, `implement`, `review`, and `fix`. Each entry is
 `{stage,agentName,definitionPath,definitionDigest,model:{id,family}}`.

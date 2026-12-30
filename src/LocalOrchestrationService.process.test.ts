@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  existsSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -381,10 +387,27 @@ describe.runIf(process.platform === "win32")(
       expect(pids).toHaveLength(2);
       orphans.push(...pids);
       expect(pids.map(alive)).toEqual([true, true]);
+      // A test-owned process outside the coordinator and its job.
+      const beats = path.join(f.directory, "bystander.beats");
+      const bystander = spawn(
+        process.execPath,
+        [
+          "-e",
+          `setInterval(()=>require("node:fs").appendFileSync(${JSON.stringify(beats)},"b"),50)`,
+        ],
+        { stdio: "ignore", windowsHide: true },
+      );
+      children.push(bystander);
+      await waitForServiceCondition(() => existsSync(beats), 10_000);
 
       await kill(first.child);
       await waitForServiceCondition(() => !pids.some(alive), 20_000);
       disown(pids);
+      expect(alive(bystander.pid!)).toBe(true);
+      const seen = readFileSync(beats, "utf8").length;
+      await waitForServiceCondition(
+        () => readFileSync(beats, "utf8").length > seen,
+      );
       const recorded = readFileSync(`${f.marker}.pids`, "utf8");
 
       const second = f.start();
@@ -404,6 +427,118 @@ describe.runIf(process.platform === "win32")(
       expect(second.child.exitCode).toBe(0);
       expect(reserved(f)).toEqual({ reserved: 1, completed: 0 });
     }, 180_000);
+
+    it("keeps the original owner stopping, not stopped, when a CLI restart is killed during its drain", async () => {
+      const f = fixture();
+      const first = f.start("crash");
+      await first.ready();
+      await waitForServiceCondition(() =>
+        first.output().includes("effect-started"),
+      );
+      const before = await sendLocalOrchestrationControl(control(f), {
+        action: "status",
+      });
+      const descriptors = readdirSync(f.controls).sort();
+      // The compiled CLI restart drains the active owner before starting.
+      const restart = spawn(
+        process.execPath,
+        [
+          path.resolve("dist", "main.js"),
+          "orchestrate",
+          "workspace",
+          "restart",
+          "--database",
+          f.filename,
+          "--control-directory",
+          f.controls,
+        ],
+        { stdio: "ignore", windowsHide: true },
+      );
+      children.push(restart);
+      await waitForServiceCondition(
+        async () =>
+          (
+            await sendLocalOrchestrationControl(control(f), {
+              action: "status",
+            })
+          ).state === "stopping",
+        40_000,
+      );
+      expect(restart.exitCode).toBeNull();
+      await kill(restart);
+
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const during = await sendLocalOrchestrationControl(control(f), {
+        action: "status",
+      });
+      expect(during.state).toBe("stopping");
+      expect(during.ownerId).toBe(before.ownerId);
+      expect(first.child.exitCode).toBeNull();
+      expect(
+        readLocalOrchestrationOwnerState(f.store, f.configuration.id),
+      ).toBe("active");
+      expect(readdirSync(f.controls).sort()).toEqual(descriptors);
+      expect(readFileSync(f.marker, "utf8")).toBe("effect\n");
+      expect(reserved(f)).toEqual({ reserved: 1, completed: 0 });
+
+      await kill(first.child);
+      const second = f.start();
+      await second.ready();
+      await waitForServiceCondition(() =>
+        second.output().includes("pass-blocked"),
+      );
+      const after = await sendLocalOrchestrationControl(control(f), {
+        action: "status",
+      });
+      expect(after.ownerId).not.toBe(before.ownerId);
+      expect(after.operations).toEqual({ reserved: 1, completed: 0 });
+      expect(readFileSync(f.marker, "utf8")).toBe("effect\n");
+      await sendLocalOrchestrationControl(control(f), { action: "stop" });
+      await waitForServiceCondition(() => second.child.exitCode !== null);
+      expect(second.child.exitCode).toBe(0);
+      expect(reserved(f)).toEqual({ reserved: 1, completed: 0 });
+    }, 120_000);
+
+    it("restarts with a narrowed focus after a kill during a focus change with an effect in flight, without replay", async () => {
+      const f = fixture();
+      const first = f.start("crash");
+      await first.ready();
+      await waitForServiceCondition(() =>
+        first.output().includes("effect-started"),
+      );
+      const before = await sendLocalOrchestrationControl(control(f), {
+        action: "status",
+      });
+      const narrowed = {
+        ...before.focus,
+        priorities: { app: 7 },
+        budgets: { ...before.focus.budgets, maxItems: 1, maxAttempts: 1 },
+      };
+      const changed = await sendLocalOrchestrationControl(control(f), {
+        action: "focus",
+        focus: narrowed,
+      });
+      expect(changed.focus).toEqual(narrowed);
+      expect(first.child.exitCode).toBeNull();
+      await kill(first.child);
+
+      const second = f.start();
+      await second.ready();
+      await waitForServiceCondition(() =>
+        second.output().includes("pass-blocked"),
+      );
+      const status = await sendLocalOrchestrationControl(control(f), {
+        action: "status",
+      });
+      expect(status.focus).toEqual(narrowed);
+      expect(status.operations).toEqual({ reserved: 1, completed: 0 });
+      expect(readFileSync(f.marker, "utf8")).toBe("effect\n");
+
+      await sendLocalOrchestrationControl(control(f), { action: "stop" });
+      await waitForServiceCondition(() => second.child.exitCode !== null);
+      expect(second.child.exitCode).toBe(0);
+      expect(reserved(f)).toEqual({ reserved: 1, completed: 0 });
+    }, 90_000);
 
     it("reports stopping, never stopped, while an admitted effect has not settled, and never replays it after a kill", async () => {
       const f = fixture();
