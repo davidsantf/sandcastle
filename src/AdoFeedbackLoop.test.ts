@@ -141,6 +141,32 @@ describe("runAdoFeedbackLoop", () => {
     );
   });
 
+  it("never republishes a secret from a retained CI log summary into a work-item comment", async () => {
+    const controlPlane = new FakeAdoControlPlane([workItem]);
+    const secret = `ghp_${"A".repeat(36)}`;
+    controlPlane.setPullRequestCiStatus({
+      status: "failed",
+      summary: "Validation failed.",
+      checks: [
+        {
+          name: "typecheck",
+          status: "failed",
+          summary: `Log tail: GH_TOKEN=${secret} exit 1`,
+        },
+      ],
+    });
+
+    await expect(
+      runAdoFeedbackLoop({
+        controlPlane,
+        workItemId: 4,
+        pullRequest,
+        recordActionableFeedbackComment: true,
+      }),
+    ).rejects.toThrow("secret-shaped content withheld");
+    expect(controlPlane.listComments()).toEqual([]);
+  });
+
   it("bounds repeated unchanged feedback instead of polling indefinitely", async () => {
     const controlPlane = new FakeAdoControlPlane([workItem]);
     controlPlane.setPullRequestCiStatus({

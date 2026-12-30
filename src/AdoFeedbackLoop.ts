@@ -10,6 +10,7 @@ import type {
   AdoWorkItemId,
   AdoWorkItemUpdate,
 } from "./AdoTeam.js";
+import { containsPublishableSecret } from "./OrchestrationPublicationSecrets.js";
 
 export interface AdoFeedbackLoopPullRequestContext extends Pick<
   AdoPullRequestContext,
@@ -296,6 +297,10 @@ const addComment = async (
   comments: AdoWorkItemComment[],
   body: string,
 ): Promise<void> => {
+  if (containsPublishableSecret(body))
+    throw new Error(
+      "ADO feedback comment exceeds safe publication boundaries; secret-shaped content withheld",
+    );
   comments.push(await controlPlane.addWorkItemComment!(workItemId, body));
 };
 
