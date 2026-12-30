@@ -358,7 +358,9 @@ exact revision. That follow-up review is paired only with the completed fix of
 the reviewed revision: the same operation's fix or, for a `reuseCandidateFrom`
 candidate, the source operation's fix while its retained record still matches the
 digest bound at `begin`. Any other pairing is recorded as `unknown`. Readiness
-still shows `unknown` for a reused-candidate head.
+shows that recorded relationship for a reused-candidate head only while the
+source record still names the same key, proposal, candidate revision and fix;
+otherwise it shows `unknown`.
 Missing or ambiguous model telemetry is shown in the optional comment as
 `unknown` without retaining a readiness evidence item. Heads without a host
 review omit the line.
