@@ -37,6 +37,7 @@ import {
   windowsJobHeader,
   windowsJobHost,
   windowsJobLauncher,
+  windowsJobTermination,
 } from "./windowsJob.js";
 
 export interface NoSandboxOptions {
@@ -201,13 +202,13 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
                       { windowsHide: true, timeout: 10000 },
                       () => undefined,
                     ),
-                  20000,
+                  windowsJobTermination.fallbackMs,
                 );
                 proc.once("close", () => {
                   clearTimeout(fallback);
                   done();
                 });
-                proc.stdin!.end();
+                windowsJobTermination.endControl(proc.stdin!);
               } else {
                 try {
                   process.kill(-pid, "SIGKILL");
