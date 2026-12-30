@@ -260,6 +260,28 @@ it("rejects oversized plan publication before any comment or stage mutation", as
   );
   expect(f.names).toEqual(new Set(["orchestration-ready", "unrelated"]));
 });
+it.each([
+  ["classic token", `ghp_${"A".repeat(36)}`],
+  ["fine-grained token", `github_pat_${"B".repeat(22)}_${"C".repeat(59)}`],
+  ["bearer header", `Bearer ${"D".repeat(40)}`],
+  ["private key", "-----BEGIN OPENSSH PRIVATE KEY-----"],
+])(
+  "never republishes a %s copied from a validation log into an issue comment",
+  async (_, secret) => {
+    const f = await fixture(false, false, {
+      ...intakeTestArtifacts,
+      investigation: `Validation log excerpt (untrusted data):\nGH_TOKEN=${secret}\nexit 1`,
+    });
+    await expect(f.workflow().ready(f.planned, signal())).rejects.toThrow(
+      "Workflow comment exceeds safe publication boundaries",
+    );
+    expect(f.comments).toHaveLength(0);
+    expect(f.transport.mock.calls.every(([, method]) => method === "GET")).toBe(
+      true,
+    );
+    expect(JSON.stringify(f.transport.mock.calls)).not.toContain(secret);
+  },
+);
 it("carries the source account binding through every workflow read/write without substituting the approver", async () => {
   const f = await fixture();
   const authentication = {

@@ -16,6 +16,7 @@ import {
 import type { WorkspaceNativeTickContext } from "./OrchestrationNativeDispatch.js";
 import type { GithubWorkflowTransport } from "./OrchestrationGithubWorkflow.js";
 import { decodeNativePrObservation } from "./OrchestrationPrWorker.js";
+import { digest } from "./MultiProjectProtocol.js";
 
 // Independent observations of the consumer-created record, not seeded receipts.
 const conversationEffects = z.strictObject({
@@ -1368,6 +1369,46 @@ describe("worker-owned native PR feedback effects (injected provider)", () => {
       f.store.close();
     }
   });
+  it.each([
+    ["captured comment", `ghp_${"A".repeat(36)}`],
+    ["validation log", `github_pat_${"B".repeat(22)}_${"C".repeat(59)}`],
+  ])(
+    "withholds a reply that echoes a secret from a %s before any effect record or write",
+    async (_, secret) => {
+      const f = fixture();
+      try {
+        const options = {
+          ...f.options,
+          nativePlan: {
+            kind: "completed",
+            artifact: JSON.stringify({
+              repairPlan: "Scoped correction",
+              threads: [
+                {
+                  threadId: "PRRT_original",
+                  disposition: "fix",
+                  response: `Corrected; the failing check printed GH_TOKEN=${secret} before passing.`,
+                },
+              ],
+            }),
+          },
+        };
+        await expect(settleNativePrFeedback(options)).rejects.toThrow(
+          "secret-shaped content withheld",
+        );
+        expect(f.api).not.toHaveBeenCalled();
+        expect(f.check).not.toHaveBeenCalled();
+        expect(f.comments).toHaveLength(1);
+        expect(
+          f.store.read(
+            `native-pr-feedback-effects/${digest([options.context.configuration.id, options.proposalId, options.operationId])}`,
+          ).value,
+        ).toBeNull();
+      } finally {
+        f.store.close();
+      }
+    },
+  );
   it("requires a complete original captured-thread plan and preserves opaque native results", async () => {
     const f = fixture();
     try {
