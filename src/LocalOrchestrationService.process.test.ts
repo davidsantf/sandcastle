@@ -24,6 +24,13 @@ import { waitForServiceCondition } from "./LocalOrchestrationServiceTestSupport.
 
 const children: ChildProcess[] = [];
 const orphans: number[] = [];
+// Once a recorded PID is confirmed dead it may be reused; stop owning it.
+const disown = (pids: number[]) => {
+  for (const pid of pids) {
+    const index = orphans.indexOf(pid);
+    if (index >= 0) orphans.splice(index, 1);
+  }
+};
 const folders: string[] = [];
 const stores: OrchestrationWorkspaceStore[] = [];
 const alive = (pid: number) => {
@@ -325,6 +332,7 @@ describe.runIf(process.platform === "win32")(
       // and cannot outlive it. Production workers use the verified Job Object
       // instead; see the crash-job test below.
       await waitForServiceCondition(() => !alive(pid), 10_000);
+      disown([pid]);
       const beats = readFileSync(`${f.marker}.worker`, "utf8");
 
       const second = f.start();
@@ -376,6 +384,7 @@ describe.runIf(process.platform === "win32")(
 
       await kill(first.child);
       await waitForServiceCondition(() => !pids.some(alive), 20_000);
+      disown(pids);
       const recorded = readFileSync(`${f.marker}.pids`, "utf8");
 
       const second = f.start();
