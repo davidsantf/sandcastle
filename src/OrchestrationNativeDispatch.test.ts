@@ -29,6 +29,7 @@ import {
   runWorkspacePrFollowup,
   prFollowupKey,
   prFollowupRecordSchema,
+  prFollowupReviewModelKey,
 } from "./OrchestrationPrFollowup.js";
 import { prWorkerKey, runWorkspacePrWorker } from "./OrchestrationPrWorker.js";
 import { releaseWorkspaceDelivery } from "./OrchestrationDeliveryRelease.js";
@@ -87,7 +88,7 @@ const controlledHelp =
 let nativeHelp = controlledHelp;
 let failFixtureTargetFetch = false;
 
-function mockModelTelemetry() {
+function mockModelTelemetry(fixFamily: "gpt" | "claude" = "gpt") {
   vi.spyOn(nativeUsage, "createCopilotUsageCollector").mockImplementation(
     (request, _model, telemetry) => ({
       capture: () => {},
@@ -98,9 +99,11 @@ function mockModelTelemetry() {
           source: "copilot-session-usage",
           sessionId,
           sessionDigest,
-          family: request.stage === "fix" ? "gpt" : "claude",
+          family: request.stage === "fix" ? fixFamily : "claude",
           models:
-            request.stage === "fix" ? ["gpt-6-luna"] : ["claude-opus-5.5"],
+            request.stage === "fix" && fixFamily === "gpt"
+              ? ["gpt-6-luna"]
+              : ["claude-opus-5.5"],
         });
         return {
           state: "complete",
@@ -1316,6 +1319,8 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
     "worker-readiness-initial-retargeted",
     "worker-readiness-proof",
     "worker-readiness-kind",
+    "worker-readiness-followup",
+    "worker-readiness-followup-same-family",
     "worker-preparation",
     "worker-preparation-admitted",
     "worker-pause",
@@ -1345,8 +1350,16 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
       const retargeted = mode === "worker-readiness-initial-retargeted";
       const kindReadiness = mode === "worker-readiness-kind";
       const proofReadiness = mode === "worker-readiness-proof" || kindReadiness;
+      const followupReadiness = mode.startsWith("worker-readiness-followup");
+      const followupFamily =
+        mode === "worker-readiness-followup-same-family"
+          ? "same-family"
+          : "different-family";
       const readinessEnabled =
-        initialReadiness || mode === "worker-readiness" || proofReadiness;
+        initialReadiness ||
+        mode === "worker-readiness" ||
+        proofReadiness ||
+        followupReadiness;
       const f = await publicationFixture(
         "github",
         undefined,
@@ -1561,18 +1574,24 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
               githubAccount,
               "createGithubAccountEnvironment",
             ).mockReturnValue(async () => ({}));
-          vi.spyOn(
-            nativeUsage,
-            "createCopilotUsageCollector",
-          ).mockImplementation((request) => ({
-            capture: () => {},
-            finish: async () => ({
-              state: "complete",
-              sessionId: randomUUID(),
-              sessionDigest: digest(request),
-              totalNanoAiu: 123,
-            }),
-          }));
+          // Follow-up modes keep host model telemetry for the post-PR fix/review.
+          if (followupReadiness)
+            mockModelTelemetry(
+              followupFamily === "same-family" ? "claude" : "gpt",
+            );
+          else
+            vi.spyOn(
+              nativeUsage,
+              "createCopilotUsageCollector",
+            ).mockImplementation((request) => ({
+              capture: () => {},
+              finish: async () => ({
+                state: "complete",
+                sessionId: randomUUID(),
+                sessionDigest: digest(request),
+                totalNanoAiu: 123,
+              }),
+            }));
           let observations = 0;
           let pausedHandle: LocalOrchestrationServiceHandle | undefined;
           if (mode === "worker-pause") {
@@ -1928,7 +1947,16 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
                                 : { outcome: "refused:passes-on-base" }),
                             }),
                           ]
-                        : [],
+                        : followupReadiness
+                          ? [
+                              expect.objectContaining({
+                                kind: "reviewer-model-family",
+                                producer: "host-copilot-usage",
+                                revision: currentHead,
+                                outcome: followupFamily,
+                              }),
+                            ]
+                          : [],
                 },
                 readinessComment: "disabled",
               },
@@ -1958,7 +1986,47 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
               expect(pushes).toBe(0);
               return;
             }
-            expect(f.store.read(evidenceKey(currentHead)).value).toBeNull();
+            const followupKeys = z
+              .array(z.string())
+              .parse(
+                f.store.read(`native-pr-followup-index/${digest(config.id)}`)
+                  .value,
+              );
+            const operation = followupKeys
+              .map((key) =>
+                prFollowupRecordSchema.parse(f.store.read(key).value),
+              )
+              .find((record) => record.revision === currentHead)!.operationId;
+            const followupModels = f.store.read(
+              prFollowupReviewModelKey(
+                config.id,
+                lifecycle.proposalId,
+                operation,
+                currentHead,
+              ),
+            ).value;
+            expect(followupModels).toMatchObject({
+              reviewInvocation: `pr-review-${operation}`,
+              implementerInvocation: `pr-fix-${operation}`,
+              revision: currentHead,
+              relationship: followupReadiness ? followupFamily : "unknown",
+            });
+            if (followupReadiness) {
+              expect(followupModels).toMatchObject({
+                implementer: {
+                  family: followupFamily === "same-family" ? "claude" : "gpt",
+                },
+                reviewer: { family: "claude" },
+              });
+              expect(f.store.read(evidenceKey(currentHead))).toMatchObject({
+                version: 1,
+                value: { outcome: followupFamily },
+              });
+            } else {
+              // No follow-up telemetry: `unknown` is shown, never retained.
+              expect(followupModels).not.toHaveProperty("implementer");
+              expect(f.store.read(evidenceKey(currentHead)).value).toBeNull();
+            }
             if (proofReadiness)
               expect(() =>
                 updateWorkspaceConfiguration(f.store, config.revision, (c) => ({

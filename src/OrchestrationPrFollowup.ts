@@ -19,7 +19,15 @@ import {
   readWorkspaceConfiguration,
 } from "./OrchestrationWorkspace.js";
 import { MultiProjectJournal } from "./MultiProjectJournal.js";
-import { readNativeDispatchBinding } from "./OrchestrationNativeDispatch.js";
+import {
+  modelObservationKey,
+  readNativeDispatchBinding,
+  readNativeLaunchModelObservation,
+} from "./OrchestrationNativeDispatch.js";
+import {
+  relateReviewModels,
+  reviewModelDiversitySchema,
+} from "./OrchestrationNativeReview.js";
 import { prWorkerKey } from "./OrchestrationPrWorker.js";
 import type { WorkspaceNativeTickContext } from "./OrchestrationNativeDispatch.js";
 import {
@@ -172,6 +180,18 @@ export const prFollowupKey = (
   proposalId: string,
   operationId: string,
 ) => `native-pr-followup/${digest([namespace, proposalId, operationId])}`;
+/** #92: host model relationship for one exact post-PR review; evidence only. */
+export const prFollowupReviewModelSchema = reviewModelDiversitySchema.extend({
+  reviewInvocation: z.string().min(1),
+  revision: sha,
+});
+export const prFollowupReviewModelKey = (
+  namespace: string,
+  proposalId: string,
+  operationId: string,
+  revision: string,
+) =>
+  `native-pr-followup-review-model/${digest([namespace, proposalId, operationId, revision])}`;
 export async function checkNativePrFeedback(
   url: string,
   account: string,
@@ -1000,6 +1020,24 @@ export async function runWorkspacePrFollowup(
           ["reserved", "admitted"].includes(evidence.outcome)
             ? admission(evidence)
             : settlement(evidence),
+        recordModelObservation: (request, model) => {
+          if (
+            !completionStore!.compareAndSwap(
+              modelObservationKey(
+                config.id,
+                request.invocation,
+                digest(request),
+              ),
+              0,
+              model,
+              {
+                kind: "native-local-launch-model",
+                at: new Date().toISOString(),
+              },
+            )
+          )
+            throw new Error("Launch model record was not admitted");
+        },
         async authorizeCapability(...args) {
           await currentPr();
           return setup.authorizeCapability(...args);
@@ -1525,6 +1563,76 @@ export async function runWorkspacePrFollowup(
       const nextState = classified.state;
       if ((await git("rev-parse", `refs/heads/${task.branch}`)) !== revision)
         throw new Error("Reviewer changed candidate");
+      // #92 evidence only: the implementer is this operation's completed fix
+      // of exactly this revision; anything else stays `unknown`.
+      try {
+        const observe = (
+          bound: { invocation: string; intent: string },
+          stage: "fix" | "review",
+        ) =>
+          readNativeLaunchModelObservation(completionStore!, {
+            namespace: config.id,
+            configurationRevision: config.revision,
+            projectId: project.id,
+            taskId: task.id,
+            invocation: bound.invocation,
+            intent: bound.intent,
+            requestDigest: digest(bound),
+            stage,
+          });
+        const fixRequest = z
+          .object({
+            request: z
+              .object({
+                stage: z.literal("fix"),
+                invocation: z.literal(`pr-fix-${command.operationId}`),
+                intent: z.string(),
+              })
+              .passthrough(),
+          })
+          .safeParse(record.phaseRequests?.fix);
+        const fixed =
+          record.state === "fixed" &&
+          record.revision === revision &&
+          z.object({ kind: z.literal("completed") }).safeParse(record.fix)
+            .success &&
+          fixRequest.success
+            ? fixRequest.data.request
+            : undefined;
+        const implementer = fixed && observe(fixed, "fix");
+        const reviewer = observe(request, "review");
+        const evidence = prFollowupReviewModelSchema.parse({
+          reviewInvocation: request.invocation,
+          revision,
+          ...(fixed ? { implementerInvocation: fixed.invocation } : {}),
+          ...(implementer ? { implementer } : {}),
+          ...(reviewer ? { reviewer } : {}),
+          relationship: fixed
+            ? relateReviewModels(implementer, reviewer)
+            : "unknown",
+        });
+        if (
+          !completionStore!.compareAndSwap(
+            prFollowupReviewModelKey(
+              config.id,
+              proposal.id,
+              command.operationId,
+              revision,
+            ),
+            0,
+            evidence,
+            {
+              kind: "native-pr-followup-review-model",
+              at: new Date().toISOString(),
+            },
+          )
+        )
+          throw new Error("Follow-up review model record was not admitted");
+      } catch {
+        process.emitWarning(
+          "Optional post-PR review model evidence could not be recorded",
+        );
+      }
       write(
         {
           ...record,

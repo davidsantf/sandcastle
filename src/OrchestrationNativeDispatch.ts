@@ -3,6 +3,7 @@ import { realpathSync } from "node:fs";
 import { z } from "zod";
 import type { run } from "./run.js";
 import { copilotModelObservationSchema } from "./OrchestrationCopilotUsage.js";
+import type { WorkspaceStore } from "./OrchestrationWorkspaceContract.js";
 import type { LocalOrchestrationTickContext } from "./LocalOrchestrationService.js";
 import type {
   WorkspaceConfiguration,
@@ -87,11 +88,55 @@ export type WorkspaceNativeTickContext =
     journalPath?: string;
   };
 const indexKey = (id: string) => `native-dispatch-index/${digest(id)}`;
-const modelObservationKey = (
+export const modelObservationKey = (
   namespace: string,
   invocation: string,
   requestDigest: string,
 ) => `native-local-model/${digest([namespace, invocation, requestDigest])}`;
+
+/** Host model telemetry for one exact trusted-local launch, or undefined. */
+export function readNativeLaunchModelObservation(
+  store: Pick<WorkspaceStore, "read">,
+  binding: {
+    namespace: string;
+    configurationRevision: number;
+    projectId: string;
+    taskId: string;
+    invocation: string;
+    intent: string;
+    requestDigest: string;
+    stage: "implement" | "fix" | "review";
+  },
+) {
+  const { invocation, intent, requestDigest, stage } = binding;
+  const launch = z
+    .object({
+      trust: z.literal("trusted-local"),
+      backendAttested: z.literal(false),
+      invocation: z.literal(invocation),
+      intent: z.literal(intent),
+      requestDigest: z.literal(requestDigest),
+      stage: z.literal(stage),
+      outcome:
+        stage === "review"
+          ? z.enum(["completed", "failed", "unknown"])
+          : z.literal("completed"),
+      projectId: z.literal(binding.projectId),
+      taskId: z.literal(binding.taskId),
+      configurationRevision: z.literal(binding.configurationRevision),
+    })
+    .safeParse(
+      store.read(`local-execution/${digest([binding.namespace, invocation])}`)
+        .value,
+    );
+  if (!launch.success) return undefined;
+  const observation = copilotModelObservationSchema.safeParse(
+    store.read(
+      modelObservationKey(binding.namespace, invocation, requestDigest),
+    ).value,
+  );
+  return observation.success ? observation.data : undefined;
+}
 const retainedSchema = z.strictObject({
   schemaVersion: z.literal(1),
   proposal: z.unknown(),
@@ -1076,45 +1121,14 @@ export function createWorkspaceNativeDispatcher(options: {
             timeoutMs: configuration.focus.budgets.maxRuntimeMs,
             signal: abort,
             execute,
-            readModelObservation: ({
-              invocation,
-              intent,
-              requestDigest,
-              stage,
-            }) => {
-              const launch = z
-                .object({
-                  trust: z.literal("trusted-local"),
-                  backendAttested: z.literal(false),
-                  invocation: z.literal(invocation),
-                  intent: z.literal(intent),
-                  requestDigest: z.literal(requestDigest),
-                  stage: z.literal(stage),
-                  outcome:
-                    stage === "review"
-                      ? z.enum(["completed", "failed", "unknown"])
-                      : z.literal("completed"),
-                  projectId: z.literal(project.id),
-                  taskId: z.literal(task.id),
-                  configurationRevision: z.literal(configuration.revision),
-                })
-                .safeParse(
-                  store.read(
-                    `local-execution/${digest([configuration.id, invocation])}`,
-                  ).value,
-                );
-              if (!launch.success) return undefined;
-              const observation = copilotModelObservationSchema.safeParse(
-                store.read(
-                  modelObservationKey(
-                    configuration.id,
-                    invocation,
-                    requestDigest,
-                  ),
-                ).value,
-              );
-              return observation.success ? observation.data : undefined;
-            },
+            readModelObservation: (invocation) =>
+              readNativeLaunchModelObservation(store, {
+                ...invocation,
+                namespace: configuration.id,
+                configurationRevision: configuration.revision,
+                projectId: project.id,
+                taskId: task.id,
+              }),
             // Pure Git/receipt checks reuse this pass's fenced observation.
             // Every worker admission, host validation and publication still refreshes remotely.
             assertCurrent: assertObservedCurrent,

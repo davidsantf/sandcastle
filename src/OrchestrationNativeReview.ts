@@ -248,12 +248,31 @@ export function readNativeReviewRecord(
 export const nativeReviewKey = (namespace: string, runKey: string): string =>
   `native-local-review/${digest([namespace, runKey])}`;
 
-const modelDiversitySchema = z.strictObject({
+export const reviewModelDiversitySchema = z.strictObject({
   implementerInvocation: z.string().optional(),
   implementer: copilotModelObservationSchema.optional(),
   reviewer: copilotModelObservationSchema.optional(),
   relationship: z.enum(["same-family", "different-family", "unknown"]),
 });
+const modelDiversitySchema = reviewModelDiversitySchema;
+
+/** Never inferred from configuration: two distinct host sessions, both resolved. */
+export function relateReviewModels(
+  implementer: CopilotModelObservation | undefined,
+  reviewer: CopilotModelObservation | undefined,
+): "same-family" | "different-family" | "unknown" {
+  if (
+    !implementer ||
+    !reviewer ||
+    implementer.sessionId === reviewer.sessionId ||
+    implementer.family === "unknown" ||
+    reviewer.family === "unknown"
+  )
+    return "unknown";
+  return implementer.family === reviewer.family
+    ? "same-family"
+    : "different-family";
+}
 
 type ReviewModelBinding = Pick<
   NativeReviewRecord["history"][number],
@@ -637,15 +656,8 @@ export async function runNativeReviewLoop(
         const implementer = producer && options.readModelObservation(producer);
         const reviewer = options.readModelObservation({ ...entry, stage });
         const relationship =
-          actual === entry.revision &&
-          implementer &&
-          reviewer &&
-          implementer.sessionId !== reviewer.sessionId &&
-          implementer.family !== "unknown" &&
-          reviewer.family !== "unknown"
-            ? implementer.family === reviewer.family
-              ? "same-family"
-              : "different-family"
+          actual === entry.revision
+            ? relateReviewModels(implementer, reviewer)
             : "unknown";
         const evidence = modelDiversitySchema.parse({
           ...(producer ? { implementerInvocation: producer.invocation } : {}),
