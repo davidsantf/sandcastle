@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  localOrchestrationPollDelayMs,
   runLocalOrchestrationPass,
   startLocalOrchestrationService,
   type LocalOrchestrationServiceHandle,
@@ -141,6 +142,136 @@ describe("user-local service lifecycle", () => {
     });
     expect(result.passes).toBe(1);
     expect(passes).toBe(count + 1);
+  });
+
+  it("backs off only while passes are unchanged, bounded, and resets on change or resume", async () => {
+    const configuration = {
+      ...localServiceConfiguration(),
+      pollBackoff: { maxIntervalMs: 80, multiplier: 2 },
+    };
+    let passes = 0;
+    let result = "waiting";
+    const seen: { delay: number; at: number }[] = [];
+    let handle: LocalOrchestrationServiceHandle | undefined;
+    handle = await startLocalOrchestrationService({
+      configuration,
+      store: memoryServiceStore(),
+      tick: async () => {
+        // Status at tick start reports the delay just waited before this pass.
+        if (handle)
+          seen.push({
+            delay: handle.status().pollDelayMs!,
+            at: performance.now(),
+          });
+        passes++;
+        return { result };
+      },
+    });
+    handles.push(handle);
+    const sample = async (count: number) => {
+      seen.length = 0;
+      await waitForServiceCondition(() => seen.length >= count);
+      return seen.slice(0, count);
+    };
+    // Unchanged pass outcomes: 20 -> 40 -> 80, then the ceiling holds.
+    await waitForServiceCondition(() => passes >= 1);
+    const idle = await sample(6);
+    const delays = idle.map((entry) => entry.delay);
+    expect(delays.slice(-3)).toEqual([80, 80, 80]);
+    expect(delays.every((delay) => delay <= 80)).toBe(true);
+    for (let i = 1; i < idle.length; i++)
+      expect(idle[i]!.at - idle[i - 1]!.at).toBeGreaterThanOrEqual(
+        idle[i]!.delay - 5,
+      );
+    // A changed outcome resets to the base interval, then grows again.
+    result = "feedback-observed";
+    const changed = await sample(3);
+    expect(changed.map((entry) => entry.delay)).toEqual(
+      expect.arrayContaining([20, 40]),
+    );
+    handle.pause();
+    handle.resume();
+    expect(handle.status().pollDelayMs).toBe(20);
+  });
+
+  it("keeps the fixed interval without opt-in and rejects unbounded backoff", async () => {
+    expect(localOrchestrationPollDelayMs({ pollIntervalMs: 20 }, 50)).toBe(20);
+    expect(
+      localOrchestrationPollDelayMs(
+        {
+          pollIntervalMs: 20,
+          pollBackoff: { maxIntervalMs: 1000, multiplier: 10 },
+        },
+        500,
+      ),
+    ).toBe(1000);
+    const configuration = localServiceConfiguration();
+    let passes = 0;
+    const handle = await startLocalOrchestrationService({
+      configuration,
+      store: memoryServiceStore(),
+      tick: async () => {
+        passes++;
+        return "unchanged";
+      },
+    });
+    handles.push(handle);
+    await waitForServiceCondition(() => passes >= 4);
+    expect(handle.status().pollDelayMs).toBe(20);
+    for (const pollBackoff of [
+      { maxIntervalMs: 10, multiplier: 2 },
+      { maxIntervalMs: 80, multiplier: 1 },
+      { maxIntervalMs: 80, multiplier: 11 },
+      { maxIntervalMs: 3_600_001, multiplier: 2 },
+    ])
+      await expect(
+        runLocalOrchestrationPass({
+          configuration: { ...localServiceConfiguration(), pollBackoff },
+          store: memoryServiceStore(),
+          tick: async () => undefined,
+        }),
+      ).rejects.toThrow("invalid-service-configuration");
+  });
+
+  it("applies a stored configuration change during a long backoff wait without waiting out the ceiling", async () => {
+    const store = memoryServiceStore();
+    let current = {
+      ...localServiceConfiguration(),
+      pollBackoff: { maxIntervalMs: 60_000, multiplier: 10 },
+    };
+    expect(
+      store.compareAndSwap("workspace:configuration", 0, current, {
+        kind: "fixture-configuration",
+        at: new Date().toISOString(),
+      }),
+    ).toBe(true);
+    const revisions: number[] = [];
+    let handle: LocalOrchestrationServiceHandle | undefined;
+    handle = await startLocalOrchestrationService({
+      configuration: current,
+      store,
+      reloadConfiguration: () => current,
+      tick: async ({ configuration }) => {
+        revisions.push(configuration.revision);
+        return "unchanged";
+      },
+    });
+    handles.push(handle);
+    await waitForServiceCondition(
+      () => (handle?.status().pollDelayMs ?? 0) >= 2_000,
+    );
+    const changedAt = performance.now();
+    current = { ...current, revision: 2 };
+    expect(
+      store.compareAndSwap(
+        "workspace:configuration",
+        store.read("workspace:configuration").version,
+        current,
+        { kind: "fixture-configuration", at: new Date().toISOString() },
+      ),
+    ).toBe(true);
+    await waitForServiceCondition(() => revisions.includes(2), 1_500);
+    expect(performance.now() - changedAt).toBeLessThan(1_500);
   });
 
   it("settles beforeRelease work while still the owner, then releases even if it fails", async () => {

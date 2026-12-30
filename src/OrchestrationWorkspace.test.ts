@@ -362,6 +362,31 @@ describe("versioned orchestration workspace", () => {
     expect(f.store.events().length).toBe(before + 1);
     expect(f.store.read("work:one").value).toEqual({ state: "reserved" });
   });
+  it("accepts only bounded opt-in poll backoff at or above the poll interval", () => {
+    const f = setup();
+    initializeWorkspace(f.store);
+    const updated = updateWorkspaceConfiguration(f.store, 1, (c) => ({
+      ...c,
+      pollIntervalMs: 2000,
+      pollBackoff: { maxIntervalMs: 600000, multiplier: 2 },
+    }));
+    expect(updated.pollBackoff).toEqual({
+      maxIntervalMs: 600000,
+      multiplier: 2,
+    });
+    for (const pollBackoff of [
+      { maxIntervalMs: 1000, multiplier: 2 },
+      { maxIntervalMs: 600000, multiplier: 1 },
+      { maxIntervalMs: 3_600_001, multiplier: 2 },
+      { maxIntervalMs: 600000, multiplier: 2, jitter: true },
+    ])
+      expect(() =>
+        updateWorkspaceConfiguration(f.store, updated.revision, (c) => ({
+          ...c,
+          pollBackoff,
+        })),
+      ).toThrow();
+  });
   it("atomically guards never-admitted absence and rejects later admission or tombstones", () => {
     const f = setup();
     const event = {

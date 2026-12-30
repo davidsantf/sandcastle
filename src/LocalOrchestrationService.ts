@@ -14,11 +14,41 @@ import {
   type ServiceWorkspaceStore,
 } from "./OrchestrationOperations.js";
 
+export interface LocalOrchestrationPollBackoff {
+  /** Ceiling for the idle delay; at least `pollIntervalMs`. */
+  maxIntervalMs: number;
+  /** Growth factor applied after each unchanged pass, in (1, 10]. */
+  multiplier: number;
+}
+
 export interface LocalOrchestrationConfiguration {
   id: string;
   revision: number;
   focus: OrchestrationFocus;
   pollIntervalMs: number;
+  /** Opt-in idle backoff; absent keeps the fixed `pollIntervalMs` cadence. */
+  pollBackoff?: LocalOrchestrationPollBackoff;
+}
+
+/**
+ * Bounded idle delay: unchanged passes grow the wait geometrically from
+ * `pollIntervalMs` up to the ceiling; any change resets `idlePasses` to 0.
+ */
+export function localOrchestrationPollDelayMs(
+  configuration: Pick<
+    LocalOrchestrationConfiguration,
+    "pollIntervalMs" | "pollBackoff"
+  >,
+  idlePasses: number,
+): number {
+  const { pollIntervalMs, pollBackoff } = configuration;
+  if (!pollBackoff || idlePasses <= 0) return pollIntervalMs;
+  return Math.min(
+    pollBackoff.maxIntervalMs,
+    Math.round(
+      pollIntervalMs * pollBackoff.multiplier ** Math.min(idlePasses, 64),
+    ),
+  );
 }
 
 export interface LocalOrchestrationTickContext<
@@ -42,6 +72,8 @@ export interface LocalOrchestrationServiceStatus {
   focus: OrchestrationFocus;
   operations: { reserved: number; completed: number };
   evidence: OrchestrationOperationEvidence[];
+  /** Wait before the next pass; above `pollIntervalMs` only while idle backoff applies. Absent from older services. */
+  pollDelayMs?: number;
   lastFailure: LocalOrchestrationFailure | null;
   failureEvidence: "none" | "acknowledged" | "unacknowledged";
 }
@@ -298,7 +330,14 @@ function snapshot<C extends LocalOrchestrationConfiguration>(
     !Number.isSafeInteger(copy.revision) ||
     copy.revision < 1 ||
     !Number.isSafeInteger(copy.pollIntervalMs) ||
-    copy.pollIntervalMs < 10
+    copy.pollIntervalMs < 10 ||
+    (copy.pollBackoff !== undefined &&
+      (!Number.isSafeInteger(copy.pollBackoff.maxIntervalMs) ||
+        copy.pollBackoff.maxIntervalMs < copy.pollIntervalMs ||
+        copy.pollBackoff.maxIntervalMs > 3_600_000 ||
+        typeof copy.pollBackoff.multiplier !== "number" ||
+        !(copy.pollBackoff.multiplier > 1) ||
+        copy.pollBackoff.multiplier > 10))
   )
     throw new Error("invalid-service-configuration");
   copy.focus = snapshotOrchestrationFocus(copy.focus);
@@ -451,6 +490,27 @@ function startOwned<C extends LocalOrchestrationConfiguration>(
   let currentPassId: string | null = null;
   let passOutstanding = false;
   let wake: (() => void) | undefined;
+  let idlePasses = 0;
+  let lastPassDigest: string | undefined;
+  let pollDelayMs = configuration.pollIntervalMs;
+  function resetBackoff() {
+    idlePasses = 0;
+    lastPassDigest = undefined;
+    pollDelayMs = configuration.pollIntervalMs;
+  }
+  function configurationChanged() {
+    if (pollDelayMs <= configuration.pollIntervalMs) return false;
+    try {
+      const stored = store.read("workspace:configuration").value;
+      return (
+        stored !== null &&
+        orchestrationServiceDigest(stored) !==
+          orchestrationServiceDigest(configuration)
+      );
+    } catch {
+      return true;
+    }
+  }
 
   function recordFailure(phase: FailurePhase, error: unknown) {
     lastFailure = {
@@ -557,6 +617,7 @@ function startOwned<C extends LocalOrchestrationConfiguration>(
     focus: structuredClone(focus),
     operations: readOrchestrationOperationSummary(store, configuration.id),
     evidence: activeOperations?.evidence() ?? structuredClone(lastEvidence),
+    pollDelayMs,
     lastFailure: structuredClone(lastFailure),
     failureEvidence,
   });
@@ -574,6 +635,7 @@ function startOwned<C extends LocalOrchestrationConfiguration>(
     resume() {
       if (stopping) throw new Error("service-stopping");
       paused = false;
+      resetBackoff();
       writeControl();
       state = active ? "running" : "idle";
       diagnostic = "service-resumed";
@@ -584,6 +646,7 @@ function startOwned<C extends LocalOrchestrationConfiguration>(
       if (!isNarrower(configuration.focus, candidate))
         throw new Error("focus-expansion-requires-trusted-host-configuration");
       focus = candidate;
+      resetBackoff();
       writeControl();
       settling?.abort();
     },
@@ -610,6 +673,7 @@ function startOwned<C extends LocalOrchestrationConfiguration>(
             if (latest.revision !== configuration.revision) {
               configuration = latest;
               focus = latest.focus;
+              resetBackoff();
               writeControl();
             }
           }
@@ -658,6 +722,7 @@ function startOwned<C extends LocalOrchestrationConfiguration>(
           activeOperations = operations;
           state = "running";
           phase = "tick";
+          let tickResult: unknown;
           const trackPass = (value: string | null) => {
             if (owner.lockIdentity === undefined) return;
             const { version } = guarded.read(passKey);
@@ -678,7 +743,7 @@ function startOwned<C extends LocalOrchestrationConfiguration>(
           };
           try {
             trackPass(passId);
-            await options.tick({
+            tickResult = await options.tick({
               configuration: freezeOrchestrationValue({
                 ...structuredClone(configuration),
                 focus,
@@ -713,12 +778,50 @@ function startOwned<C extends LocalOrchestrationConfiguration>(
             }
           }
           passes++;
+          let passDigest: string | undefined;
+          try {
+            passDigest = orchestrationServiceDigest({
+              result: tickResult ?? null,
+              evidence: lastEvidence,
+            });
+          } catch {
+            passDigest = undefined;
+          }
+          idlePasses =
+            passDigest !== undefined && passDigest === lastPassDigest
+              ? idlePasses + 1
+              : 0;
+          lastPassDigest = passDigest;
+          pollDelayMs = localOrchestrationPollDelayMs(
+            configuration,
+            idlePasses,
+          );
           state = paused ? "paused" : "idle";
           diagnostic = paused ? "service-paused" : "pass-completed";
         }
         if (once) break;
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(finish, configuration.pollIntervalMs);
+          // Long backoff waits re-check trusted configuration every base
+          // interval so a configure change is applied without the full wait.
+          const deadline = performance.now() + pollDelayMs;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const schedule = () => {
+            timer = setTimeout(
+              check,
+              Math.max(
+                0,
+                Math.min(
+                  deadline - performance.now(),
+                  configuration.pollIntervalMs,
+                ),
+              ),
+            );
+          };
+          function check() {
+            if (performance.now() >= deadline || configurationChanged())
+              finish();
+            else schedule();
+          }
           function finish() {
             clearTimeout(timer);
             wake = undefined;
@@ -726,6 +829,7 @@ function startOwned<C extends LocalOrchestrationConfiguration>(
           }
           wake = finish;
           if (stopping) finish();
+          else schedule();
         });
       }
       state = "stopped";

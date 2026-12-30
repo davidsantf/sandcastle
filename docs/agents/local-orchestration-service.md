@@ -25,6 +25,25 @@ native hub transports, runtime attestation, and CLI wiring belong to the host.
 This layer never downloads interpreters, installs agents, changes permissions,
 registers startup, or sends remote notifications.
 
+### Poll cadence and idle backoff
+
+Passes run every `pollIntervalMs` by default. Opt-in `pollBackoff`
+(`{ "maxIntervalMs": 600000, "multiplier": 2 }`) lengthens the wait while
+consecutive passes return an unchanged pass result and operation evidence:
+`pollIntervalMs × multiplier^idlePasses`, capped at `maxIntervalMs`. The ceiling
+is between `pollIntervalMs` and one hour, and the multiplier is in (1, 10]. Any
+changed result, resume, focus change or trusted configuration reload resets the
+wait to `pollIntervalMs`. During a long backoff wait the service re-reads the
+stored configuration every `pollIntervalMs`, so `workspace configure` takes
+effect without waiting out the ceiling. Results that can't be compared reset it too, so
+backoff never slows observation of new evidence. `status().pollDelayMs` reports
+the current wait. The dashboard's staleness threshold uses the ceiling when
+backoff is enabled. Backoff only delays the next pass. Pending, missing or
+unknown local validation evidence is never treated as success while waiting
+(see the readiness `localValidation` states). Set it with
+`workspace configure --file` along with the rest of the revisioned
+configuration.
+
 ## Host integration
 
 The public modules are `LocalOrchestrationService`, `OrchestrationFocus`,

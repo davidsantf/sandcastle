@@ -489,7 +489,7 @@ export async function readDashboardWorkspace(
     const health = dashboardHealth(
       state,
       lastPoll,
-      config.pollIntervalMs,
+      config.pollBackoff?.maxIntervalMs ?? config.pollIntervalMs,
       options.now ?? Date.now(),
     );
     if (health === "stale")
