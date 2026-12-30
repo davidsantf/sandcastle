@@ -134,6 +134,11 @@ pin (for example `"1.0.106"`). Preflight and each phase authorization recheck th
 host CLI version; missing, malformed or changed versions block a pinned launch.
 Omitting the field retains the unpinned legacy behavior. This is a host version
 check, not worker authentication, executable identity or protected isolation.
+Opt into `runtime.admissionPolicy: "pinned-local-files"` to require that pin
+and bounded local-files controls before native worker admission, and reject
+known-unavailable phase models using the host CLI's no-prompt model listing.
+The policy is off when omitted; unknown listing results remain explicit warnings,
+not verified worker authentication. See the [opt-in admission policy](docs/agents/orchestration-intake.md#opt-in-pinned-local-files-admission).
 `buildCopilotWorkerContract` provides an inert credential-free planning API:
 bounded argv and explicit environment-policy data, never a worker launch or
 an isolation/authentication check. See the [contract-only boundary](docs/agents/orchestration-intake.md#contract-only-worker-boundary).

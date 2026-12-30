@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { run } from "./run.js";
+import type { CopilotModelAvailabilityReport } from "./CopilotModelAvailability.js";
 import { parseWorkspaceConfiguration } from "./OrchestrationWorkspaceContract.js";
 import { noSandbox } from "./sandboxes/no-sandbox.js";
 import {
@@ -37,6 +38,7 @@ const runtimeProbe = vi.hoisted(() => ({
   versions: [] as string[],
   fail: false,
   onVersion: undefined as (() => void) | undefined,
+  help: "--agent --model",
 }));
 vi.mock("node:child_process", () => ({
   execFile: vi.fn(
@@ -51,7 +53,7 @@ vi.mock("node:child_process", () => ({
         runtimeProbe.fail ? new Error("sensitive runtime probe error") : null,
         args[0] === "--version"
           ? (runtimeProbe.versions.shift() ?? runtimeProbe.version)
-          : "--agent --model",
+          : runtimeProbe.help,
       );
     },
   ),
@@ -64,6 +66,7 @@ afterEach(() => {
   runtimeProbe.versions = [];
   runtimeProbe.fail = false;
   runtimeProbe.onVersion = undefined;
+  runtimeProbe.help = "--agent --model";
   for (const f of fixtures.splice(0)) {
     f.store.close();
     fs.rmSync(f.directory, { recursive: true, force: true });
@@ -199,6 +202,284 @@ function fixture(expectedVersion?: string) {
     result,
   };
 }
+const admissionControls = {
+  profile: "local-files" as const,
+  maxAutopilotContinues: 0,
+  timeoutMs: 2000,
+  disabledMcpServers: [],
+};
+function admissionFixture(
+  overrides: Partial<
+    ReturnType<typeof fixture>["configuration"]["runtime"]
+  > = {},
+) {
+  const f = fixture("1.0.106");
+  runtimeProbe.help =
+    "--agent --model --max-ai-credits --max-autopilot-continues --available-tools --allow-tool --deny-tool --disable-builtin-mcps --disable-mcp-server --no-custom-instructions --no-auto-update --no-ask-user --disallow-temp-dir --sync-session";
+  const runtime = {
+    ...f.configuration.runtime,
+    admissionPolicy: "pinned-local-files" as const,
+    executionControls: admissionControls,
+    ...overrides,
+  };
+  const probe = vi.fn(
+    async (): Promise<CopilotModelAvailabilityReport> => ({
+      cause: "listed",
+      listedCount: 1,
+      models: [{ modelId: "fixture-model", status: "available" }],
+    }),
+  );
+  const setup = createOrchestrationNativeSetup(runtime, {
+    probeModels: probe,
+  });
+  const sandbox = vi.fn(() => noSandbox());
+  const execute = () =>
+    createDevsquadOrchestrationWorker({
+      ...setup,
+      sandbox,
+      recordLocalExecution: f.recorder,
+    });
+  return { ...f, runtime, setup, probe, sandbox, execute };
+}
+describe("off-by-default pinned local-files admission policy", () => {
+  it("is omitted by default and never probes models for legacy native readiness or execution", async () => {
+    const f = admissionFixture({
+      admissionPolicy: undefined,
+      expectedVersion: undefined,
+      executionControls: undefined,
+    });
+    expect(await f.setup.preflight(signal())).toMatchObject({
+      executionReady: true,
+    });
+    expect(await f.execute()(f.request, signal())).toEqual(f.result.output);
+    expect(f.probe).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledOnce();
+    expect(f.configuration.runtime.admissionPolicy).toBeUndefined();
+  });
+  it.each(["expectedVersion", "executionControls"] as const)(
+    "blocks missing %s before model probing, sandbox selection or launch reservation",
+    async (key) => {
+      const f = admissionFixture({ [key]: undefined });
+      expect(() =>
+        parseWorkspaceConfiguration({
+          ...f.configuration,
+          runtime: f.runtime,
+        }),
+      ).not.toThrow();
+      const readiness = await f.setup.preflight(signal());
+      expect(readiness.executionReady).toBe(false);
+      expect(readiness.diagnostics.join()).toContain(`requires runtime.${key}`);
+      expect(await f.execute()(f.request, signal())).toMatchObject({
+        kind: "failed",
+        signature: "devsquad-capability-unavailable",
+      });
+      expect(f.probe).not.toHaveBeenCalled();
+      expect(f.sandbox).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+      expect(
+        f.store
+          .events()
+          .filter((event) => event.kind.startsWith("trusted-local-")),
+      ).toEqual([]);
+    },
+  );
+  it("accepts available models without claiming independent authentication or isolation", async () => {
+    const f = admissionFixture();
+    expect(
+      parseWorkspaceConfiguration({
+        ...f.configuration,
+        runtime: f.runtime,
+      }).runtime.admissionPolicy,
+    ).toBe("pinned-local-files");
+    const readiness = await f.setup.preflight(signal());
+    expect(readiness).toMatchObject({
+      executionReady: true,
+      independentBackendVerified: false,
+    });
+    expect(readiness.warnings.join()).toContain("no independent backend");
+    expect(await f.execute()(f.request, signal())).toEqual(f.result.output);
+    expect(f.probe).toHaveBeenCalledTimes(5);
+    expect(f.probe).toHaveBeenLastCalledWith({
+      modelIds: ["fixture-model"],
+      command: "copilot",
+      signal: expect.any(AbortSignal),
+      timeoutMs: 30_000,
+    });
+  });
+  it.each([
+    "specify",
+    "plan",
+    "decompose",
+    "implement",
+    "review",
+    "fix",
+  ] as const)(
+    "blocks known-unavailable %s models before any worker effects",
+    async (stage) => {
+      const f = admissionFixture();
+      f.probe.mockResolvedValue({
+        cause: "listed",
+        listedCount: 0,
+        models: [{ modelId: "fixture-model", status: "unavailable" }],
+      });
+      const readiness = await f.setup.preflight(signal());
+      expect(readiness.executionReady).toBe(false);
+      expect(readiness.missingCapabilities.join()).toContain(
+        "Configured Copilot model fixture-model is unavailable",
+      );
+      expect(
+        await f.execute()({ ...f.request, stage }, signal()),
+      ).toMatchObject({
+        kind: "failed",
+        signature: "devsquad-capability-unavailable",
+      });
+      expect(f.sandbox).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+      expect(
+        f.store
+          .events()
+          .filter((event) => event.kind.startsWith("trusted-local-")),
+      ).toEqual([]);
+    },
+  );
+  it("rechecks the current model listing between resolution and authorization", async () => {
+    const f = admissionFixture();
+    const available: CopilotModelAvailabilityReport = {
+      cause: "listed",
+      listedCount: 1,
+      models: [{ modelId: "fixture-model", status: "available" }],
+    };
+    f.probe.mockResolvedValueOnce(available).mockResolvedValue({
+      cause: "listed",
+      listedCount: 0,
+      models: [{ modelId: "fixture-model", status: "unavailable" }],
+    });
+    expect(await f.execute()(f.request, signal())).toMatchObject({
+      kind: "failed",
+      signature: "devsquad-route-not-authorized",
+    });
+    expect(run).not.toHaveBeenCalled();
+    expect(
+      f.store
+        .events()
+        .filter((event) => event.kind.startsWith("trusted-local-")),
+    ).toEqual([]);
+  });
+  it("propagates the opt-in prerequisites through configured native planning without changing observe configuration", async () => {
+    const f = admissionFixture({ expectedVersion: undefined });
+    const configuration = {
+      ...f.configuration,
+      runtime: f.runtime,
+      focus: { ...f.configuration.focus, mode: "observe" as const },
+    };
+    const readiness = await configuredWorkspacePlanner(
+      configuration,
+      () => undefined,
+      f.store,
+    ).preflight(signal());
+    expect(readiness.executionReady).toBe(false);
+    expect(readiness.diagnostics.join()).toContain(
+      "requires runtime.expectedVersion",
+    );
+    expect(configuration.focus.mode).toBe("observe");
+    expect(run).not.toHaveBeenCalled();
+    expect(f.probe).not.toHaveBeenCalled();
+  });
+  it.each(["reserved", "invoked"] as const)(
+    "retains unknown/nonreplay when a model becomes unavailable after the phase is %s",
+    async (timing) => {
+      const f = admissionFixture();
+      const available: CopilotModelAvailabilityReport = {
+        cause: "listed",
+        listedCount: 1,
+        models: [{ modelId: "fixture-model", status: "available" }],
+      };
+      const unavailable: CopilotModelAvailabilityReport = {
+        cause: "listed",
+        listedCount: 0,
+        models: [{ modelId: "fixture-model", status: "unavailable" }],
+      };
+      f.probe.mockResolvedValue(unavailable);
+      f.probe.mockResolvedValueOnce(available).mockResolvedValueOnce(available);
+      if (timing === "invoked") f.probe.mockResolvedValueOnce(available);
+      expect(await f.execute()(f.request, signal())).toMatchObject({
+        kind: "unknown",
+        reason:
+          timing === "reserved"
+            ? "Trusted-local launch authorization changed"
+            : "Trusted-local execution binding changed",
+      });
+      expect(run).toHaveBeenCalledTimes(timing === "reserved" ? 0 : 1);
+      const key = `local-execution/${digest([f.configuration.id, f.request.invocation])}`;
+      expect(f.store.read(key).value).toMatchObject({ outcome: "unknown" });
+      f.probe.mockResolvedValue(available);
+      await expect(f.execute()(f.request, signal())).rejects.toThrow(
+        "already reserved",
+      );
+      expect(run).toHaveBeenCalledTimes(timing === "reserved" ? 0 : 1);
+    },
+  );
+  it.each(["unknown", "omitted", "failure"] as const)(
+    "keeps %s model evidence explicitly unverified without widening the known-unavailable policy",
+    async (kind) => {
+      const f = admissionFixture();
+      if (kind === "failure")
+        f.probe.mockRejectedValue(new Error("synthetic-secret-error"));
+      else
+        f.probe.mockResolvedValue({
+          cause: kind === "unknown" ? "rpc-error" : "listed",
+          listedCount: 0,
+          models:
+            kind === "unknown"
+              ? [{ modelId: "fixture-model", status: "unknown" }]
+              : [],
+        });
+      const readiness = await f.setup.preflight(signal());
+      expect(readiness.executionReady).toBe(true);
+      expect(readiness.warnings.join()).toContain("model listing is unknown");
+      expect(JSON.stringify(readiness)).not.toContain("synthetic-secret");
+      expect(
+        await f.setup.resolveCapability(f.request, signal()),
+      ).not.toBeNull();
+    },
+  );
+  it("does not bypass missing native flags or mismatched pins to run the model probe", async () => {
+    const f = admissionFixture();
+    runtimeProbe.help = "--agent --model";
+    expect((await f.setup.preflight(signal())).executionReady).toBe(false);
+    expect(await f.setup.resolveCapability(f.request, signal())).toBeNull();
+    expect(f.probe).not.toHaveBeenCalled();
+    runtimeProbe.version = "GitHub Copilot CLI 1.0.999.";
+    expect((await f.setup.preflight(signal())).executionReady).toBe(false);
+    expect(f.probe).not.toHaveBeenCalled();
+  });
+  it("propagates cancellation rather than treating it as unknown model evidence", async () => {
+    const f = admissionFixture();
+    const controller = new AbortController();
+    f.probe.mockImplementation(async () => {
+      controller.abort(new Error("model probe canceled"));
+      throw new Error("synthetic-secret-error");
+    });
+    await expect(f.setup.preflight(controller.signal)).rejects.toThrow(
+      "model probe canceled",
+    );
+    expect(run).not.toHaveBeenCalled();
+  });
+  it("rejects unknown policy values at both public configuration boundaries", () => {
+    const f = admissionFixture();
+    const runtime = { ...f.runtime, admissionPolicy: "unrestricted" };
+    expect(() => {
+      // @ts-expect-error Deliberately unsupported policy at the runtime boundary.
+      createOrchestrationNativeSetup(runtime);
+    }).toThrow();
+    expect(() =>
+      parseWorkspaceConfiguration({
+        ...f.configuration,
+        runtime,
+      }),
+    ).toThrow();
+  });
+});
 describe("opt-in exact native runtime pin", () => {
   it("allows a matching pinned phase without changing its trust or backend evidence", async () => {
     const f = fixture("1.0.106");

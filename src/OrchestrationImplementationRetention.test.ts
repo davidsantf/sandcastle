@@ -40,11 +40,30 @@ import { orchestrationServiceDigest } from "./OrchestrationOperations.js";
 import { buildLogFilename } from "./run.js";
 import { retainedNativeReservationContinuation } from "./OrchestrationNativeDispatch.js";
 
+// Real git/process fixtures can exceed the 5s default under load. A timed-out
+// body keeps running with ledger.sqlite open, so afterEach then hits EBUSY.
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
+
 const roots: string[] = [];
+const handles: { close(): void }[] = [];
+// Close every SQLite handle before deleting its directory, even when a test
+// failed before its own finally; Windows cannot unlink an open ledger.
+function track<T extends { close(): void }>(handle: T): T {
+  const close = handle.close.bind(handle);
+  let open = true;
+  handle.close = () => {
+    if (!open) return;
+    open = false;
+    close();
+  };
+  handles.push(handle);
+  return handle;
+}
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");
 afterEach(() => {
   vi.restoreAllMocks();
+  for (const handle of handles.splice(0)) handle.close();
   for (const root of roots.splice(0))
     fs.rmSync(root, { force: true, recursive: true });
 });
@@ -70,7 +89,7 @@ async function fixture() {
   git("commit", "-m", "base");
   const baseRevision = git("rev-parse", "HEAD");
   const database = path.join(root, "ledger.sqlite");
-  const store = new OrchestrationWorkspaceStore(database);
+  const store = track(new OrchestrationWorkspaceStore(database));
   initializeWorkspace(store, "fixture");
   const config = updateWorkspaceConfiguration(store, 1, (c) => ({
     ...c,
@@ -219,7 +238,7 @@ async function fixture() {
     invocation: randomUUID(),
     intent: digest(payload),
   };
-  const journal = new MultiProjectJournal(database);
+  const journal = track(new MultiProjectJournal(database));
   const lease = journal.claim(30_000);
   journal.initialize(catalog, lease);
   const initial = journal.states(catalog.id)[0]!;
@@ -460,7 +479,7 @@ it("retains exact charged partial edits idempotently without changing unknown hi
       queueBefore,
     );
     expect(f.store.read(f.evidence.launchKey)).toEqual(launchBefore);
-    const journal = new MultiProjectJournal(f.database);
+    const journal = track(new MultiProjectJournal(f.database));
     expect(journal.events(f.catalog.id)).toEqual(f.before);
     expect(journal.states(f.catalog.id)[0]!.status).toBe("unknown");
     journal.close();
@@ -714,7 +733,7 @@ it("continues from the retained bytes only on a newly revisioned identical scope
       original.approval?.proposalDigest,
     );
     for (let reopen = 0; reopen < 2; reopen++) {
-      const journal = new MultiProjectJournal(f.database);
+      const journal = track(new MultiProjectJournal(f.database));
       try {
         const reservation = journal.allReservations()[0]!;
         const continuation = () =>
@@ -833,7 +852,7 @@ it("recovers a host interruption after committing without committing or replayin
       (await retainInterruptedWorkspaceImplementation(f.database, f.evidence))
         .revision,
     ).toBe(revision);
-    const journal = new MultiProjectJournal(f.database);
+    const journal = track(new MultiProjectJournal(f.database));
     expect(journal.events(f.catalog.id)).toEqual(f.before);
     journal.close();
   } finally {
