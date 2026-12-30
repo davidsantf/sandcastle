@@ -226,4 +226,25 @@ to change it; upgrading Sandcastle does not rewrite installed settings.
 
 - **Covered by deterministic local tests on Windows:** interrupted publication (including the in-pass and crash recovery above), duplicate delivery, stale approval, budget exhaustion, malformed structured output, cancellation with surviving child processes (see #39 for proof-record digests and per-revision runs), and the model-availability listing against a fake ACP runtime (`src/CopilotModelAvailability.test.ts`).
 - **Covered by opt-in live tests on `davidsantf/sandcastle`** (`src/OrchestrationNativeLifecycle.live.test.ts`, skipped by default, throwaway PRs closed without merging): restart with duplicate delivery, and the fail-closed hold after a cancellation between push and PR create.
-- **Unverified:** POSIX cancellation, pinned-runtime end-to-end smoke, container worker execution from the coordinator, live Copilot model runs, automatic recovery after a cancellation, live stale approval (it needs a real human approval), and model-listing coverage of organization policy.
+- **Unverified:** POSIX cancellation, the [pinned-runtime end-to-end smoke](#pinned-runtime-end-to-end-smoke-not-run), container worker execution from the coordinator, live Copilot model runs, automatic recovery after a cancellation, live stale approval (it needs a real human approval), and model-listing coverage of organization policy.
+
+### Pinned-runtime end-to-end smoke (not run)
+
+The smoke has not been run, because it makes paid Copilot model calls and needs explicit approval. The opt-in live test drives real GitHub but injects planning, implementation and review, and never launches a Copilot worker (`src/OrchestrationNativeLifecycle.live.test.ts` (`Live probe never launches a Copilot worker`)).
+
+**What the smoke would cover**, on `davidsantf/sandcastle` with one throwaway issue and a draft PR closed afterwards without merging:
+
+- the installed Copilot CLI at the configured `runtime.expectedVersion`, launched by the coordinator as a real worker, instead of the locally answered version and model probes;
+- real planning, implementation and review model calls, with their structured outputs passing the same phase validation the fake providers exercise;
+- which login the CLI actually uses for model calls ([credential preflight](#credential-preflight) lists this as unverified), and what the worker edits during a real model-driven change. Trusted-local workers inherit the host environment ([credential separation](#credential-separation)), so the smoke would not show credential isolation;
+- per-invocation `timeoutMs` and `maxAiCredits` limits under real model latency and usage ([resource limits](#resource-limits));
+- one serial delivery from admission to an exact-head draft PR that is waiting for human approval. Approval and merge are never automated.
+
+**Uncovered without it:**
+
+- whether the pinned CLI version actually works with the coordinator beyond the version-string check (`src/OrchestrationNativeHost.ts` (`does not match runtime.expectedVersion`)) and the fake ACP runtime used for model listing;
+- whether real model responses, rather than the fixed fake-provider outputs, pass phase validation;
+- the CLI's real login resolution and the worker's real edits under a live model;
+- actual timing, credit use and limit enforcement with real model calls.
+
+Deterministic fake-provider tests and the opt-in GitHub live test cover the orchestration logic around these steps, but not the steps themselves.
