@@ -447,8 +447,14 @@ describe("host-owned native execution controls", () => {
       };
       const spawnDetached = (pidFile: string) =>
         `const c=require("node:child_process").spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore",detached:true});c.unref();require("node:fs").writeFileSync(${JSON.stringify(pidFile)},String(c.pid));`;
+      // A confirmed-dead PID may be reused, so cleanup never touches it again.
+      const confirmedDead = new Set<string>();
+      const expectDead = (pidFile: string) => {
+        expect(alive(Number(fs.readFileSync(pidFile, "utf8")))).toBe(false);
+        confirmedDead.add(pidFile);
+      };
       const killRecorded = (pidFile: string) => {
-        if (!fs.existsSync(pidFile)) return;
+        if (confirmedDead.has(pidFile) || !fs.existsSync(pidFile)) return;
         const pid = Number(fs.readFileSync(pidFile, "utf8"));
         try {
           if (alive(pid)) process.kill(pid, "SIGKILL");
@@ -486,7 +492,7 @@ describe("host-owned native execution controls", () => {
             }),
           ).rejects.toThrow(/outlived the worker.*outcome is unknown/);
           // Verified before settlement, not eventually.
-          expect(alive(Number(fs.readFileSync(pidFile, "utf8")))).toBe(false);
+          expectDead(pidFile);
         } finally {
           killRecorded(pidFile);
           await handle.close();
@@ -535,7 +541,7 @@ describe("host-owned native execution controls", () => {
               ),
             ).rejects.toThrow(/canceled or deadline exceeded/);
             expect(controller.signal.aborted).toBe(ending === "cancel");
-            expect(alive(Number(fs.readFileSync(pidFile, "utf8")))).toBe(false);
+            expectDead(pidFile);
             expect(alive(bystander.pid!)).toBe(true);
             const seen = fs.readFileSync(beats, "utf8").length;
             await expect
@@ -574,7 +580,7 @@ describe("host-owned native execution controls", () => {
               },
             }),
           ).rejects.toThrow(/canceled/);
-          expect(alive(Number(fs.readFileSync(pidFile, "utf8")))).toBe(false);
+          expectDead(pidFile);
         } finally {
           killRecorded(pidFile);
           await handle.close();
