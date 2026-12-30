@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { digest } from "./MultiProjectProtocol.js";
+import { containsPublishableSecret } from "./OrchestrationPublicationSecrets.js";
 import { noSandbox } from "./sandboxes/no-sandbox.js";
 import type { WorkspaceConfiguration } from "./OrchestrationWorkspaceContract.js";
 import type { OrchestrationIntakeStore } from "./OrchestrationProposal.js";
@@ -12,6 +13,16 @@ const receiptSchema = z.strictObject({
   state: z.enum(["passed", "failed"]),
   evaluatedScope: z.number().int().nonnegative(),
 });
+/** Host OS/runtime that executed the checks; absent on legacy records. */
+export const validationHostSchema = z.strictObject({
+  platform: z.string().min(1),
+  release: z.string().min(1),
+  arch: z.string().min(1),
+  node: z.string().min(1),
+});
+export const validationLimitationsSchema = z
+  .array(z.string().min(1).max(500))
+  .max(110);
 const recordSchema = z.object({
   revision: z.string(),
   configurationRevision: z.number().int().positive(),
@@ -19,9 +30,12 @@ const recordSchema = z.object({
   state: z.enum(["reserved", "passed", "failed", "unknown"]),
   diagnostic: z.string().optional(),
   evaluatedScope: z.number().int().nonnegative(),
+  host: validationHostSchema.optional(),
+  limitations: validationLimitationsSchema.optional(),
   checks: z.array(
     z.object({
       name: z.string(),
+      command: z.string().optional(),
       state: z.enum(["passed", "failed", "unknown"]),
       exitCode: z.number().int().optional(),
       evaluatedScope: z.number().int().nonnegative(),
@@ -30,6 +44,20 @@ const recordSchema = z.object({
     }),
   ),
 });
+const hostRunLimitation =
+  "Host-run checks: executed on this host without a sandbox, in a scrubbed offline-leaning environment";
+const displayArgument = (value: string) =>
+  /^[A-Za-z0-9_@%+=:,./\\-]+$/.test(value) ? value : JSON.stringify(value);
+/** Human-readable form of registered argv; the digest remains the binding. */
+export const displayValidationCommand = (
+  executable: string,
+  args: readonly string[],
+) => {
+  const text = [executable, ...args].map(displayArgument).join(" ");
+  return containsPublishableSecret(text)
+    ? "<withheld: secret-shaped command>"
+    : text;
+};
 /** Scrubbed, offline-leaning environment shared by host-run local checks. */
 export function hostValidationEnvironment(): Record<string, string> {
   const environment: Record<string, string> = Object.fromEntries(
@@ -134,6 +162,13 @@ export async function runNativeLocalValidation(options: {
     commandsDigest: digest(checks),
     state: "reserved",
     evaluatedScope: 0,
+    host: {
+      platform: process.platform,
+      release: os.release(),
+      arch: process.arch,
+      node: process.version,
+    },
+    limitations: [hostRunLimitation],
     checks: [],
   };
   options.write(key, record, "native-local-validation-reserved");
@@ -192,6 +227,7 @@ export async function runNativeLocalValidation(options: {
         readHostValidationReceipt(result);
       record.checks.push({
         name: check.label,
+        command: displayValidationCommand(check.executable, check.args),
         state,
         exitCode: result.exitCode,
         evaluatedScope,
@@ -263,6 +299,14 @@ export async function runNativeLocalValidation(options: {
     }
     await rm(temporary, { recursive: true, force: true });
   }
+  const run = new Set(record.checks.map((check) => check.name));
+  record.limitations = [
+    hostRunLimitation,
+    ...checks
+      .filter((check) => !run.has(check.label))
+      .map((check) => `Not run: ${check.label}`),
+    ...(record.state === "unknown" ? ["Outcome unknown; see diagnostic"] : []),
+  ];
   options.write(key, record, "native-local-validation-recorded");
   options.signal.throwIfAborted();
   return record;

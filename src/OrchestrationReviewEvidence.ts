@@ -4,6 +4,10 @@ import {
   digest,
   type OrchestrationWorkerRequest,
 } from "./MultiProjectProtocol.js";
+import {
+  validationHostSchema,
+  validationLimitationsSchema,
+} from "./OrchestrationNativeValidation.js";
 
 const sha = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/);
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
@@ -33,10 +37,13 @@ const validationSchema = z.strictObject({
   commandsDigest: hash,
   state: z.literal("passed"),
   evaluatedScope: z.number().int().positive(),
+  host: validationHostSchema.optional(),
+  limitations: validationLimitationsSchema.optional(),
   checks: z
     .array(
       z.strictObject({
         name: z.string().min(1),
+        command: z.string().min(1).optional(),
         state: z.literal("passed"),
         exitCode: z.literal(0),
         evaluatedScope: z.number().int().positive(),
@@ -173,10 +180,13 @@ const initialValidationSchema = z.strictObject({
   commandsDigest: hash.nullable(),
   state: z.literal("passed"),
   evaluatedScope: z.number().int().positive(),
+  host: validationHostSchema.optional(),
+  limitations: validationLimitationsSchema.optional(),
   checks: z
     .array(
       z.strictObject({
         name: z.string().min(1).nullable(),
+        command: z.string().min(1).optional(),
         state: z.literal("passed"),
         exitCode: z.literal(0).nullable(),
         evaluatedScope: z.number().int().positive().nullable(),
@@ -312,10 +322,13 @@ export function buildInitialReviewEvidence(
         commandsDigest: hash.optional(),
         state: z.literal("passed"),
         evaluatedScope: z.number().int().positive(),
+        host: validationHostSchema.optional(),
+        limitations: validationLimitationsSchema.optional(),
         checks: z
           .array(
             z.object({
               name: z.string().min(1).optional(),
+              command: z.string().min(1).optional(),
               state: z.literal("passed"),
               exitCode: z.literal(0).optional(),
               evaluatedScope: z.number().int().positive().optional(),
@@ -354,8 +367,11 @@ export function buildInitialReviewEvidence(
         commandsDigest: supplied.commandsDigest ?? null,
         state: supplied.state,
         evaluatedScope: supplied.evaluatedScope,
+        ...(supplied.host ? { host: supplied.host } : {}),
+        ...(supplied.limitations ? { limitations: supplied.limitations } : {}),
         checks: supplied.checks.map((check) => ({
           name: check.name ?? null,
+          ...(check.command ? { command: check.command } : {}),
           state: check.state,
           exitCode: check.exitCode ?? null,
           evaluatedScope: check.evaluatedScope ?? null,

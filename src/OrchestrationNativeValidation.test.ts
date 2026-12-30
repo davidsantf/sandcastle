@@ -9,7 +9,9 @@ import {
   updateWorkspaceConfiguration,
 } from "./OrchestrationWorkspace.js";
 import {
+  displayValidationCommand,
   nativeValidationKey,
+  readNativeLocalValidation,
   runNativeLocalValidation,
 } from "./OrchestrationNativeValidation.js";
 import { parseWorkspaceConfiguration } from "./OrchestrationWorkspaceContract.js";
@@ -132,8 +134,29 @@ describe("bounded host local validation (actual processes, local fixtures)", () 
         state: "passed",
         revision: f.options.revision,
         evaluatedScope: 2,
-        checks: [{ name: "regression", state: "passed", exitCode: 0 }],
+        host: {
+          platform: process.platform,
+          release: os.release(),
+          arch: process.arch,
+          node: process.version,
+        },
+        limitations: [expect.stringContaining("without a sandbox")],
+        checks: [
+          {
+            name: "regression",
+            command: expect.stringContaining('-e "const fs='),
+            state: "passed",
+            exitCode: 0,
+          },
+        ],
       });
+      const command = result?.checks[0]?.command ?? "";
+      expect(
+        [process.execPath, JSON.stringify(process.execPath)].some((prefix) =>
+          command.startsWith(`${prefix} -e `),
+        ),
+      ).toBe(true);
+      expect(result?.commandsDigest).toMatch(/^[a-f0-9]{64}$/);
       expect(
         await runNativeLocalValidation({
           ...f.options,
@@ -209,6 +232,71 @@ describe("bounded host local validation (actual processes, local fixtures)", () 
     } finally {
       f.store.close();
     }
+  });
+  it("records skipped checks as limitations", async () => {
+    const f = fixture(
+      "console.log(JSON.stringify({schemaVersion:1,state:'failed',evaluatedScope:1}));process.exit(1);",
+    );
+    try {
+      const configuration = structuredClone(f.configuration);
+      configuration.runtime.localValidation!.push({
+        ...f.command,
+        label: "never-reached",
+        args: ["-e", "process.exit(9)"],
+      });
+      const failed = await runNativeLocalValidation({
+        ...f.options,
+        configuration,
+      });
+      expect(failed).toMatchObject({
+        state: "failed",
+        limitations: [
+          expect.stringContaining("without a sandbox"),
+          "Not run: never-reached",
+        ],
+      });
+      expect(failed?.checks.map((check) => check.name)).toEqual(["regression"]);
+    } finally {
+      f.store.close();
+    }
+  });
+  it("records an unknown outcome as a limitation", async () => {
+    const g = fixture("setInterval(()=>{},1000);", 1000);
+    try {
+      expect(
+        (await runNativeLocalValidation(g.options))?.limitations,
+      ).toContain("Outcome unknown; see diagnostic");
+    } finally {
+      g.store.close();
+    }
+  });
+  it("still reads legacy records without provenance fields", async () => {
+    const f = fixture("throw new Error('must not launch')");
+    try {
+      const key = nativeValidationKey(f.configuration.id, f.options.proposalId);
+      const { digest } = await import("./MultiProjectProtocol.js");
+      const legacy = {
+        revision: f.options.revision,
+        configurationRevision: f.configuration.revision,
+        commandsDigest: digest(f.configuration.runtime.localValidation),
+        state: "passed",
+        evaluatedScope: 1,
+        checks: [{ name: "regression", state: "passed", evaluatedScope: 1 }],
+      };
+      f.options.write(key, legacy, "fixture-legacy");
+      expect(readNativeLocalValidation(f.store, key)).toEqual(legacy);
+      expect(await runNativeLocalValidation(f.options)).toEqual(legacy);
+    } finally {
+      f.store.close();
+    }
+  });
+  it("renders registered argv readably and withholds secret-shaped commands", () => {
+    expect(displayValidationCommand("npm", ["run", "test", "--", "a b"])).toBe(
+      'npm run test -- "a b"',
+    );
+    expect(
+      displayValidationCommand("tool", [`--token=ghp_${"a".repeat(36)}`]),
+    ).toBe("<withheld: secret-shaped command>");
   });
   it("holds a reserved crash outcome without starting any process", async () => {
     const f = fixture("throw new Error('must not launch')");
