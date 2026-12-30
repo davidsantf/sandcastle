@@ -6,6 +6,7 @@ import {
   checkNativePrFeedback,
 } from "./OrchestrationPrFollowup.js";
 import type { GithubWorkflowTransport } from "./OrchestrationGithubWorkflow.js";
+import { containsPublishableSecret } from "./OrchestrationPublicationSecrets.js";
 
 const threadId = z.string().regex(/^(PRRT|IC|PRR)_[A-Za-z0-9_-]+$/);
 const replyId = z.string().regex(/^(PRRC|IC|PRR)_[A-Za-z0-9_-]+$/);
@@ -154,6 +155,10 @@ export async function settleNativePrFeedback(options: {
       : effectsSchema.parse(initial.value);
   if (effects.bindingDigest !== bindingDigest)
     throw new Error("Retained feedback effect binding changed");
+  if (effects.threads.some((thread) => containsPublishableSecret(thread.body)))
+    throw new Error(
+      "Post-PR reply exceeds safe publication boundaries; secret-shaped content withheld",
+    );
   const write = () => {
     if (
       !store.compareAndSwap(key, version, effects, {

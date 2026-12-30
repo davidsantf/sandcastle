@@ -27,6 +27,7 @@ import {
   retainedGithubWorkflowAdmission,
 } from "./OrchestrationWorkflowContract.js";
 import { evaluateOrchestrationFocus } from "./OrchestrationFocus.js";
+import { containsPublishableSecret } from "./OrchestrationPublicationSecrets.js";
 
 export type GithubWorkflowTransport = (
   endpoint: string,
@@ -559,12 +560,7 @@ export function createGithubWorkflow(options: {
     signal: AbortSignal,
   ) => {
     const { endpoint } = sourceFor(proposal);
-    if (
-      body.length > 62000 ||
-      /(?:gh[pousr]_[A-Za-z0-9]{20,}|Bearer [A-Za-z0-9._-]{20,}|-----BEGIN .*PRIVATE KEY)/.test(
-        body,
-      )
-    )
+    if (body.length > 62000 || containsPublishableSecret(body))
       throw new Error("Workflow comment exceeds safe publication boundaries");
     const marker = `<!-- sandcastle-workflow:${digest([config.id, proposal.id, id])} -->`;
     const text = `${body}\n\n${marker}`;

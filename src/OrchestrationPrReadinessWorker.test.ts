@@ -215,6 +215,27 @@ describe("native PR readiness step", () => {
     expect(f.world.comments[0]!.body).not.toContain("Risk tier");
   });
 
+  it("never republishes a secret-shaped reason in the readiness comment", async () => {
+    const f = fixture();
+    const base = "b".repeat(40);
+    const secret = `github_pat_${"B".repeat(22)}_${"C".repeat(59)}`;
+    f.store.compareAndSwap(prRiskKey("ws", "p1", 7, head, base), 0, {
+      schemaVersion: 1,
+      pullRequest: 7,
+      tier: "high",
+      reason: `Validation log printed GH_TOKEN=${secret}`,
+      headRevision: head,
+      targetRevision: base,
+      mergeBase: base,
+      changedFileCount: 1,
+    });
+    await expect(f.step({ riskTargetRevision: base })).rejects.toThrow(
+      "Readiness comment exceeds safe publication boundaries",
+    );
+    expect(f.world.comments).toHaveLength(0);
+    expect(f.calls.filter((c) => c.method !== "GET")).toEqual([]);
+  });
+
   it("reaches ready on an authorized human approval and posts one evidence comment", async () => {
     const f = fixture();
     const result = await f.step();
