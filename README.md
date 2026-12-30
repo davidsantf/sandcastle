@@ -226,11 +226,12 @@ transport or malformed responses still keep readiness `unknown`. ADO sources wit
 Azure CLI authentication can opt into a readiness-only follow-up
 (`reviewComments: "none"`, `readiness.ado`) that validates and observes the
 exact head read-only, counting only configured approver identities, within a
-bounded deadline. The initially published head can also show the retained
-reviewer/implementer model-family relationship. If model telemetry is missing or
-ambiguous, the optional comment says `unknown` without retaining an evidence
-item. The relationship does not affect readiness or carry forward to later
-heads. Adding `failBeforeFix` declares the followed PRs as bug fixes. The host then
+bounded deadline. The initially published head, and a later head pushed after
+a typed clean post-PR follow-up review, can also show the retained
+reviewer/implementer model-family relationship for the review of that exact
+head. If model telemetry is missing or ambiguous, the optional comment says
+`unknown` without retaining an evidence item. The relationship does not affect
+readiness or carry forward to other heads. Adding `failBeforeFix` declares the followed PRs as bug fixes. The host then
 shows whether the PR's changed tests fail on the merge-base and pass on the
 head, as one display-only line. Optional `kindLabels` maps approved issue labels
 to bug-fix, feature, documentation or refactor tasks. The host verifies
@@ -258,8 +259,9 @@ request and host validation; unavailable optional metadata stays explicitly
 `null`, without inventing post-PR merge provenance. Newly dispatched initial and
 repaired reviews require the same exact-envelope typed assessment; empty legacy
 findings alone cannot become clean. Separate host telemetry records the
-model-family relationship for each exact initial-loop review and the implementation
-or repair it reviewed. It reports `unknown` when host evidence is missing or ambiguous,
+model-family relationship for each exact initial-loop or post-PR follow-up review
+and the implementation or repair it reviewed. A post-PR review is paired only with
+the same follow-up's completed fix of that revision; otherwise it is `unknown`. It reports `unknown` when host evidence is missing or ambiguous,
 including mixed-family Auto/Fusion routing. This does not change readiness or
 substitute for human approval. Marked retained reviews revalidate the raw
 receipt and typed outcome before clean reuse, automatic publication readiness or

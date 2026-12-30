@@ -15,8 +15,14 @@ import {
 import {
   prFollowupKey,
   prFollowupRecordSchema,
+  prFollowupReviewModelKey,
+  prFollowupReviewModelSchema,
   runWorkspacePrFollowup,
 } from "./OrchestrationPrFollowup.js";
+import {
+  classifyPostPrReview,
+  postPrReviewContractSchema,
+} from "./OrchestrationReviewVerdict.js";
 import {
   githubWorkflowTransport,
   type GithubWorkflowTransport,
@@ -35,6 +41,7 @@ import {
   nativeReviewKey,
   readNativeReviewModelDiversity,
   readNativeReviewRecord,
+  relateReviewModels,
 } from "./OrchestrationNativeReview.js";
 import { runNativeLocalValidation } from "./OrchestrationNativeValidation.js";
 import { reviewerModelFamilyReadinessEvidence } from "./OrchestrationPrReadiness.js";
@@ -92,6 +99,98 @@ const watchSchema = z.object({
 });
 export const prWorkerKey = (namespace: string, proposalId: string) =>
   `native-pr-worker/${digest([namespace, proposalId])}`;
+
+/**
+ * #92: the pushed post-PR head reviewed by exactly one typed clean follow-up
+ * review. Evidence only; returns undefined when no host review covers the head.
+ */
+function followupReviewerModelEvidence(
+  store: WorkspaceNativeTickContext["store"],
+  namespace: string,
+  proposalId: string,
+  head: string,
+) {
+  const index = z
+    .array(z.string())
+    .safeParse(
+      store.read(`native-pr-followup-index/${digest(namespace)}`).value ?? [],
+    );
+  if (!index.success) return;
+  const matches = index.data.flatMap((key) => {
+    const record = prFollowupRecordSchema.safeParse(store.read(key).value);
+    return record.success &&
+      key === prFollowupKey(namespace, proposalId, record.data.operationId) &&
+      record.data.proposalId === proposalId &&
+      record.data.revision === head &&
+      record.data.revision !== record.data.expectedHead &&
+      ["pushed", "acknowledged"].includes(record.data.state)
+      ? [record.data]
+      : [];
+  });
+  if (!matches.length) return;
+  if (matches.length > 1)
+    return reviewerModelFamilyReadinessEvidence({
+      revision: head,
+      relationship: "unknown",
+      evidenceDigest: digest(matches.map((record) => record.operationId)),
+    });
+  const record = matches[0]!;
+  const contract = postPrReviewContractSchema.safeParse(record.reviewContract);
+  const classified = contract.success
+    ? classifyPostPrReview(record.review, contract.data.envelopeDigest)
+    : undefined;
+  if (
+    !contract.success ||
+    !classified?.clean ||
+    digest(classified.verdict) !== digest(record.reviewVerdict ?? null)
+  )
+    return;
+  const binding = {
+    operationId: record.operationId,
+    reviewInvocation: `pr-review-${record.operationId}`,
+    envelopeDigest: contract.data.envelopeDigest,
+  };
+  const unknown = () =>
+    reviewerModelFamilyReadinessEvidence({
+      revision: head,
+      relationship: "unknown",
+      evidenceDigest: digest(binding),
+    });
+  try {
+    const models = prFollowupReviewModelSchema.safeParse(
+      store.read(
+        prFollowupReviewModelKey(
+          namespace,
+          proposalId,
+          record.operationId,
+          head,
+        ),
+      ).value,
+    );
+    if (
+      !models.success ||
+      models.data.reviewInvocation !== binding.reviewInvocation ||
+      models.data.revision !== head
+    )
+      return unknown();
+    const relationship =
+      models.data.implementerInvocation === `pr-fix-${record.operationId}`
+        ? relateReviewModels(models.data.implementer, models.data.reviewer)
+        : "unknown";
+    if (relationship === "unknown" || models.data.relationship !== relationship)
+      return unknown();
+    return reviewerModelFamilyReadinessEvidence({
+      revision: head,
+      relationship,
+      evidenceDigest: digest({ ...binding, models: models.data }),
+    });
+  } catch {
+    process.emitWarning(
+      "Optional post-PR reviewer model evidence could not be read",
+    );
+    return unknown();
+  }
+}
 
 function initialReviewerModelEvidence(
   context: WorkspaceNativeTickContext,
@@ -243,21 +342,11 @@ function initialReviewerModelEvidence(
       });
     try {
       const models = readNativeReviewModelDiversity(store, entry);
-      const { implementer, reviewer } = models;
-      if (
-        !models.implementerInvocation ||
-        !implementer ||
-        !reviewer ||
-        implementer.family === "unknown" ||
-        reviewer.family === "unknown" ||
-        implementer.sessionId === reviewer.sessionId
-      )
+      const relationship = models.implementerInvocation
+        ? relateReviewModels(models.implementer, models.reviewer)
+        : "unknown";
+      if (relationship === "unknown" || models.relationship !== relationship)
         return unknown();
-      const relationship =
-        implementer.family === reviewer.family
-          ? "same-family"
-          : "different-family";
-      if (models.relationship !== relationship) return unknown();
       return reviewerModelFamilyReadinessEvidence({
         revision: head,
         relationship,
@@ -1053,20 +1142,26 @@ export async function runWorkspacePrWorker(
           let reviewerModelBinding: Parameters<
             typeof runNativePrReadinessStep
           >[0]["reviewerModelBinding"] = false;
-          if (
-            taskState?.changeRequestEvidence &&
-            currentPrSchema.safeParse(raw).success
-          ) {
+          if (currentPrSchema.safeParse(raw).success) {
             try {
-              const evidence = initialReviewerModelEvidence(
-                context,
-                binding,
-                taskState.changeRequestEvidence,
-                source.hub.repository,
-                rule.targetBranch,
-                pullRequest,
-                head.sha,
-              );
+              const evidence =
+                (taskState?.changeRequestEvidence
+                  ? initialReviewerModelEvidence(
+                      context,
+                      binding,
+                      taskState.changeRequestEvidence,
+                      source.hub.repository,
+                      rule.targetBranch,
+                      pullRequest,
+                      head.sha,
+                    )
+                  : undefined) ??
+                followupReviewerModelEvidence(
+                  store,
+                  config.id,
+                  proposalId,
+                  head.sha,
+                );
               if (evidence) {
                 reviewerModelBinding = {
                   headRef: task.branch,
