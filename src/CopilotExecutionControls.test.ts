@@ -350,6 +350,7 @@ describe("host-owned native execution controls", () => {
     // folder, which afterEach removes.
     const owned: number[] = [];
     let aliveAtReady: boolean[] = [];
+    let confirmed = false;
     const handle = await noSandbox().create({ worktreePath: cwd, env: {} });
     // On Windows a non-detached Node grandchild dies with its parent's job, so
     // only a detached one survives a parent-only kill and needs the tree kill.
@@ -406,11 +407,13 @@ describe("host-owned native execution controls", () => {
           .poll(() => alive(owned[1]!), { timeout: 2000 })
           .toBe(false);
       }
+      // Both owned PIDs are confirmed dead; a reused PID must not be killed.
+      confirmed = true;
     } finally {
       try {
-        let fallback: number[] = owned;
+        let fallback: number[] = confirmed ? [] : owned;
         try {
-          fallback = [...new Set([...owned, ...recorded()])];
+          if (!confirmed) fallback = [...new Set([...owned, ...recorded()])];
         } catch {
           // Cleanup still uses the PIDs captured before abort.
         }
