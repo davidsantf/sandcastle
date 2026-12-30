@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OrchestrationProject } from "./MultiProjectProtocol.js";
 import {
   adoReadinessDeadlineReason,
@@ -18,6 +18,39 @@ import {
   reviewerModelFamilyReadinessEvidence,
 } from "./OrchestrationPrReadiness.js";
 import { notAssessedFailBeforeFixProof } from "./OrchestrationFailBeforeFix.js";
+import { githubCliTransport } from "./MultiProjectHubs.js";
+
+/** Routes `gh api` through a fake when set; everything else runs for real. */
+const cli = vi.hoisted(() => ({
+  route: undefined as
+    | undefined
+    | ((endpoint: string) => Promise<{ stdout: string } | { stderr: string }>),
+}));
+vi.mock("node:child_process", async (original) => {
+  const actual = await original<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    execFile: vi.fn((command, args, options, callback) => {
+      if (command !== "gh" || !cli.route)
+        return actual.execFile(command, args, options, callback);
+      void cli
+        .route(args[1])
+        .then((result) =>
+          "stdout" in result
+            ? callback(null, result.stdout, "")
+            : callback(
+                Object.assign(new Error("Command failed: gh api"), { code: 1 }),
+                "",
+                result.stderr,
+              ),
+        );
+      return {};
+    }),
+  };
+});
+afterEach(() => {
+  cli.route = undefined;
+});
 
 const head = "a".repeat(40);
 const pushed = "c".repeat(40);
@@ -156,7 +189,7 @@ const github = (initial: World, between?: (world: World) => void) => {
   });
 };
 const observe = (
-  transport: ReturnType<typeof github>,
+  transport: Parameters<typeof observeGitHubPrReadiness>[0]["transport"],
   extra: Partial<Parameters<typeof observeGitHubPrReadiness>[0]> = {},
 ) =>
   observeGitHubPrReadiness({
@@ -776,6 +809,121 @@ describe("opt-in unprotected GitHub target (#151)", () => {
       { unprotectedTarget },
     );
     expect(record.state).toBe("stale");
+  });
+});
+
+describe("unprotected-target opt-in through githubCliTransport (#151)", () => {
+  const branch = {
+    name: "main",
+    commit: { sha: baseSha },
+    protected: false,
+    protection: { enabled: false },
+  };
+  const unprotectedTarget = { repository: "org/repo", baseRef: "main" };
+  /** Serves the fake world as real `gh api` stdout/stderr. */
+  const viaCli = (
+    overrides: Partial<World> = {},
+    rawProtection?: string,
+  ): typeof githubCliTransport => {
+    const fake = github(
+      world({
+        protectionError: "gh: Branch not protected (HTTP 404)",
+        branch,
+        ...overrides,
+      }),
+    );
+    cli.route = async (endpoint) => {
+      if (rawProtection !== undefined && endpoint.endsWith("/protection"))
+        return { stdout: rawProtection };
+      try {
+        return { stdout: JSON.stringify(await fake(endpoint)) };
+      } catch (error) {
+        return { stderr: (error as Error).message };
+      }
+    };
+    return githubCliTransport;
+  };
+
+  it("keeps only a recognized HTTP status from gh stderr", async () => {
+    viaCli({
+      protectionError: "gh: Not Found secret-fixture-value (HTTP 404)",
+    });
+    const failure = githubCliTransport(
+      "/repos/org/repo/branches/main/protection",
+      signal(),
+    );
+    await expect(failure).rejects.toThrow(/^GitHub read failed \(404\);/);
+    await expect(failure).rejects.not.toThrow(/secret-fixture-value/);
+  });
+
+  it("stays unknown on a 404 when the opt-in is off", async () => {
+    const record = await observe(viaCli());
+    expect(record.state).toBe("unknown");
+    expect(record.reasons).toContain("review policy unknown");
+  });
+
+  it("engages the opt-in on a verified 404, still requiring a human approval", async () => {
+    expect(await observe(viaCli(), { unprotectedTarget })).toMatchObject({
+      state: "ready",
+      humanApproval: { state: "approved", requiredCount: 1 },
+      requiredChecks: { state: "none" },
+      approvalSubstitute: false,
+      mergeAuthorized: false,
+    });
+    const pending = await observe(viaCli({ reviews: [approve(bot)] }), {
+      unprotectedTarget,
+      agentEvidence: [
+        reviewerModelFamilyReadinessEvidence({
+          revision: head,
+          relationship: "different-family",
+          evidenceDigest: "e".repeat(64),
+        }),
+      ],
+    });
+    expect(pending.state).toBe("pending");
+    expect(pending.humanApproval.state).toBe("pending");
+  });
+
+  it.each([
+    ["a 403", { protectionError: "gh: Forbidden (HTTP 403)" }, undefined],
+    [
+      "a network failure",
+      {
+        protectionError:
+          "error connecting to api.github.com\ncheck your internet connection",
+      },
+      undefined,
+    ],
+    ["malformed output", {}, "<html>not json</html>"],
+    [
+      "a 404 without branch evidence",
+      { branch: { commit: { sha: baseSha } } },
+      undefined,
+    ],
+  ] as const)(
+    "stays unknown with the opt-in on %s, never ready",
+    async (_, overrides, raw) => {
+      const record = await observe(viaCli(overrides as Partial<World>, raw), {
+        unprotectedTarget,
+      });
+      expect(record.state).toBe("unknown");
+      expect(record.humanApproval.state).toBe("unknown");
+    },
+  );
+
+  it("lets the default-transport hub report known empty policy only when opted in", async () => {
+    const { createGitHubOrchestrationHub } =
+      await import("./MultiProjectHubs.js");
+    viaCli();
+    expect(
+      await createGitHubOrchestrationHub()(project, signal()),
+    ).toMatchObject({ policiesKnown: false, revision: "" });
+    expect(
+      await createGitHubOrchestrationHub(undefined, { unprotectedTarget })(
+        project,
+        signal(),
+      ),
+    ).toMatchObject({ revision: head, policiesKnown: true, required: [] });
   });
 });
 
