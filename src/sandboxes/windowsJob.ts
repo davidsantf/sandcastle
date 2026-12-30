@@ -22,6 +22,19 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import type { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import type { Writable } from "node:stream";
+
+/**
+ * How the host asks a contained launcher to terminate, and how long it waits
+ * before killing an unresponsive launcher's tree. Tests may swap these to
+ * exercise that fallback; production uses these defaults.
+ */
+export const windowsJobTermination = {
+  fallbackMs: 20000,
+  endControl: (stdin: Writable) => {
+    stdin.end();
+  },
+};
 
 const source = String.raw`
 using System;using System.Collections.Generic;using System.ComponentModel;using System.IO;using System.Runtime.InteropServices;using System.Text;using System.Threading;
