@@ -7,9 +7,11 @@ import { assertDirectProcessSupport } from "./sandboxes/no-sandbox.js";
 import {
   copilotControlledFlags,
   copilotCliVersionSchema,
+  copilotNativeAdmissionPolicySchema,
   copilotExecutionControlsSchema,
   type CopilotExecutionControls,
 } from "./CopilotExecutionControls.js";
+import { probeCopilotModelAvailability } from "./CopilotModelAvailability.js";
 import {
   digest,
   humanStop,
@@ -751,15 +753,24 @@ const parseInstalledCopilotVersion = (output: string): string | null => {
  * Host-installed definitions only. This probe cannot establish backend execution
  * identity. Trusted-local mode explicitly trusts the installed CLI instead.
  */
-export function createOrchestrationNativeSetup(options: {
-  command: string;
-  expectedVersion?: string;
-  phaseDefinitions: OrchestrationNativePhaseDefinition[];
-  executionTrust?: "independent-backend" | "trusted-local";
-  executionControls?: CopilotExecutionControls;
-}) {
+export function createOrchestrationNativeSetup(
+  options: {
+    command: string;
+    expectedVersion?: string;
+    admissionPolicy?: WorkspaceConfiguration["runtime"]["admissionPolicy"];
+    phaseDefinitions: OrchestrationNativePhaseDefinition[];
+    executionTrust?: "independent-backend" | "trusted-local";
+    executionControls?: CopilotExecutionControls;
+  },
+  dependencies: {
+    probeModels?: typeof probeCopilotModelAvailability;
+  } = {},
+) {
   const definitions = structuredClone(options.phaseDefinitions);
   const command = options.command;
+  const admissionPolicy = copilotNativeAdmissionPolicySchema
+    .optional()
+    .parse(options.admissionPolicy);
   const expectedVersion =
     options.expectedVersion === undefined
       ? undefined
@@ -768,6 +779,62 @@ export function createOrchestrationNativeSetup(options: {
   const executionControls = options.executionControls
     ? copilotExecutionControlsSchema.parse(options.executionControls)
     : undefined;
+  const admissionRequirements = () =>
+    admissionPolicy === undefined
+      ? []
+      : [
+          ...(expectedVersion === undefined
+            ? ["pinned-local-files admission requires runtime.expectedVersion"]
+            : []),
+          ...(executionControls === undefined
+            ? [
+                "pinned-local-files admission requires runtime.executionControls",
+              ]
+            : []),
+        ];
+  const modelAdmission = async (
+    modelIds: string[],
+    signal: AbortSignal,
+  ): Promise<{ diagnostics: string[]; warnings: string[] }> => {
+    signal.throwIfAborted();
+    if (admissionPolicy === undefined) return { diagnostics: [], warnings: [] };
+    const unknown =
+      "Native admission model listing is unknown; effective worker authentication and model execution remain unverified";
+    try {
+      const report = await (
+        dependencies.probeModels ?? probeCopilotModelAvailability
+      )({ modelIds, command, signal, timeoutMs: 30_000 });
+      signal.throwIfAborted();
+      if (report.cause !== "listed")
+        return { diagnostics: [], warnings: [unknown] };
+      return {
+        diagnostics: [...new Set(modelIds)]
+          .filter((id) =>
+            report.models.some(
+              (model) => model.modelId === id && model.status === "unavailable",
+            ),
+          )
+          .map(
+            (id) =>
+              `Configured Copilot model ${id} is unavailable in the current host listing; select an available phase model before native admission`,
+          ),
+        warnings: modelIds.some(
+          (id) =>
+            !report.models.some(
+              (model) =>
+                model.modelId === id &&
+                (model.status === "available" ||
+                  model.status === "unavailable"),
+            ),
+        )
+          ? [unknown]
+          : [],
+      };
+    } catch {
+      signal.throwIfAborted();
+      return { diagnostics: [], warnings: [unknown] };
+    }
+  };
   const runtimeVersionMatches = async (signal: AbortSignal) => {
     signal.throwIfAborted();
     if (expectedVersion === undefined) return true;
@@ -880,6 +947,9 @@ export function createOrchestrationNativeSetup(options: {
       signal.throwIfAborted();
       const missingConfiguration: string[] = [],
         missingCapabilities: string[] = [];
+      const requirements = admissionRequirements();
+      missingConfiguration.push(...requirements);
+      const modelWarnings: string[] = [];
       if (executionControls) {
         try {
           await assertDirectProcessSupport();
@@ -956,6 +1026,21 @@ export function createOrchestrationNativeSetup(options: {
           );
         }
       }
+      if (
+        admissionPolicy !== undefined &&
+        requirements.length === 0 &&
+        command === "copilot" &&
+        runtime.version === expectedVersion &&
+        missingConfiguration.length === 0 &&
+        missingCapabilities.length === 0
+      ) {
+        const models = await modelAdmission(
+          definitions.map((definition) => definition.model.id),
+          signal,
+        );
+        missingCapabilities.push(...models.diagnostics);
+        modelWarnings.push(...models.warnings);
+      }
       if (executionTrust === "independent-backend")
         missingCapabilities.push(
           "Backend lacks independent executed agent/model/definition evidence; live execution is blocked",
@@ -967,12 +1052,14 @@ export function createOrchestrationNativeSetup(options: {
           !missingCapabilities.length,
         executionTrust,
         independentBackendVerified: false,
-        warnings:
-          executionTrust === "trusted-local"
+        warnings: [
+          ...(executionTrust === "trusted-local"
             ? [
                 "Trusted-local trusts CLI agent/model selection; no independent backend attestation or credential/network isolation is established.",
               ]
-            : [],
+            : []),
+          ...modelWarnings,
+        ],
         runtime,
         missingConfiguration,
         missingCapabilities,
@@ -985,10 +1072,17 @@ export function createOrchestrationNativeSetup(options: {
     ) {
       signal.throwIfAborted();
       if (request.stage === "verify" || command !== "copilot") return null;
+      if (admissionRequirements().length) return null;
       if (!(await runtimeVersionMatches(signal))) return null;
       if (executionControls) await assertDirectProcessSupport();
       if (executionControls && !(await controlsSupported(signal))) return null;
-      return resolveDefinition(request.stage);
+      const capability = await resolveDefinition(request.stage);
+      if (
+        capability &&
+        (await modelAdmission([capability.model.id], signal)).diagnostics.length
+      )
+        return null;
+      return capability;
     },
     async authorizeCapability(
       request?: OrchestrationWorkerRequest,
@@ -1003,6 +1097,7 @@ export function createOrchestrationNativeSetup(options: {
         request.stage === "verify"
       )
         return false;
+      if (admissionRequirements().length) return false;
       if (
         !(await runtimeVersionMatches(signal ?? new AbortController().signal))
       )
@@ -1013,7 +1108,16 @@ export function createOrchestrationNativeSetup(options: {
         !(await controlsSupported(signal ?? new AbortController().signal))
       )
         return false;
-      return current !== null && digest(current) === digest(capability);
+      if (current === null || digest(current) !== digest(capability))
+        return false;
+      return (
+        (
+          await modelAdmission(
+            [current.model.id],
+            signal ?? new AbortController().signal,
+          )
+        ).diagnostics.length === 0
+      );
     },
     async attestExecution() {
       return false;

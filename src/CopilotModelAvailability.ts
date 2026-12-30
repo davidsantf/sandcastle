@@ -134,6 +134,12 @@ export async function probeCopilotModelAvailability(
           } catch {
             continue;
           }
+          if (
+            message === null ||
+            typeof message !== "object" ||
+            Array.isArray(message)
+          )
+            return finish("malformed-response");
           if (message.id === 1) {
             if (message.error !== undefined) return finish("rpc-error");
             send(2, "session/new", { cwd, mcpServers: [] });
