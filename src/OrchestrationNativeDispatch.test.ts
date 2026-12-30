@@ -32,7 +32,11 @@ import {
   prFollowupRecordSchema,
   prFollowupReviewModelKey,
 } from "./OrchestrationPrFollowup.js";
-import { prWorkerKey, runWorkspacePrWorker } from "./OrchestrationPrWorker.js";
+import {
+  followupReviewerModelEvidence,
+  prWorkerKey,
+  runWorkspacePrWorker,
+} from "./OrchestrationPrWorker.js";
 import { releaseWorkspaceDelivery } from "./OrchestrationDeliveryRelease.js";
 import type { GithubWorkflowTransport } from "./OrchestrationGithubWorkflow.js";
 import {
@@ -3077,6 +3081,57 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
               implementer: { family: "gpt", models: ["gpt-6-luna"] },
               relationship: "different-family",
             });
+          // Readiness renders the recorded pairing for a pushed reused head,
+          // simulated by a distinct expected head; the source binds the fix.
+          const nextKey = prFollowupKey(
+            config.id,
+            command.proposalId,
+            next.operationId,
+          );
+          const pushedView = (override?: (key: string) => unknown) =>
+            ({
+              read: (key: string) => {
+                const entry = f.store.read(key);
+                const changed = override?.(key);
+                if (changed !== undefined) return { ...entry, value: changed };
+                return key === nextKey
+                  ? {
+                      ...entry,
+                      value: { ...entry.value!, expectedHead: "a".repeat(40) },
+                    }
+                  : entry;
+              },
+            }) as unknown as typeof f.store;
+          expect(
+            followupReviewerModelEvidence(
+              pushedView(),
+              config.id,
+              command.proposalId,
+              head,
+            ),
+          ).toMatchObject({
+            kind: "reviewer-model-family",
+            revision: head,
+            outcome:
+              mode === "quarantine-reuse-drift"
+                ? "unknown"
+                : "different-family",
+          });
+          expect(
+            followupReviewerModelEvidence(
+              pushedView((key) =>
+                key === sourceKey
+                  ? {
+                      ...f.store.read(sourceKey).value!,
+                      fix: { kind: "completed", artifact: "Other fix" },
+                    }
+                  : undefined,
+              ),
+              config.id,
+              command.proposalId,
+              head,
+            ),
+          ).toMatchObject({ outcome: "unknown" });
           expect(
             vi
               .mocked(run)
