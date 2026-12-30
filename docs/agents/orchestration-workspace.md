@@ -1685,7 +1685,11 @@ worker still has host access: prompt restrictions are not network or credential
 enforcement.
 
 Restart resumes known pre-invocation checkpoints, but a reserved/running
-invocation becomes unknown and is never automatically repeated. Stale retained
+invocation becomes unknown and is never automatically repeated. Native GitHub
+change-request registration interrupted after its `branch-push` or `pr-create`
+fence never re-runs a worker either; it can only finish to exactly one PR while a
+read-only probe proves no overwrite, and a cancelled one stays unknown (see
+[interrupted GitHub publication](local-copilot-operations.md#workflow-recovery-vs-conversation-resume)). Stale retained
 lanes report reconciliation diagnostics without preventing other ready lanes
 from recovery. Queue status, workspace operation reservations and core lifecycle
 state are separate evidence: recovering the core does not rewrite an old
