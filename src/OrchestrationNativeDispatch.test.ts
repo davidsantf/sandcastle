@@ -3602,13 +3602,6 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
           );
           const beforePush = f.store.read(begun.key);
           expect(beforePush.value).toMatchObject({ state: "reviewed" });
-          // Simulate an already-read-back push; no remote transport is used by this fixture.
-          f.store.compareAndSwap(
-            begun.key,
-            beforePush.version,
-            { ...beforePush.value!, state: "pushed" },
-            { kind: "fixture-push-readback", at: new Date().toISOString() },
-          );
           const acknowledgment = {
             snapshotToken: "fixture-snapshot",
             completedThreadIds: ["PRRT_original"],
@@ -3618,33 +3611,119 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
             ],
             policyKeys: ["policy:episode:"],
           };
+          const receipt = {
+            feedback: { acknowledgedSnapshotToken: "fixture-snapshot" },
+          };
           const finish = {
             action: "acknowledge",
             proposalId: command.proposalId,
             operationId: command.operationId,
             acknowledgment,
-            receipt: {
-              feedback: { acknowledgedSnapshotToken: "fixture-snapshot" },
-            },
+            receipt,
           };
+          // R-02 lost/forged acknowledgment receipts: each refusal reopens the
+          // store from disk and must leave the follow-up record untouched.
+          const refuses = async (
+            patch: Record<string, unknown>,
+            message: string,
+          ) => {
+            const before = f.store.read(begun.key);
+            await expect(
+              runWorkspacePrFollowup(
+                f.filename,
+                { ...finish, ...patch },
+                { github },
+              ),
+            ).rejects.toThrow(message);
+            expect(f.store.read(begun.key)).toEqual(before);
+          };
+          await refuses({}, "Only published work can acknowledge feedback");
+          // Simulate an already-read-back push; no remote transport is used by this fixture.
+          f.store.compareAndSwap(
+            begun.key,
+            beforePush.version,
+            { ...beforePush.value!, state: "pushed" },
+            { kind: "fixture-push-readback", at: new Date().toISOString() },
+          );
+          currentHead = "e".repeat(40);
+          await refuses(
+            {},
+            "Published candidate changed before native resume receipt",
+          );
+          currentHead = head;
+          await refuses(
+            { receipt: { feedback: {} } },
+            "never synthesize handled feedback",
+          );
+          await refuses(
+            {
+              receipt: {
+                feedback: { acknowledgedSnapshotToken: "other-snapshot" },
+              },
+            },
+            "never synthesize handled feedback",
+          );
+          const pushed = f.store.read(begun.key);
+          f.store.compareAndSwap(
+            begun.key,
+            pushed.version,
+            {
+              ...pushed.value!,
+              handoff: {
+                ...command.handoff,
+                feedback: { snapshotToken: null },
+              },
+            },
+            {
+              kind: "fixture-conflict-only-handoff",
+              at: new Date().toISOString(),
+            },
+          );
+          // A well-formed conflict-only receipt, so only the supplied
+          // acknowledgment can cause the refusal.
+          await refuses(
+            {
+              receipt: {
+                schemaVersion: 1,
+                outcome: "handed_off",
+                feedback: {},
+              },
+            },
+            "Conflict-only handoff has no feedback token to acknowledge",
+          );
+          f.store.compareAndSwap(
+            begun.key,
+            f.store.read(begun.key).version,
+            pushed.value!,
+            {
+              kind: "fixture-restore-feedback-handoff",
+              at: new Date().toISOString(),
+            },
+          );
+          expect(f.store.read(begun.key).value).toEqual(pushed.value);
+          const unacknowledged = f.store.read(begun.key).version;
           expect(
             await runWorkspacePrFollowup(f.filename, finish, { github }),
           ).toMatchObject({ state: "acknowledged", finished: false });
           expect(
             await runWorkspacePrFollowup(f.filename, finish, { github }),
           ).toMatchObject({ state: "acknowledged" });
-          await expect(
-            runWorkspacePrFollowup(
-              f.filename,
-              {
-                ...finish,
-                acknowledgment: { ...acknowledgment, ownReplies: [] },
-              },
-              { github },
-            ),
-          ).rejects.toThrow("payload changed");
-          expect(f.store.read(begun.key).value).toMatchObject({
+          const acknowledged = f.store.read(begun.key);
+          expect(acknowledged.version).toBe(unacknowledged + 1);
+          await refuses(
+            { acknowledgment: { ...acknowledgment, ownReplies: [] } },
+            "payload changed",
+          );
+          // Identical acknowledgment, different receipt: a lost reply must not
+          // let a later receipt silently replace the recorded one.
+          await refuses(
+            { receipt: { ...receipt, replayedAt: "later-receipt" } },
+            "Acknowledgment replay payload changed",
+          );
+          expect(acknowledged.value).toMatchObject({
+            state: "acknowledged",
             acknowledgment,
+            acknowledgmentReceipt: receipt,
           });
         }
         expect(vi.mocked(run).mock.calls).toHaveLength(
