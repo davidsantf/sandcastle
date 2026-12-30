@@ -51,6 +51,7 @@ import {
   reconcileIssueAccounting,
   resetHistoricalIssueCycles,
 } from "./OrchestrationIssueHistory.js";
+import { releaseWorkspaceDelivery } from "./OrchestrationDeliveryRelease.js";
 import { retainInterruptedWorkspaceImplementation } from "./OrchestrationImplementationRetention.js";
 import { publishReviewedWorkspaceImplementation } from "./OrchestrationReviewedPublication.js";
 import { runWorkspacePrFollowup } from "./OrchestrationPrFollowup.js";
@@ -153,6 +154,21 @@ const resetHistoricalCycles = Command.make(
   (args) =>
     withWorkspace(args.database, (store) =>
       resetHistoricalIssueCycles(store, readJson(args.file)),
+    ),
+);
+const releaseDelivery = Command.make(
+  "release-delivery",
+  {
+    database,
+    proposal: Options.text("proposal"),
+    reason: Options.text("reason"),
+  },
+  (args) =>
+    withWorkspace(args.database, (store) =>
+      releaseWorkspaceDelivery(store, {
+        proposalId: args.proposal,
+        reason: args.reason,
+      }),
     ),
 );
 const retainImplementation = Command.make(
@@ -562,6 +578,7 @@ export const orchestrationWorkspaceCommand = Command.make("workspace").pipe(
     reconcileUsage,
     resetHistoricalCycles,
     retainImplementation,
+    releaseDelivery,
     Command.make("pr-followup", { database, file }, (args) =>
       Effect.tryPromise(async () => {
         console.log(

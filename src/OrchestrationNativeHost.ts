@@ -53,6 +53,10 @@ import {
   createIssueLimits,
   nativeIssueIdentity,
 } from "./OrchestrationIssueLimits.js";
+import {
+  decisionTime,
+  deliveryCapacity,
+} from "./OrchestrationActiveDeliveries.js";
 
 export type OrchestrationIntakeAction = WorkspaceAction;
 export type OrchestrationNativeConfiguration = Pick<
@@ -389,8 +393,33 @@ export function createOrchestrationNativeTick(options: {
       .sort(
         (a, b) => projectRank(a.item.projectId) - projectRank(b.item.projectId),
       );
+    // Waiting approvals take freed delivery slots oldest decision first,
+    // within the existing project priority; other entries keep their order.
+    const waiting = proposals.flatMap((entry, index) =>
+      entry.proposal.status === "approved" ? [index] : [],
+    );
+    const fifo = waiting
+      .map((index) => proposals[index]!)
+      .sort(
+        (a, b) =>
+          projectRank(a.item.projectId) - projectRank(b.item.projectId) ||
+          decisionTime(a.proposal) - decisionTime(b.proposal) ||
+          a.proposal.id.localeCompare(b.proposal.id),
+      );
+    waiting.forEach((index, order) => (proposals[index] = fifo[order]!));
+    const earlierApprovals = new Set(fifo.map(({ proposal }) => proposal.id));
+    const approvedAtStart = new Set(earlierApprovals);
+    const capacity = (candidate: OrchestrationProposal) =>
+      deliveryCapacity(
+        store,
+        configuration.id,
+        configuration.focus,
+        queue.list().map((entry) => entry.proposal),
+        candidate,
+      );
     for (const { item, proposal: retainedProposal } of proposals) {
       let proposal = retainedProposal;
+      earlierApprovals.delete(proposal.id);
       signal.throwIfAborted();
       if (!adapters.has(item.sourceId)) continue;
       if (
@@ -528,6 +557,19 @@ export function createOrchestrationNativeTick(options: {
           diagnostics.push(`Proposal ${proposal.id}: ${policy.reason}`);
           continue;
         }
+        const slots = capacity(proposal);
+        if (!slots.available) {
+          diagnostics.push(
+            `Proposal ${proposal.id}: queued: active delivery limit ${slots.max} reached (active: ${slots.active.join(", ")}); approval retained, no implementation started`,
+          );
+          continue;
+        }
+        if (!approvedAtStart.has(proposal.id) && earlierApprovals.size) {
+          diagnostics.push(
+            `Proposal ${proposal.id}: queued behind an earlier approval for the next delivery slot`,
+          );
+          continue;
+        }
         const result = await context.operations.perform(
           {
             id: `proposal:${proposal.id}:dispatch`,
@@ -547,7 +589,9 @@ export function createOrchestrationNativeTick(options: {
                 configurationRevision: configuration.revision,
               },
               {
-                authorize: () => allowed(verified, "implement").allowed,
+                authorize: () =>
+                  allowed(verified, "implement").allowed &&
+                  capacity(proposal).available,
                 refresh: (work, abort) =>
                   adapters.get(work.sourceId)!.refresh(work, abort),
                 dispatch: (work, approved, abort) =>

@@ -290,6 +290,12 @@ unknown-billing holds and the ten total cycles (including audited history) remai
 Other configured financial limits are unchanged. This is uncapped spending,
 not hard-cap enforcement or implicit acceptance of overshoot.
 
+Native execution admits one active delivery across all issues by default. A
+delivery stays active from admission until its PR is merged or closed, or the
+operator records `workspace release-delivery`; further approvals stay durably
+queued. Set `focus.maxActiveDeliveries` (up to 16) to opt into more.
+See [active delivery limit](docs/agents/orchestration-workspace.md#active-delivery-limit).
+
 For an interrupted local-files implementation with proven closed credit-stop
 evidence, `workspace retain-interrupted-implementation` can preserve its exact
 scoped edits in an evidence-bound local commit without changing the unknown

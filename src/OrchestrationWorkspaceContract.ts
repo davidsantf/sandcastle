@@ -50,6 +50,8 @@ export const workspaceFocusSchema = z.strictObject({
   query: z.string().trim().min(1).max(4000).optional(),
   priorities: z.record(identifier, z.number().int().min(-1000).max(1000)),
   maxConcurrency: z.number().int().min(1).max(16),
+  /** Workspace-wide active native deliveries; absent means 1. */
+  maxActiveDeliveries: z.number().int().min(1).max(16).optional(),
   budgets: z.strictObject({
     maxItems: z.number().int().min(1).max(1000),
     maxAttempts: z.number().int().min(1).max(3),

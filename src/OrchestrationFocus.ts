@@ -82,6 +82,9 @@ export function snapshotOrchestrationFocus(
     ) ||
     !Number.isSafeInteger(copy.maxConcurrency) ||
     copy.maxConcurrency < 1 ||
+    (copy.maxActiveDeliveries !== undefined &&
+      (!Number.isSafeInteger(copy.maxActiveDeliveries) ||
+        copy.maxActiveDeliveries < 1)) ||
     Object.values(copy.budgets).length !== 3 ||
     [
       copy.budgets.maxItems,

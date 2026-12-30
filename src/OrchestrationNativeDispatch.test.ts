@@ -12,6 +12,7 @@ import { run } from "./run.js";
 import {
   OrchestrationWorkspaceStore,
   initializeWorkspace,
+  readWorkspaceConfiguration,
   updateWorkspaceConfiguration,
 } from "./OrchestrationWorkspace.js";
 import { createWorkspaceNativeTick } from "./OrchestrationWorkspaceHost.js";
@@ -30,6 +31,13 @@ import {
   prFollowupRecordSchema,
 } from "./OrchestrationPrFollowup.js";
 import { prWorkerKey, runWorkspacePrWorker } from "./OrchestrationPrWorker.js";
+import { releaseWorkspaceDelivery } from "./OrchestrationDeliveryRelease.js";
+import type { GithubWorkflowTransport } from "./OrchestrationGithubWorkflow.js";
+import {
+  deliveryCapacity,
+  readDeliveryRelease,
+  recordDeliveryRelease,
+} from "./OrchestrationActiveDeliveries.js";
 import { capturedNativeThreadIds } from "./OrchestrationPrFeedbackEffects.js";
 import {
   prReadinessEvidenceKey,
@@ -540,14 +548,17 @@ async function fixture(
   const pass = async (
     activeConfiguration = configuration,
     lifecycleHost?: WorkspaceNativeLifecycleHost,
+    githubWorkflowTransport?: GithubWorkflowTransport,
   ) => {
-    const activeTick = lifecycleHost
-      ? createWorkspaceNativeTick({
-          transport: () => transport,
-          invoke: run,
-          lifecycleHost,
-        })
-      : tick;
+    const activeTick =
+      lifecycleHost || githubWorkflowTransport
+        ? createWorkspaceNativeTick({
+            transport: () => transport,
+            invoke: run,
+            lifecycleHost,
+            githubWorkflowTransport,
+          })
+        : tick;
     let result: Awaited<ReturnType<typeof tick>> | undefined;
     const status = await runLocalOrchestrationPass({
       configuration: activeConfiguration,
@@ -3676,6 +3687,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
     "recovery-lease-lost",
     "no-opt-in",
     "head",
+    "released",
   ] as const)(
     "hands off retained clean review to explicit revisioned publication authority: %s",
     async (mode) => {
@@ -3753,6 +3765,15 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
           "Fixture explicit publication-only authority, not backend attestation.",
       };
       if (mode === "source") f.raw.body += " source drift";
+      if (mode === "released")
+        recordDeliveryRelease(f.store, config.id, {
+          schemaVersion: 1,
+          proposalId: lifecycle.proposalId,
+          reason: "abandoned",
+          actor: "operator",
+          evidence: "Operator abandoned the delivery",
+          at: new Date(0).toISOString(),
+        });
       if (mode === "head") {
         fs.writeFileSync(
           path.join(f.repositoryRoot, "src", "value.txt"),
@@ -3866,7 +3887,11 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
           discoveryTransport: async () => ({ status: 200, body: f.raw }),
         });
       const callsBefore = vi.mocked(run).mock.calls.length;
-      if (["drift", "review", "source", "no-opt-in", "head"].includes(mode)) {
+      if (
+        ["drift", "review", "source", "no-opt-in", "head", "released"].includes(
+          mode,
+        )
+      ) {
         await expect(invoke()).rejects.toThrow();
         expect(f.publisher.create).not.toHaveBeenCalled();
       } else if (mode === "publish-readiness") {
@@ -4252,6 +4277,37 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
       expect(vi.mocked(run)).toHaveBeenCalledTimes(2);
     },
   );
+  /** A second issue's human-approved proposal, waiting for a delivery slot. */
+  async function approveSecondIssue(f: Awaited<ReturnType<typeof fixture>>) {
+    const secondRaw = {
+      ...f.raw,
+      number: 2,
+      html_url: "https://github.com/fixture/api/issues/2",
+    };
+    const original = f.transport.getMockImplementation()!;
+    f.transport.mockImplementation(async (request) =>
+      request.url.includes("/issues/2")
+        ? { status: 200, body: secondRaw }
+        : original(request),
+    );
+    const second = await createOrchestrationDiscoveryAdapter(
+      f.source,
+      f.transport,
+    ).refresh({ ...f.item, id: "2", url: secondRaw.html_url }, signal());
+    const revision = readWorkspaceConfiguration(f.store).revision;
+    const planned = await f.queue.plan(
+      f.queue.ingest(second, revision).id,
+      async () => artifacts,
+      signal(),
+    );
+    return f.queue.review({
+      proposalId: planned.id,
+      proposalDigest: planned.digest!,
+      sourceRevision: planned.sourceRevision,
+      configurationRevision: planned.configurationRevision,
+      decision: "approve",
+    });
+  }
   // Issue 157: the tick path resumes interrupted publication through the same
   // named fences and GitHub reconcile as reviewed publication (#141).
   function fakeGithubRemote(repositoryRoot: string) {
@@ -4363,7 +4419,7 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
       },
     };
   }
-  async function githubPublicationScenario() {
+  async function githubPublicationScenario(github?: GithubWorkflowTransport) {
     const f = await publicationFixture("github");
     const { remote, publisher } = fakeGithubRemote(f.repositoryRoot);
     const lifecycleHost = {
@@ -4374,15 +4430,15 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
     };
     // Each pass builds a fresh tick that reopens the run journal from disk.
     const pass = async () =>
-      (await f.pass(f.configuration, lifecycleHost)).result!.lifecycles[0]!
-        .tasks[0]!;
+      (await f.pass(f.configuration, lifecycleHost, github)).result!
+        .lifecycles[0]!.tasks[0]!;
     await pass();
     const invoked = vi.mocked(run).mock.calls.length;
     const head = git(f.repositoryRoot, "rev-parse", f.requests[0]!.task.branch);
     const created = () =>
       remote.prs.filter((pr) => pr.number !== 7 && pr.number !== undefined)
         .length;
-    return { f, remote, pass, invoked, head, created };
+    return { f, remote, pass, invoked, head, created, lifecycleHost };
   }
   it.each(["after-push", "after-pr"] as const)(
     "recovers a GitHub publication interrupted %s to exactly one PR without a worker or second push",
@@ -4423,6 +4479,78 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
     expect(created()).toBe(1);
     expect(vi.mocked(run).mock.calls.length).toBe(invoked);
   }, 120_000);
+  it("keeps the existing slot while a resumable publication re-arms, and frees it only on the merged PR", async () => {
+    const reads: string[] = [];
+    let prs: Record<string, unknown>[] = [];
+    // GET-only PR state reads; any other GitHub request fails the test.
+    const github: GithubWorkflowTransport = async (endpoint, method) => {
+      reads.push(`${method} ${endpoint}`);
+      const pr = prs.find(
+        (value) => endpoint === `repos/fixture/api/pulls/${value.number}`,
+      );
+      if (method !== "GET" || !pr) throw new Error("Unexpected GitHub request");
+      return { state: pr.state, merged: pr.merged };
+    };
+    const { f, remote, lifecycleHost } =
+      await githubPublicationScenario(github);
+    prs = remote.prs;
+    const admittedId = f.queue
+      .list()
+      .find(({ proposal }) => proposal.status === "dispatched")!.proposal.id;
+    const second = await approveSecondIssue(f);
+    const full = async () => {
+      const { result } = await f.pass(f.configuration, lifecycleHost, github);
+      return {
+        result: result!,
+        task: result!.lifecycles.find(
+          (lifecycle) => lifecycle.proposalId === admittedId,
+        )!.tasks[0]!,
+      };
+    };
+    const queuedBehind = (
+      result: Awaited<ReturnType<typeof full>>["result"],
+    ) => {
+      expect(f.queue.get(second.id).proposal.status).toBe("approved");
+      expect(result.diagnostics.join()).toContain(
+        "queued: active delivery limit 1 reached",
+      );
+      expect(result).toMatchObject({
+        deliveryCapacity: {
+          max: 1,
+          active: [admittedId],
+          queued: [second.id],
+        },
+      });
+    };
+    remote.fault = "after-push";
+    remote.onFault = () => {
+      remote.outage = true;
+    };
+    for (let i = 0; i < 2; i++) {
+      const held = await full();
+      expect(held.task).toMatchObject({ status: "pending", stage: "verify" });
+      expect(held.task.reason).toContain("resumable");
+      queuedBehind(held.result);
+    }
+    expect(reads).toEqual([]);
+    remote.outage = false;
+    const recovered = await full();
+    expect(recovered.task).toMatchObject({ pullRequest: 100 });
+    queuedBehind(recovered.result);
+    queuedBehind((await full()).result);
+    expect(reads).toEqual(["GET repos/fixture/api/pulls/100"]);
+    expect(
+      readDeliveryRelease(f.store, f.configuration.id, admittedId),
+    ).toBeNull();
+    Object.assign(remote.prs[0]!, { state: "closed", merged: true });
+    await full();
+    expect(
+      readDeliveryRelease(f.store, f.configuration.id, admittedId),
+    ).toMatchObject({ reason: "pr-merged", pullRequest: 100, actor: "host" });
+    expect(f.queue.get(second.id).proposal.status).not.toBe("approved");
+    expect(remote).toMatchObject({ pushes: 1, posts: 1 });
+    expect(reads.every((read) => read.startsWith("GET "))).toBe(true);
+  }, 240_000);
   it.each(["moved-head", "unmarked-pr"] as const)(
     "never treats an interrupted GitHub publication with a %s as resumable",
     async (drift) => {
@@ -6485,6 +6613,113 @@ describe("native lifecycle fixtures", { timeout: lifecycleBudgetMs }, () => {
       ),
     ).toBe(true);
     expect(observed.implementationRecorded).toBe(true);
+  });
+  it("recovers the slot holder at capacity, then gives it no further effects once operator-released", async () => {
+    const f = await fixture();
+    const admit = () =>
+      runLocalOrchestrationPass({
+        configuration: f.configuration,
+        store: f.store,
+        tick: async (context) => {
+          const dispatcher = createWorkspaceNativeDispatcher({
+            context: { ...context, journalPath: f.filename },
+            transport: () => f.transport,
+            invoke: run,
+          });
+          await f.queue.execute(
+            {
+              proposalId: f.proposal.id,
+              configurationRevision: f.configuration.revision,
+            },
+            {
+              authorize: () => true,
+              refresh: async (item) => item,
+              dispatch: (item, approved) =>
+                dispatcher.dispatch(item, approved, AbortSignal.abort()),
+            },
+            context.signal,
+          );
+        },
+      });
+    await admit();
+    const planned = await approveSecondIssue(f);
+    const proposals = () => f.queue.list().map((entry) => entry.proposal);
+    const held = f.queue.get(f.proposal.id).proposal;
+    // At capacity for new issues, but recovering the stranded slot holder is
+    // the same delivery, never a new admission.
+    expect(
+      deliveryCapacity(
+        f.store,
+        f.configuration.id,
+        f.configuration.focus,
+        proposals(),
+        f.queue.get(planned.id).proposal,
+      ),
+    ).toMatchObject({ active: [f.proposal.id], available: false });
+    expect(
+      deliveryCapacity(
+        f.store,
+        f.configuration.id,
+        f.configuration.focus,
+        proposals(),
+        held,
+      ),
+    ).toMatchObject({ active: [], available: true });
+    await runLocalOrchestrationPass({
+      configuration: f.configuration,
+      store: f.store,
+      tick: async (context) => {
+        await createWorkspaceNativeDispatcher({
+          context: { ...context, journalPath: f.filename },
+          transport: () => f.transport,
+          invoke: run,
+        }).recover(context.signal);
+      },
+    });
+    expect(run).toHaveBeenCalled();
+    expect(f.queue.get(planned.id).proposal.status).toBe("approved");
+    vi.mocked(run).mockClear();
+    expect(() =>
+      releaseWorkspaceDelivery(f.store, {
+        proposalId: "missing",
+        reason: "Operator abandoned the delivery",
+      }),
+    ).toThrow("Only an admitted delivery can be released");
+    expect(
+      releaseWorkspaceDelivery(f.store, {
+        proposalId: f.proposal.id,
+        reason: "Operator abandoned the delivery",
+      }),
+    ).toMatchObject({
+      release: { reason: "abandoned", actor: "operator" },
+      deliveryCapacity: { max: 1, active: [] },
+    });
+    expect(() =>
+      releaseWorkspaceDelivery(f.store, {
+        proposalId: f.proposal.id,
+        reason: "Operator abandoned the delivery",
+      }),
+    ).toThrow("already released");
+    const observed: { diagnostics: string[]; released?: string } = {
+      diagnostics: [],
+    };
+    await runLocalOrchestrationPass({
+      configuration: f.configuration,
+      store: f.store,
+      tick: async (context) => {
+        const dispatcher = createWorkspaceNativeDispatcher({
+          context: { ...context, journalPath: f.filename },
+          transport: () => f.transport,
+          invoke: run,
+        });
+        observed.diagnostics = await dispatcher.recover(context.signal);
+        observed.released = dispatcher
+          .summaries()
+          .find((entry) => entry.proposalId === f.proposal.id)?.released;
+      },
+    });
+    expect(run).not.toHaveBeenCalled();
+    expect(observed).toEqual({ diagnostics: [], released: "abandoned" });
   });
   it("exposes retained real lifecycle evidence through compiled manual and service commands", async () => {
     const f = await fixture();
