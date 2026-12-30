@@ -48,6 +48,18 @@ describe("host-owned native execution controls", () => {
     expect(command.process!.args).toContain("apply_patch");
     expect(command.process!.timeoutMs).toBe(2000);
     expect(command.process!.scopedFiles).toEqual(["src/value.txt"]);
+    // The output cap is opt-in: omitted controls carry no cap.
+    expect(command.process).not.toHaveProperty("maxOutputBytes");
+  });
+  it("carries an opted-in output cap to the direct process launch", () => {
+    const command = copilot("auto", {
+      executionControls: copilotExecutionControlsSchema.parse({
+        ...controls,
+        maxOutputBytes: 65536,
+      }),
+      fileScopes: ["src/value.txt"],
+    }).buildPrintCommand({ prompt: "x", dangerouslySkipPermissions: false });
+    expect(command.process).toMatchObject({ maxOutputBytes: 65536 });
   });
   it("generates exact shell-free argv and overrides broad inherited auto-approval", () => {
     const agent = copilot("auto", {
@@ -115,6 +127,9 @@ describe("host-owned native execution controls", () => {
     { maxAiCredits: 29 },
     { maxAiCredits: Infinity },
     { timeoutMs: 0 },
+    { maxOutputBytes: 1023 },
+    { maxOutputBytes: 1.5 },
+    { maxOutputBytes: 1_073_741_825 },
     { maxAutopilotContinues: -1 },
     { profile: "unrestricted" },
     { disabledMcpServers: ["same", "same"] },
@@ -328,6 +343,63 @@ describe("host-owned native execution controls", () => {
       .toBe(false);
     await handle.close();
   }, 15000);
+  it("keeps unbounded output unchanged when no output cap is configured", async () => {
+    const handle = await noSandbox().create({
+      worktreePath: folder(),
+      env: {},
+    });
+    try {
+      const script = `const s="y".repeat(1023)+"\\n";for(let i=0;i<300;i++){process.stdout.write(s);process.stderr.write(s);}`;
+      const result = await handle.execFile!(process.execPath, ["-e", script], {
+        signal: new AbortController().signal,
+        timeoutMs: 15000,
+      });
+      expect(result.exitCode).toBe(0);
+    } finally {
+      await handle.close();
+    }
+  }, 20000);
+  it("fails closed and terminates the owned tree when an opted-in output cap is exceeded", async () => {
+    const cwd = folder();
+    const childPid = path.join(cwd, "child.pid");
+    const handle = await noSandbox().create({ worktreePath: cwd, env: {} });
+    const script = `const {spawn}=require("node:child_process");const fs=require("node:fs");const p=spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore",detached:true});fs.writeFileSync(${JSON.stringify(childPid)},String(p.pid));const s="z".repeat(8191)+"\\n";setInterval(()=>process.stderr.write(s),5);`;
+    try {
+      await expect(
+        handle.execFile!(process.execPath, ["-e", script], {
+          signal: new AbortController().signal,
+          timeoutMs: 15000,
+          maxOutputBytes: 65536,
+        }),
+      ).rejects.toThrow(
+        "Direct process output limit exceeded; outcome is unknown",
+      );
+    } finally {
+      await handle.close();
+    }
+    if (process.platform !== "win32") return;
+    // Only the Windows Job Object path also retires detached descendants.
+    const pid = Number(fs.readFileSync(childPid, "utf8"));
+    await expect
+      .poll(
+        () => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch (error) {
+            if (
+              error instanceof Error &&
+              "code" in error &&
+              error.code === "ESRCH"
+            )
+              return false;
+            throw error;
+          }
+        },
+        { timeout: 5000 },
+      )
+      .toBe(false);
+  }, 30000);
   it("kills the owned parent and grandchild on caller abort, not the deadline", async () => {
     const cwd = folder();
     const parentPid = path.join(cwd, "parent.pid");

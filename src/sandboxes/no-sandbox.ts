@@ -71,6 +71,8 @@ export async function assertDirectProcessSupport(): Promise<void> {
 }
 
 const terminationFailed = "Owned process-tree termination failed";
+const outputLimitExceeded =
+  "Direct process output limit exceeded; outcome is unknown";
 const launcherStartupMs = 60000;
 
 /**
@@ -96,6 +98,14 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
         opts.signal.throwIfAborted();
         if (!Number.isSafeInteger(opts.timeoutMs) || opts.timeoutMs < 1)
           throw new Error("Direct process timeout must be a positive integer");
+        if (
+          opts.maxOutputBytes !== undefined &&
+          (!Number.isSafeInteger(opts.maxOutputBytes) ||
+            opts.maxOutputBytes < 1)
+        )
+          throw new Error(
+            "Direct process output limit must be a positive integer",
+          );
         await assertDirectProcessSupport();
         const cwd = opts.cwd ?? worktreePath;
         const argv = [...args];
@@ -290,14 +300,27 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
             });
             proc.stdin!.end(opts.stdin);
           }
+          // Opt-in total output cap: exceeding it terminates the owned tree
+          // through the same verified path as a deadline, never completes.
+          let outputBytes = 0;
+          let outputExceeded = false;
+          const countOutput = (bytes: number) => {
+            if (opts.maxOutputBytes === undefined || outputExceeded) return;
+            outputBytes += bytes;
+            if (outputBytes <= opts.maxOutputBytes) return;
+            outputExceeded = true;
+            controller.abort(new Error(outputLimitExceeded));
+          };
+          proc.stdout!.on("data", (chunk: Buffer) => countOutput(chunk.length));
           const lines = createInterface({ input: proc.stdout! });
           lines.on("line", (line) => {
             stdout.push(line);
             opts.onLine?.(line);
           });
-          proc.stderr!.on("data", (chunk: Buffer) =>
-            stderr.push(chunk.toString()),
-          );
+          proc.stderr!.on("data", (chunk: Buffer) => {
+            countOutput(chunk.length);
+            stderr.push(chunk.toString());
+          });
           proc.once("error", (error) => {
             cleanup();
             reject(new Error(`Direct process launch failed: ${error.message}`));
@@ -317,6 +340,7 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
                   );
                 if (report.kind === "unverified" || !report.verified)
                   throw new Error(terminationFailed);
+                if (outputExceeded) throw new Error(outputLimitExceeded);
                 if (canceled)
                   throw new Error(
                     "Direct process canceled or deadline exceeded; outcome is unknown",
@@ -337,6 +361,7 @@ export const noSandbox = (options?: NoSandboxOptions): NoSandboxProvider => ({
                 return;
               }
               if (inputError) throw inputError;
+              if (outputExceeded) throw new Error(outputLimitExceeded);
               if (canceled)
                 throw new Error(
                   "Direct process canceled or deadline exceeded; outcome is unknown",
